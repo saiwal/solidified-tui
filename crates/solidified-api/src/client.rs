@@ -169,6 +169,59 @@ impl<A: AuthProvider> Client<A> {
             .map(drop)
     }
 
+    /// Downloads an image, streaming it into `sink`, at most `max` bytes.
+    ///
+    /// The session (cookies) is sent only when `url` is on this hub: hub photos
+    /// can be permission-protected, and third-party hosts must never see it.
+    /// Returns the Content-Type. Non-images and oversized files are `Rejected`.
+    pub async fn fetch_media(
+        &self,
+        url: &str,
+        max: u64,
+        mut sink: impl FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> Result<String, ApiError> {
+        let on_hub = url
+            .strip_prefix(self.hub.as_str())
+            .is_some_and(|rest| rest.starts_with('/'));
+        let mut rb = self.http.get(url);
+        if on_hub {
+            rb = rb.headers(self.auth.headers(false).await?);
+        }
+        let mut resp = rb.send().await.map_err(ApiError::from_reqwest)?;
+        if on_hub {
+            self.auth.observe(resp.headers());
+        }
+        let status = resp.status();
+        if !status.is_success() {
+            return Err(classify(status, None, b"").expect_err("non-success status"));
+        }
+        let ctype = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        let rejected = |message: String| ApiError::Rejected {
+            status: status.as_u16(),
+            message,
+        };
+        if !ctype.starts_with("image/") {
+            return Err(rejected(format!("not an image: {ctype:?}")));
+        }
+        if resp.content_length().is_some_and(|n| n > max) {
+            return Err(rejected(format!("larger than {max} bytes")));
+        }
+        let mut got = 0u64;
+        while let Some(chunk) = resp.chunk().await.map_err(ApiError::from_reqwest)? {
+            got += chunk.len() as u64;
+            if got > max {
+                return Err(rejected(format!("larger than {max} bytes")));
+            }
+            sink(&chunk).map_err(|e| ApiError::Invalid(format!("writing download: {e}")))?;
+        }
+        Ok(ctype)
+    }
+
     /// `POST /spa/item`: a new top-level BBCode post on the account's own wall.
     pub async fn create_post(&self, title: &str, body: &str, key: &str) -> Result<Item, ApiError> {
         let req = json!({"title": title, "body": body, "mimetype": "text/bbcode"});

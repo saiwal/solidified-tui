@@ -1,28 +1,36 @@
 //! Terminal UI. Reads SQLite and writes the outbox; never touches the network
 //! (handoff §2.4). The daemon does the sending and tells us when data changed.
 
-use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, Sender, channel};
+mod draw;
+mod lcars;
 
-use anyhow::Result;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::process::{Command, Stdio};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
-use ratatui::layout::{Constraint, Flex, Layout, Rect};
-use ratatui::style::{Style, Stylize};
-use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use ratatui::{DefaultTerminal, Frame};
+use ratatui::widgets::ListState;
+use ratatui_image::picker::{Picker, ProtocolType};
+use ratatui_image::protocol::Protocol;
 use serde_json::Value;
-use solidified_render::plain_text;
+use solidified_render::{ColorMode, Rendered, Theme, builtin_names};
 use solidified_store::{
     Account, Action, ItemRow, NotificationRow, OutboxKind, OutboxRow, OutboxState, Store,
 };
 
-use crate::{ago, ipc};
+use crate::config::{FrameKind, UiConfig};
+use crate::ipc;
 
 /// ponytail: the feed loads one fixed window; paging on scroll comes with the real Feed view.
 const FEED_WINDOW: u32 = 500;
 /// The hub only ever returns its newest 50, so a few more covers history.
 const NOTIFICATIONS_SHOWN: u32 = 100;
+/// Rendered bodies kept for quick re-display (selection moves back and forth).
+const RENDER_CACHE: usize = 64;
 
 /// Keeps a selection valid after the list changed length.
 fn clamp(list: &mut ListState, len: usize) {
@@ -34,6 +42,8 @@ enum Msg {
     Input(Event),
     Daemon(Value),
     DaemonGone,
+    /// Once a minute, only while the LCARS frame shows its stardate clock.
+    Tick,
 }
 
 #[derive(Default)]
@@ -62,6 +72,20 @@ enum Mode {
         rows: Vec<NotificationRow>,
         list: ListState,
     },
+    Links {
+        links: Vec<String>,
+        list: ListState,
+    },
+}
+
+/// Key of a rendered body: uuid, edited, width, reveal.
+type CacheKey = (String, String, u16, bool);
+
+/// An inline image of the shown post, built for one width.
+enum Img {
+    Ready(Protocol),
+    /// Not cached yet, undecodable, or too large to preview: the placeholder stays.
+    Unavailable,
 }
 
 struct App {
@@ -78,6 +102,24 @@ struct App {
     notice: Option<String>,
     socket: PathBuf,
     tx: Sender<Msg>,
+    // Look.
+    theme: Theme,
+    themes_dir: Option<PathBuf>,
+    color: ColorMode,
+    frame: FrameKind,
+    /// The LCARS chrome was actually drawn (it falls back to plain on small terminals).
+    lcars_drawn: bool,
+    ticking: bool,
+    // The post shown in the preview.
+    shown: Option<String>,
+    reveal: bool,
+    scroll: u16,
+    links: Vec<String>,
+    cache: HashMap<CacheKey, Rendered>,
+    // Inline images: only the shown post's, dropped when the selection changes.
+    picker: Option<Picker>,
+    media_dir: PathBuf,
+    images: HashMap<(String, u16), Img>,
 }
 
 impl App {
@@ -96,10 +138,10 @@ impl App {
             .filter(|r| r.state == OutboxState::Failed)
             .count();
         self.queued = open.len() - self.failed;
-        let sel = self.list.selected().unwrap_or(0);
-        self.list
-            .select((!self.rows.is_empty()).then(|| sel.min(self.rows.len() - 1)));
+        clamp(&mut self.list, self.rows.len());
         self.unread = self.store.unseen_count(&a)?;
+        // The daemon may have cached images we couldn't show before.
+        self.images.retain(|_, i| matches!(i, Img::Ready(_)));
         match &mut self.mode {
             Mode::Outbox { rows, list } => {
                 *rows = open;
@@ -156,9 +198,96 @@ impl App {
         }
         Ok(())
     }
+
+    fn set_theme(&mut self, id: &str) {
+        match Theme::load(id, self.themes_dir.as_deref(), self.color) {
+            Ok(t) => {
+                self.notice = Some(format!(
+                    "Theme: {} (set [ui] theme = \"{id}\" in config.toml to keep it)",
+                    t.name
+                ));
+                self.theme = t;
+                self.cache.clear();
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
+    /// The LCARS clock needs a redraw per minute; nothing else ticks.
+    fn start_tick(&mut self) {
+        if self.ticking {
+            return;
+        }
+        self.ticking = true;
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            loop {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                std::thread::sleep(Duration::from_secs(60 - secs % 60));
+                if tx.send(Msg::Tick).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+
+    fn open_link(&mut self, n: usize) {
+        self.notice = Some(match self.links.get(n.wrapping_sub(1)) {
+            Some(url) => match open_url(url) {
+                Ok(()) => format!("Opened {url}"),
+                Err(e) => format!("Couldn't open {url}: {e}"),
+            },
+            None => format!("No link [{n}] in this post."),
+        });
+    }
 }
 
-pub fn run(store: Store, accounts: Vec<Account>, socket: PathBuf) -> Result<()> {
+/// Opens an http(s)/mailto URL in the system browser. Other schemes are refused:
+/// links come from posts, i.e. from strangers.
+fn open_url(url: &str) -> Result<()> {
+    let lower = url.to_ascii_lowercase();
+    if !["http://", "https://", "mailto:"]
+        .iter()
+        .any(|p| lower.starts_with(p))
+    {
+        bail!("only http, https and mailto links are opened");
+    }
+    // No shell anywhere: the URL is one argument, never parsed by `cmd` or `sh`.
+    #[cfg(target_os = "macos")]
+    let mut cmd = Command::new("open");
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = Command::new("xdg-open");
+    let mut child = cmd
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    // Reap it so it doesn't linger as a zombie.
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
+
+pub fn run(
+    store: Store,
+    accounts: Vec<Account>,
+    socket: PathBuf,
+    media_dir: PathBuf,
+    ui: &UiConfig,
+) -> Result<()> {
+    let color = ui.color.mode();
+    let themes_dir = crate::config::themes_dir();
+    // Fail before entering the alternate screen, so the message is readable.
+    let theme = Theme::load(&ui.theme, themes_dir.as_deref(), color).map_err(anyhow::Error::msg)?;
     let (tx, rx) = channel();
     let mut app = App {
         store,
@@ -174,12 +303,40 @@ pub fn run(store: Store, accounts: Vec<Account>, socket: PathBuf) -> Result<()> 
         notice: None,
         socket,
         tx: tx.clone(),
+        theme,
+        themes_dir,
+        color,
+        frame: ui.frame,
+        lcars_drawn: false,
+        ticking: false,
+        shown: None,
+        reveal: false,
+        scroll: 0,
+        links: Vec::new(),
+        cache: HashMap::new(),
+        picker: None,
+        media_dir,
+        images: HashMap::new(),
     };
     app.reload()?;
     app.connect_daemon();
+    if app.frame == FrameKind::Lcars {
+        app.start_tick();
+    }
+
+    let mut terminal = ratatui::init();
+    // The image protocol query must run after entering the alternate screen and
+    // before anything reads terminal input (ratatui-image's rule).
+    if ui.images {
+        let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
+        // Halfblocks are nothing but colour; with NO_COLOR keep the placeholders.
+        let usable =
+            !(picker.protocol_type() == ProtocolType::Halfblocks && color == ColorMode::None);
+        app.picker = usable.then_some(picker);
+    }
 
     // Input on its own thread so one blocking `recv` waits for keys and daemon
-    // events alike: no polling, no tick, ~0% CPU when idle.
+    // events alike: no polling, ~0% CPU when idle.
     std::thread::spawn(move || {
         while let Ok(ev) = event::read() {
             if tx.send(Msg::Input(ev)).is_err() {
@@ -188,7 +345,6 @@ pub fn run(store: Store, accounts: Vec<Account>, socket: PathBuf) -> Result<()> 
         }
     });
 
-    let mut terminal = ratatui::init();
     let result = event_loop(&mut terminal, &mut app, &rx);
     ratatui::restore();
     result
@@ -196,14 +352,14 @@ pub fn run(store: Store, accounts: Vec<Account>, socket: PathBuf) -> Result<()> 
 
 fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>) -> Result<()> {
     loop {
-        terminal.draw(|f| draw(f, app))?;
+        terminal.draw(|f| draw::draw(f, app))?;
         match rx.recv()? {
             Msg::Input(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                 if !on_key(app, key)? {
                     return Ok(());
                 }
             }
-            Msg::Input(_) => {} // resize etc.: redraw
+            Msg::Input(_) | Msg::Tick => {} // resize, clock: just redraw
             Msg::Daemon(v) => match v["event"].as_str() {
                 Some("changed") => app.reload()?,
                 Some("status") => {
@@ -219,6 +375,14 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>)
             },
             Msg::DaemonGone => app.daemon = Daemon::NotRunning,
         }
+    }
+}
+
+fn list_keys(list: &mut ListState, code: KeyCode) {
+    match code {
+        KeyCode::Char('j') | KeyCode::Down => list.select_next(),
+        KeyCode::Char('k') | KeyCode::Up => list.select_previous(),
+        _ => {}
     }
 }
 
@@ -281,8 +445,6 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
             let sel = list.selected().and_then(|i| rows.get(i)).cloned();
             match key.code {
                 KeyCode::Esc | KeyCode::Char('o') | KeyCode::Char('q') => app.mode = Mode::Feed,
-                KeyCode::Char('j') | KeyCode::Down => list.select_next(),
-                KeyCode::Char('k') | KeyCode::Up => list.select_previous(),
                 KeyCode::Enter | KeyCode::Char('r') => {
                     if let Some(r) = sel.filter(|r| r.state == OutboxState::Failed) {
                         app.store.retry(r.id)?;
@@ -302,15 +464,13 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                         app.reload()?;
                     }
                 }
-                _ => {}
+                c => list_keys(list, c),
             }
         }
         Mode::Notifications { rows, list } => {
             let sel = list.selected().and_then(|i| rows.get(i)).cloned();
             match key.code {
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => app.mode = Mode::Feed,
-                KeyCode::Char('j') | KeyCode::Down => list.select_next(),
-                KeyCode::Char('k') | KeyCode::Up => list.select_previous(),
                 KeyCode::Char('a') => {
                     app.enqueue(Action::NotifyAllSeen)?;
                     app.notice = Some("All marked read.".into());
@@ -330,9 +490,18 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                         app.notice = Some(format!("Not in the cached feed: {}", n.link));
                     }
                 }
-                _ => {}
+                c => list_keys(list, c),
             }
         }
+        Mode::Links { list, .. } => match key.code {
+            KeyCode::Esc | KeyCode::Char('L') | KeyCode::Char('q') => app.mode = Mode::Feed,
+            KeyCode::Enter => {
+                let n = list.selected().map_or(0, |i| i + 1);
+                app.open_link(n);
+            }
+            KeyCode::Char(c @ '1'..='9') => app.open_link(c as usize - '0' as usize),
+            c => list_keys(list, c),
+        },
         Mode::Feed => {
             app.notice = None;
             let move_by = |app: &mut App, d: isize| {
@@ -351,18 +520,55 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                 KeyCode::PageUp => move_by(app, -10),
                 KeyCode::Char('g') | KeyCode::Home => move_by(app, isize::MIN),
                 KeyCode::Char('G') | KeyCode::End => move_by(app, isize::MAX),
+                // Scroll the post; draw() clamps to its length.
+                KeyCode::Char('J') | KeyCode::Char(' ') => {
+                    app.scroll = app.scroll.saturating_add(3)
+                }
+                KeyCode::Char('K') => app.scroll = app.scroll.saturating_sub(3),
+                KeyCode::Char('v') => {
+                    app.reveal = !app.reveal;
+                    app.scroll = 0;
+                }
+                KeyCode::Char('L') => {
+                    let mut list = ListState::default();
+                    list.select((!app.links.is_empty()).then_some(0));
+                    app.mode = Mode::Links {
+                        links: app.links.clone(),
+                        list,
+                    };
+                }
+                KeyCode::Char(c @ '1'..='9') => app.open_link(c as usize - '0' as usize),
+                KeyCode::Char('t') => {
+                    let names = builtin_names();
+                    let i = names
+                        .iter()
+                        .position(|n| *n == app.theme.id)
+                        .map_or(0, |i| i + 1);
+                    let next = names[i % names.len()].clone();
+                    app.set_theme(&next);
+                }
+                KeyCode::Char('f') => {
+                    app.frame = match app.frame {
+                        FrameKind::Plain => FrameKind::Lcars,
+                        FrameKind::Lcars => FrameKind::Plain,
+                    };
+                    if app.frame == FrameKind::Lcars {
+                        app.start_tick();
+                    }
+                }
                 KeyCode::Char('R') => app.reload()?,
                 KeyCode::Tab if app.accounts.len() > 1 => {
                     app.current = (app.current + 1) % app.accounts.len();
                     app.list.select(Some(0));
                     app.reload()?;
                 }
-                KeyCode::Char('c') if app.acct().is_some() => {
-                    let a = app.acct().cloned().unwrap_or_else(|| unreachable!());
-                    app.mode = Mode::Compose {
-                        target: None,
-                        text: app.store.draft(&a, "")?.unwrap_or_default(),
-                    };
+                KeyCode::Char('c') => {
+                    if let Some(a) = app.acct().cloned() {
+                        app.mode = Mode::Compose {
+                            target: None,
+                            text: app.store.draft(&a, "")?.unwrap_or_default(),
+                        };
+                    }
                 }
                 KeyCode::Char('r') => {
                     if let (Some(it), Some(a)) = (app.selected().cloned(), app.acct().cloned()) {
@@ -420,301 +626,4 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
         }
     }
     Ok(true)
-}
-
-/// `2026-11-22 17:17:44` → `2026-11-22 17:17`.
-fn short_time(ts: &str) -> &str {
-    ts.get(..16).unwrap_or(ts)
-}
-
-fn count(n: u32, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
-}
-
-fn one_line(s: &str, max: usize) -> String {
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(max)
-        .collect()
-}
-
-fn centered(area: Rect, w: u16, h: u16) -> Rect {
-    let [r] = Layout::horizontal([Constraint::Percentage(w)])
-        .flex(Flex::Center)
-        .areas(area);
-    let [r] = Layout::vertical([Constraint::Percentage(h)])
-        .flex(Flex::Center)
-        .areas(r);
-    r
-}
-
-fn draw(f: &mut Frame, app: &mut App) {
-    let [header, body, status, keys] = Layout::vertical([
-        Constraint::Length(1),
-        Constraint::Min(3),
-        Constraint::Length(1),
-        Constraint::Length(1),
-    ])
-    .areas(f.area());
-
-    let who = app
-        .acct()
-        .map(|a| format!("{} on {}", a.channel, a.hub))
-        .unwrap_or_else(|| "no account".into());
-    f.render_widget(
-        Line::from(vec![
-            " utsukta ".bold().reversed(),
-            format!("  Feed · {who} · {} posts", app.rows.len()).into(),
-        ]),
-        header,
-    );
-    draw_status(f, app, status);
-    let hint = match app.mode {
-        Mode::Feed => {
-            let mut k =
-                " c post  r reply  l like  n notifications  o outbox  s sync  j/k move  q quit"
-                    .to_owned();
-            if app.accounts.len() > 1 {
-                k.push_str("  Tab account");
-            }
-            k
-        }
-        Mode::Compose { .. } => " Ctrl+S send  Esc close (keeps a draft)  Enter new line".into(),
-        Mode::Outbox { .. } => " Enter retry  d discard (text goes to drafts)  Esc back".into(),
-        Mode::Notifications { .. } => {
-            " Enter mark read + go to post  a mark all read  Esc back".into()
-        }
-    };
-    f.render_widget(Line::from(hint), keys);
-
-    draw_feed(f, app, body);
-    match &mut app.mode {
-        Mode::Feed => {}
-        Mode::Compose { target, text } => {
-            let area = centered(body, 80, 70);
-            let title = match target {
-                Some((_, who)) => format!(" Reply to {who} "),
-                None => " New post (BBCode) ".into(),
-            };
-            let mut t = Text::from(text.as_str());
-            // ponytail: append-only editor (no cursor movement); a real one with the Compose view.
-            t.push_span("▏".slow_blink());
-            f.render_widget(Clear, area);
-            f.render_widget(
-                Paragraph::new(t)
-                    .wrap(Wrap { trim: false })
-                    .block(Block::bordered().title(title)),
-                area,
-            );
-        }
-        Mode::Outbox { rows, list } => {
-            let area = centered(body, 90, 70);
-            let width = area.width.saturating_sub(4) as usize;
-            let items: Vec<ListItem> = rows
-                .iter()
-                .map(|r| {
-                    let state = match r.state {
-                        OutboxState::Failed => "FAILED".bold(),
-                        OutboxState::Unknown => "checking".into(),
-                        OutboxState::RetryWait => "retrying".into(),
-                        OutboxState::Sending => "sending".into(),
-                        _ => "queued".into(),
-                    };
-                    let what = match r.kind {
-                        OutboxKind::Post => format!("post: {}", plain_text(&r.body)),
-                        OutboxKind::Comment => format!("reply: {}", plain_text(&r.body)),
-                        OutboxKind::React if r.desired == Some(false) => "unlike".into(),
-                        OutboxKind::React => "like".into(),
-                        OutboxKind::NotifySeen => "mark notification read".into(),
-                        OutboxKind::NotifyAllSeen => "mark all notifications read".into(),
-                    };
-                    let mut lines = vec![Line::from(vec![
-                        state,
-                        format!("  {}", one_line(&what, width.saturating_sub(12))).into(),
-                    ])];
-                    if !r.last_error.is_empty() {
-                        lines.push(
-                            Line::from(format!("  {}", one_line(&r.last_error, width))).dim(),
-                        );
-                    }
-                    ListItem::new(lines)
-                })
-                .collect();
-            f.render_widget(Clear, area);
-            let block = Block::bordered().title(" Outbox ");
-            if items.is_empty() {
-                f.render_widget(Paragraph::new("Nothing queued.").block(block), area);
-            } else {
-                f.render_stateful_widget(
-                    List::new(items)
-                        .block(block)
-                        .highlight_style(Style::new().reversed()),
-                    area,
-                    list,
-                );
-            }
-        }
-        Mode::Notifications { rows, list } => {
-            let area = centered(body, 90, 80);
-            let width = area.width.saturating_sub(6) as usize;
-            let items: Vec<ListItem> = rows
-                .iter()
-                .map(|n| {
-                    // Unread is marked by text and weight, not colour alone.
-                    let (mark, name) = if n.seen {
-                        ("  ".into(), Span::from(n.name.clone()))
-                    } else {
-                        ("● ".bold(), Span::from(n.name.clone()).bold())
-                    };
-                    ListItem::new(vec![
-                        Line::from(vec![mark, name, format!("  {}", short_time(&n.when)).dim()]),
-                        Line::from(format!("  {}", one_line(&n.message, width))),
-                    ])
-                })
-                .collect();
-            f.render_widget(Clear, area);
-            let block = Block::bordered().title(format!(" Notifications · {} unread ", app.unread));
-            if items.is_empty() {
-                f.render_widget(Paragraph::new("No notifications yet.").block(block), area);
-            } else {
-                f.render_stateful_widget(
-                    List::new(items)
-                        .block(block)
-                        .highlight_style(Style::new().reversed()),
-                    area,
-                    list,
-                );
-            }
-        }
-    }
-}
-
-fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let mut spans: Vec<Span> = vec![" ".into()];
-    match &app.daemon {
-        Daemon::NotRunning => spans.push("daemon not running".bold()),
-        Daemon::Running {
-            online,
-            last_sync,
-            error,
-        } => {
-            spans.push(match online {
-                Some(true) => "online".into(),
-                Some(false) => "OFFLINE".bold(),
-                None => "daemon starting".into(),
-            });
-            if let Some(t) = last_sync {
-                spans.push(format!(" · synced {}", ago(*t)).dim());
-            }
-            if let Some(e) = error {
-                spans.push(format!(" · {e}").bold());
-            }
-        }
-    }
-    if app.unread > 0 {
-        spans.push(format!(" · {} unread (n)", app.unread).bold());
-    }
-    if app.queued > 0 {
-        spans.push(format!(" · {} queued", app.queued).into());
-    }
-    if app.failed > 0 {
-        spans.push(format!(" · {} FAILED (o)", app.failed).bold());
-    }
-    if let Some(n) = &app.notice {
-        spans.push(format!("  │  {n}").into());
-    }
-    f.render_widget(Line::from(spans), area);
-}
-
-fn draw_feed(f: &mut Frame, app: &mut App, body: Rect) {
-    if app.rows.is_empty() {
-        let msg = if app.accounts.is_empty() {
-            "No accounts. Run `utsukta login`."
-        } else {
-            "No cached posts. Press s to sync, or c to write one."
-        };
-        f.render_widget(Paragraph::new(msg).block(Block::bordered()), body);
-        return;
-    }
-
-    // Side by side when there is room, stacked on narrow terminals.
-    let [list_area, preview_area]: [Rect; 2] = if body.width >= 100 {
-        Layout::horizontal([Constraint::Percentage(45), Constraint::Percentage(55)]).areas(body)
-    } else {
-        Layout::vertical([Constraint::Percentage(40), Constraint::Percentage(60)]).areas(body)
-    };
-
-    let width = list_area.width.saturating_sub(4) as usize;
-    let items: Vec<ListItem> = app
-        .rows
-        .iter()
-        .map(|r| {
-            let summary = if r.title.is_empty() {
-                plain_text(&r.body)
-            } else {
-                r.title.clone()
-            };
-            let mut meta = vec![
-                Span::from(r.author_name.clone()).bold(),
-                format!("  {}", short_time(&r.commented)).dim(),
-            ];
-            if r.comment_count > 0 {
-                meta.push(format!("  {}", count(r.comment_count, "reply", "replies")).dim());
-            }
-            if r.viewer_liked {
-                meta.push("  ♥ liked".into());
-            }
-            match r.local_state.as_str() {
-                "pending" => meta.push("  queued".italic()),
-                "failed" => meta.push("  FAILED".bold()),
-                _ => {}
-            }
-            ListItem::new(Text::from(vec![
-                Line::from(meta),
-                Line::from(format!("  {}", one_line(&summary, width))),
-            ]))
-        })
-        .collect();
-    f.render_stateful_widget(
-        List::new(items)
-            .block(Block::bordered().title(" Network "))
-            .highlight_style(Style::new().reversed())
-            .highlight_symbol("▌"),
-        list_area,
-        &mut app.list,
-    );
-
-    let Some(r) = app.selected() else {
-        return;
-    };
-    let mut text = Text::default();
-    if !r.title.is_empty() {
-        text.push_line(Line::from(r.title.clone()).bold());
-    }
-    text.push_line(Line::from(vec![
-        Span::from(r.author_name.clone()).bold(),
-        format!(" <{}>", r.author_addr).dim(),
-    ]));
-    let mut meta = format!(
-        "posted {} UTC · {} · {}",
-        short_time(&r.created),
-        count(r.comment_count, "reply", "replies"),
-        count(r.like_count, "like", "likes")
-    );
-    if r.viewer_liked {
-        meta.push_str(" (incl. you)");
-    }
-    text.push_line(meta.dim());
-    text.push_line("");
-    for l in plain_text(&r.body).lines() {
-        text.push_line(l.to_owned());
-    }
-    f.render_widget(
-        Paragraph::new(text)
-            .wrap(Wrap { trim: false })
-            .block(Block::bordered().title(" Post ")),
-        preview_area,
-    );
 }

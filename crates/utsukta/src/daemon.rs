@@ -110,7 +110,10 @@ enum Cmd {
 
 pub fn run(data_dir: &Path) -> Result<()> {
     // Validate the config before anything else, so a typo fails before "running".
-    let cfg = config::load(config::path().as_deref())?.notifications;
+    let full = config::load(config::path().as_deref())?;
+    let cfg = full.notifications;
+    // Images are prefetched only when the TUI will show them.
+    let media_dir = full.ui.images.then(|| crate::media::dir(data_dir));
     let Some(_lock) = try_lock(data_dir)? else {
         bail!(
             "another utsukta daemon (or a running `utsukta sync`) already uses {}",
@@ -138,19 +141,24 @@ pub fn run(data_dir: &Path) -> Result<()> {
         .enable_all()
         .build()?;
     let socket = crate::ipc::socket_path(data_dir);
-    let result = runtime.block_on(serve(store, &socket, cfg));
+    let result = runtime.block_on(serve(store, &socket, cfg, media_dir));
     let _ = std::fs::remove_file(&socket);
     info!("daemon stopped");
     result
 }
 
 #[cfg(not(unix))]
-async fn serve(_: Store, _: &Path, _: NotifyConfig) -> Result<()> {
+async fn serve(_: Store, _: &Path, _: NotifyConfig, _: Option<std::path::PathBuf>) -> Result<()> {
     bail!("the daemon is not supported on this platform yet")
 }
 
 #[cfg(unix)]
-async fn serve(mut store: Store, socket: &Path, cfg: NotifyConfig) -> Result<()> {
+async fn serve(
+    mut store: Store,
+    socket: &Path,
+    cfg: NotifyConfig,
+    media_dir: Option<std::path::PathBuf>,
+) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::signal::unix::{SignalKind, signal};
     use tokio::sync::{broadcast, mpsc, watch};
@@ -235,6 +243,18 @@ async fn serve(mut store: Store, socket: &Path, cfg: NotifyConfig) -> Result<()>
                         match s.client.notifications().await {
                             Ok(list) => store_notifications(&mut store, &s.acct, &list)?,
                             Err(e) => warn!(account = %s.acct.channel, "notifications: {e}"),
+                        }
+                        if let Some(dir) = &media_dir {
+                            changed |= crate::media::prefetch(
+                                &store,
+                                &s.client,
+                                &s.acct,
+                                dir,
+                                crate::media::PER_CYCLE,
+                            )
+                            .await
+                            .fetched
+                                > 0;
                         }
                     }
                     changed |= deliver(&mut store, &s.acct, &cfg, &mut desktop_broken).await?;

@@ -19,9 +19,13 @@ anyhow = "1.0.104"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 serde.workspace = true
 toml = "1.2.2"
+unicode-width = "0.2.3"
 clap = { version = "4.6.9", features = ["derive"] }
 directories = "6.0.0"
 ratatui = "0.30.2"
+# Inline images (Kitty, Sixel, iTerm2, halfblocks). No chafa: it is a dynamic C library.
+ratatui-image = { version = "11.1.0", default-features = false, features = ["crossterm"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 rpassword = "7.5.5"
 # Pure-Rust Secret Service (zbus) on Linux, so no libdbus/OpenSSL; native stores elsewhere.
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "crypto-rust", "tokio"] }

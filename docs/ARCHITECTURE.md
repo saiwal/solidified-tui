@@ -47,7 +47,7 @@ utsukta ─▶ solidified-sync ─▶ solidified-api, solidified-render (text fi
 ```
 
 - `solidified-api` has no TUI, OS, keyring or SQLite deps. It takes an `AuthProvider` and a base URL; `utsukta` supplies the keyring-backed implementation.
-- `solidified-render` depends only on `ratatui` (types) and `serde`/`toml`. No I/O.
+- `solidified-render` depends only on `ratatui-core` (types), `unicode-width` and `serde`/`toml`. No I/O; the built-in palettes are embedded (`themes.toml`).
 - OS integration (keyring, notifications, service install, file watching, IPC transport) lives only in `utsukta`, so the libraries stay reusable.
 
 ## 3. Identity and keys
@@ -136,8 +136,10 @@ Events say *what* changed, not the data; the TUI re-reads SQLite. Unknown ops ge
 
 - Current-thread tokio runtime; one event loop merging crossterm input, IPC events and a resize signal. Redraw only when state changes; no tick.
 - State: one `App` struct holding the current view and a small cache of the visible rows; views query SQLite on navigation or on an IPC `changed` event for their resource.
-- Rendering: `solidified-render` turns a body into `Text` once per (uuid, edited, width) and caches it with an LRU bounded by count.
-- Images: `ratatui-image` with protocol detection; thumbnails resized to cell size, stored on disk (size-capped LRU), decoded lazily, dropped when off-screen.
+- Rendering: `solidified-render::render` = tolerant BBCode parser (`parse.rs`: unclosed tags auto-close, stray closers stay text, raw tags like `[code]`/`[img]` unparsed) + width-aware layout (`layout.rs`: quote bars, hanging list indents, code blocks, numbered `[n]` links, media placeholders, spoiler/summary hidden until `v`). Tag coverage follows the SPA's `bbcode.ts`; unknown tags degrade to their content; `$…$` math stays as source text. The TUI caches rendered bodies by (uuid, edited, width, reveal), cleared on theme change.
+- Links: `L` lists a post's numbered links, `1`–`9`/Enter open them via `xdg-open` / `open` / `rundll32 url.dll` with the URL as one argument (no shell), http/https/mailto only.
+- Themes: `scripts/gen-themes.py` generates `crates/solidified-render/themes.toml` from the SPA's `src/styles/theme.css` (25 schemes) and the Stardate theme's palette; `terminal` (default) uses no colours. User palettes: `<config dir>/themes/<name>.toml`. Colour mode: truecolor (`COLORTERM`), else nearest xterm-256, `NO_COLOR` → modifiers only. `[ui] frame = "lcars"` draws the Stardate-style chrome (`tui/lcars.rs`) with any palette; it falls back to the plain frame below 60×12 and is the only thing that ticks (once a minute, for the stardate).
+- Images: the **daemon** prefetches images of the 30 newest posts (≤10 per cycle, ≤5 MB each, 100 MB LRU cache in `<data>/media/`, atomic `.part`→rename, `.fail` markers retried after a day). Hub photos are fetched at Hubzilla's 640 px scale (`/photo/<id>-2`, `boot.php:287-290`); the session cookie is sent only to the hub's own origin. The **TUI** only reads the cache: `ratatui-image` (Kitty/Sixel/iTerm2, halfblocks fallback; no chafa, it's a C library) with the protocol queried before the input thread starts; only the shown post's images are decoded, bounded (≤4096 px a side, ≤32 MB allocation), resized to ≤14 rows at once and dropped on selection change. `[ui] images = false` disables both sides.
 - Daemon down: header badge "daemon not running — `utsukta daemon install`"; writes still go to the outbox; `sync now` runs the engine in-process.
 
 ## 10. Secrets and config

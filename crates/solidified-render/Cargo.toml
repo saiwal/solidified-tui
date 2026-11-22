@@ -6,6 +6,13 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+ratatui-core = "0.1.2"
+unicode-width = "0.2.3"
+serde.workspace = true
+toml = "1.2.2"
+
+[dev-dependencies]
+serde_json.workspace = true
 
 [lints]
 workspace = true

@@ -7,6 +7,13 @@
 //! outbox_failures = true     # ...when a queued post/reply/like fails for good
 //! quiet_hours = "22:00-07:00"  # local time; alerts are recorded but not shown
 //! max_individual = 3         # more new alerts than this at once become one summary
+//!
+//! [ui]
+//! theme = "terminal"         # or a web theme: nord, dracula, stardate… (`utsukta themes`),
+//!                            # or <name> for <config dir>/themes/<name>.toml
+//! frame = "plain"            # or "lcars": Stardate-style elbows, bars and pills
+//! color = "auto"             # auto | truecolor | 256 | none   (NO_COLOR always wins)
+//! images = true              # inline images (the daemon caches them; Kitty/Sixel/iTerm2/halfblocks)
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -19,6 +26,68 @@ use serde::Deserialize;
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub notifications: NotifyConfig,
+    pub ui: UiConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    pub theme: String,
+    pub frame: FrameKind,
+    pub color: ColorSetting,
+    pub images: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            theme: "terminal".into(),
+            frame: FrameKind::Plain,
+            color: ColorSetting::Auto,
+            images: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FrameKind {
+    #[default]
+    Plain,
+    Lcars,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+pub enum ColorSetting {
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    #[serde(rename = "truecolor")]
+    TrueColor,
+    #[serde(rename = "256")]
+    Ansi256,
+    #[serde(rename = "none")]
+    None,
+}
+
+impl ColorSetting {
+    /// `NO_COLOR` wins over any setting (handoff §11).
+    pub fn mode(self) -> solidified_render::ColorMode {
+        use solidified_render::ColorMode;
+        let detected = ColorMode::detect();
+        match self {
+            _ if detected == ColorMode::None => ColorMode::None,
+            ColorSetting::Auto => detected,
+            ColorSetting::TrueColor => ColorMode::TrueColor,
+            ColorSetting::Ansi256 => ColorMode::Ansi256,
+            ColorSetting::None => ColorMode::None,
+        }
+    }
+}
+
+/// `<config dir>/themes`, where user palette files live.
+pub fn themes_dir() -> Option<PathBuf> {
+    path().and_then(|p| p.parent().map(|d| d.join("themes")))
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -143,11 +212,25 @@ mod tests {
         .unwrap();
         let c = load(Some(&p)).unwrap();
         assert!(!c.notifications.desktop && c.notifications.hub);
+        assert_eq!(c.ui.theme, "terminal");
+
+        std::fs::write(
+            &p,
+            "[ui]\ntheme = \"stardate\"\nframe = \"lcars\"\ncolor = \"256\"\n",
+        )
+        .unwrap();
+        let c = load(Some(&p)).unwrap();
+        assert_eq!(
+            (c.ui.frame, c.ui.color),
+            (FrameKind::Lcars, ColorSetting::Ansi256)
+        );
 
         for bad in [
             "[notifications]\ndesktp = false\n",
             "[notifications]\nquiet_hours = \"late\"\n",
             "[notifications]\nmax_individual = 0\n",
+            "[ui]\nframe = \"fancy\"\n",
+            "[ui]\ncolor = \"16\"\n",
         ] {
             std::fs::write(&p, bad).unwrap();
             assert!(load(Some(&p)).is_err(), "{bad}");

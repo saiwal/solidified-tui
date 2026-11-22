@@ -1,6 +1,7 @@
 mod config;
 mod daemon;
 mod ipc;
+mod media;
 mod notify;
 mod secrets;
 mod tui;
@@ -58,14 +59,36 @@ enum Cmd {
     Daemon,
     /// Show daemon state and queued or failed actions
     Status,
+    /// List the colour themes for `[ui] theme` in config.toml
+    Themes,
 }
 
 fn main() -> Result<()> {
     match Cli::parse().cmd.unwrap_or(Cmd::Tui) {
         Cmd::Tui => {
+            let cfg = config::load(config::path().as_deref())?;
             let store = open_store()?;
             let accounts = store.accounts()?;
-            tui::run(store, accounts, ipc::socket_path(&ensure_data_dir()?))
+            let dir = ensure_data_dir()?;
+            tui::run(
+                store,
+                accounts,
+                ipc::socket_path(&dir),
+                media::dir(&dir),
+                &cfg.ui,
+            )
+        }
+        Cmd::Themes => {
+            for name in solidified_render::builtin_names() {
+                println!("{name}");
+            }
+            if let Some(d) = config::themes_dir() {
+                println!(
+                    "(custom palettes: {}/<name>.toml, same keys as the built-ins)",
+                    d.display()
+                );
+            }
+            Ok(())
         }
         Cmd::Login {
             hub,
@@ -207,6 +230,7 @@ fn sync() -> Result<()> {
         println!("The daemon is running; asked it to sync now.");
         return Ok(());
     };
+    let images = config::load(config::path().as_deref())?.ui.images;
     let mut store = open_store()?;
     let accounts = store.accounts()?;
     if accounts.is_empty() {
@@ -221,21 +245,33 @@ fn sync() -> Result<()> {
             println!("{name}: logged out, skipped");
             continue;
         };
-        let result = rt.block_on(solidified_sync::sync_account(
-            &s.client,
-            &mut store,
-            &acct,
-            unix_now(),
-        ));
+        let result = rt.block_on(async {
+            let r = solidified_sync::sync_account(&s.client, &mut store, &acct, unix_now()).await?;
+            // Same image cache the daemon fills, so the TUI shows them either way.
+            let media = match images {
+                true => Some(
+                    media::prefetch(&store, &s.client, &acct, &media::dir(&dir), media::PER_SYNC)
+                        .await,
+                ),
+                false => None,
+            };
+            Ok::<_, solidified_sync::SyncError>((r, media))
+        });
         if let Some(cookie) = s.changed_session() {
             secrets::save(&acct, Kind::Session, &cookie)?;
         }
         match result {
-            Ok((f, p)) => {
+            Ok(((f, p), media)) => {
                 println!(
                     "{name}: {} posts fetched, {} new or changed",
                     p.fetched, p.changed
                 );
+                if let Some(m) = media.filter(|m| m.fetched + m.failed > 0) {
+                    println!(
+                        "{name}: {} images cached, {} not available (retried tomorrow)",
+                        m.fetched, m.failed
+                    );
+                }
                 if f.sent + f.failed + f.unknown + f.retrying > 0 {
                     println!(
                         "{name}: outbox: {} sent, {} failed, {} retrying, {} awaiting check",
