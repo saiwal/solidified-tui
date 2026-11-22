@@ -1,0 +1,63 @@
+{
+    "mid": "https://hz-ddev.ddev.site/item/2cc085a4-42fe-4c6d-b3df-5a83c8a69306",
+    "total": 1,
+    "comments": [
+        {
+            "uuid": "0b247f37-0879-426f-aaa7-fc3cf38b7bc0",
+            "mid": "https://hz-ddev.ddev.site/item/0b247f37-0879-426f-aaa7-fc3cf38b7bc0",
+            "parent_mid": "https://hz-ddev.ddev.site/item/2cc085a4-42fe-4c6d-b3df-5a83c8a69306",
+            "thr_parent": "https://hz-ddev.ddev.site/item/2cc085a4-42fe-4c6d-b3df-5a83c8a69306",
+            "message_top": "https://hz-ddev.ddev.site/item/2cc085a4-42fe-4c6d-b3df-5a83c8a69306",
+            "created": "2026-11-22 17:17:45",
+            "edited": "2026-11-22 17:17:45",
+            "commented": "2026-11-22 17:17:45",
+            "title": "",
+            "body": "A [i]comment[/i]",
+            "mimetype": "text/bbcode",
+            "verb": "Create",
+            "obj_type": "Note",
+            "like_count": 0,
+            "dislike_count": 0,
+            "announce_count": 0,
+            "comment_count": 0,
+            "item_private": 1,
+            "item_thread_top": 0,
+            "item_unseen": 0,
+            "iid": 29253,
+            "profile_uid": 53,
+            "flags": [
+                "wall",
+                "private"
+            ],
+            "author": {
+                "name": "Utsukta Spike",
+                "address": "utsuktaspike@hz-ddev.ddev.site",
+                "url": "https://hz-ddev.ddev.site/channel/utsuktaspike",
+                "hash": "wibEAymZKq1B0lKAlE87pZgTU3Du05QhEmO8Aqp5S1EhLnFV1O7Rsl5eCIybDmiQxR1Y1zuyOTbDbLkp6TcXmw",
+                "network": "zot6",
+                "photo": {
+                    "src": "https://hz-ddev.ddev.site/photo/profile/m/53",
+                    "mimetype": "image/png"
+                }
+            },
+            "owner": null,
+            "recipients": "",
+            "permalink": "https://hz-ddev.ddev.site/item/0b247f37-0879-426f-aaa7-fc3cf38b7bc0",
+            "location": "",
+            "coord": "",
+            "expires": null,
+            "viewer_liked": false,
+            "viewer_disliked": false,
+            "viewer_repeated": false,
+            "viewer_attending": false,
+            "viewer_declining": false,
+            "viewer_maybe": false,
+            "viewer_following": false,
+            "can_comment": true,
+            "attach": [],
+            "poll": null,
+            "categories": [],
+            "bookmark_links": []
+        }
+    ]
+}

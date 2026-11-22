@@ -1,0 +1,583 @@
+{
+    "data": {
+        "viewer": {
+            "is_local": true,
+            "is_remote": false,
+            "is_admin": false,
+            "is_owner": true,
+            "nick": "utsuktaspike",
+            "hash": "wibEAymZKq1B0lKAlE87pZgTU3Du05QhEmO8Aqp5S1EhLnFV1O7Rsl5eCIybDmiQxR1Y1zuyOTbDbLkp6TcXmw",
+            "default_scope": "contacts",
+            "name": "Utsukta Spike",
+            "addr": "utsuktaspike@hz-ddev.ddev.site",
+            "avatar": "https://hz-ddev.ddev.site/photo/profile/m/53",
+            "avatar_s": "https://hz-ddev.ddev.site/photo/profile/s/53",
+            "avatar_l": "https://hz-ddev.ddev.site/photo/profile/l/53",
+            "avatar_mime": "image/png",
+            "cover": "https://hz-ddev.ddev.site/images/default_cover_photos/hubzilla/425.png",
+            "forum": false,
+            "url": "https://hz-ddev.ddev.site/channel/utsuktaspike",
+            "uid": 53,
+            "baseurl": "https://hz-ddev.ddev.site",
+            "location": "",
+            "theme": "",
+            "timezone": "Asia/Kolkata",
+            "startpage": ""
+        },
+        "actions": {
+            "profile": "https://hz-ddev.ddev.site/profile/utsuktaspike",
+            "profiles": "https://hz-ddev.ddev.site/profiles",
+            "settings": "https://hz-ddev.ddev.site/settings",
+            "manage": "https://hz-ddev.ddev.site/manage",
+            "navhome": "https://hz-ddev.ddev.site",
+            "logout": "https://hz-ddev.ddev.site/logout"
+        },
+        "banner": "Hubzilla DDEV",
+        "sitelogo": "https://hz-ddev.ddev.site/photo/97d0781d-89f1-4973-81a3-2094cbf1bd8b-5?t=1793962532",
+        "sitelocation": "",
+        "channels": [
+            {
+                "id": 53,
+                "nick": "utsuktaspike",
+                "name": "Utsukta Spike"
+            }
+        ],
+        "nav_channel_select": false,
+        "pinned": [
+            {
+                "name": "HQ",
+                "label": "HQ",
+                "url": "https://hz-ddev.ddev.site/hq",
+                "photo": "icon:person-circle",
+                "requires": "local_channel",
+                "categories": []
+            }
+        ],
+        "pinned_paths": [],
+        "featured": [
+            {
+                "name": "Calendar",
+                "label": "Calendar",
+                "url": "https://hz-ddev.ddev.site/cdav/calendar, https://hz-ddev.ddev.site/settings/calendar",
+                "photo": "icon:calendar-date",
+                "requires": "local_channel",
+                "categories": [
+                    "Productivity"
+                ]
+            },
+            {
+                "name": "Channel",
+                "label": "Channel",
+                "url": "https://hz-ddev.ddev.site/channel/utsuktaspike, https://hz-ddev.ddev.site/settings/channel_home",
+                "photo": "icon:house",
+                "requires": "local_channel",
+                "categories": [
+                    "Personal"
+                ]
+            },
+            {
+                "name": "Connections",
+                "label": "Connections",
+                "url": "https://hz-ddev.ddev.site/connections, https://hz-ddev.ddev.site/settings/connections",
+                "photo": "icon:people",
+                "requires": "local_channel",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Directory",
+                "label": "Directory",
+                "url": "https://hz-ddev.ddev.site/directory, https://hz-ddev.ddev.site/settings/directory",
+                "photo": "icon:diagram-3",
+                "requires": "",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Files",
+                "label": "Files",
+                "url": "https://hz-ddev.ddev.site/cloud/utsuktaspike",
+                "photo": "icon:folder",
+                "requires": "local_channel",
+                "categories": [
+                    "Productivity"
+                ]
+            },
+            {
+                "name": "Help",
+                "label": "Help",
+                "url": "https://hz-ddev.ddev.site/help",
+                "photo": "icon:question-lg",
+                "requires": "",
+                "categories": [
+                    "System"
+                ]
+            },
+            {
+                "name": "Network",
+                "label": "Network",
+                "url": "https://hz-ddev.ddev.site/network, https://hz-ddev.ddev.site/settings/network",
+                "photo": "icon:grid-3x3",
+                "requires": "local_channel",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Photos",
+                "label": "Photos",
+                "url": "https://hz-ddev.ddev.site/photos/utsuktaspike, https://hz-ddev.ddev.site/settings/photos",
+                "photo": "icon:image",
+                "requires": "local_channel",
+                "categories": [
+                    "Multimedia"
+                ]
+            }
+        ],
+        "system_apps": [
+            {
+                "name": "Activitypub Protocol",
+                "label": "Activitypub Protocol",
+                "url": "https://hz-ddev.ddev.site/pubcrawl",
+                "photo": "$baseurl/addon/pubcrawl/activitypub.png",
+                "requires": "local_channel",
+                "categories": [
+                    "Federation"
+                ]
+            },
+            {
+                "name": "Affinity Tool",
+                "label": "Affinity Tool",
+                "url": "https://hz-ddev.ddev.site/affinity",
+                "photo": "icon:arrows",
+                "requires": "local_channel",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Articles",
+                "label": "Articles",
+                "url": "https://hz-ddev.ddev.site/articles/utsuktaspike",
+                "photo": "icon:newspaper",
+                "requires": "local_channel",
+                "categories": [
+                    "Productivity"
+                ]
+            },
+            {
+                "name": "Bookmarks",
+                "label": "Bookmarks",
+                "url": "https://hz-ddev.ddev.site/bookmarks",
+                "photo": "icon:bookmark",
+                "requires": "local_channel",
+                "categories": [
+                    "Productivity"
+                ]
+            },
+            {
+                "name": "Calculator",
+                "label": "Calculator",
+                "url": "https://hz-ddev.ddev.site/calc",
+                "photo": "icon:calculator",
+                "requires": "",
+                "categories": []
+            },
+            {
+                "name": "Calendar",
+                "label": "Calendar",
+                "url": "https://hz-ddev.ddev.site/cdav/calendar, https://hz-ddev.ddev.site/settings/calendar",
+                "photo": "icon:calendar-date",
+                "requires": "local_channel",
+                "categories": [
+                    "Productivity"
+                ]
+            },
+            {
+                "name": "CardDAV",
+                "label": "CardDAV",
+                "url": "https://hz-ddev.ddev.site/cdav/addressbook",
+                "photo": "icon:person-vcard",
+                "requires": "local_channel",
+                "categories": [
+                    "Productivity",
+                    "Personal"
+                ]
+            },
+            {
+                "name": "Cards",
+                "label": "Cards",
+                "url": "https://hz-ddev.ddev.site/cards/utsuktaspike",
+                "photo": "icon:card-text",
+                "requires": "local_channel",
+                "categories": [
+                    "Productivity"
+                ]
+            },
+            {
+                "name": "Cart",
+                "label": "Cart",
+                "url": "https://hz-ddev.ddev.site/cart/utsuktaspike, https://hz-ddev.ddev.site/settings/cart",
+                "photo": "icon:cart",
+                "requires": "local_channel",
+                "categories": [
+                    "E-Commerce"
+                ]
+            },
+            {
+                "name": "Channel",
+                "label": "Channel",
+                "url": "https://hz-ddev.ddev.site/channel/utsuktaspike, https://hz-ddev.ddev.site/settings/channel_home",
+                "photo": "icon:house",
+                "requires": "local_channel",
+                "categories": [
+                    "Personal"
+                ]
+            },
+            {
+                "name": "Channel Export",
+                "label": "Channel Export",
+                "url": "https://hz-ddev.ddev.site/uexport",
+                "photo": "icon:person-down",
+                "requires": "local_channel",
+                "categories": [
+                    "Personal",
+                    "System"
+                ]
+            },
+            {
+                "name": "Channel Sources",
+                "label": "Channel Sources",
+                "url": "https://hz-ddev.ddev.site/sources",
+                "photo": "icon:chat-dots",
+                "requires": "local_channel",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Chatrooms",
+                "label": "Chatrooms",
+                "url": "https://hz-ddev.ddev.site/chat/utsuktaspike",
+                "photo": "icon:chat-text",
+                "requires": "local_channel",
+                "categories": [
+                    "Productivity"
+                ]
+            },
+            {
+                "name": "Connections",
+                "label": "Connections",
+                "url": "https://hz-ddev.ddev.site/connections, https://hz-ddev.ddev.site/settings/connections",
+                "photo": "icon:people",
+                "requires": "local_channel",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Contact Roles",
+                "label": "Contact Roles",
+                "url": "https://hz-ddev.ddev.site/permcats",
+                "photo": "icon:person-lock",
+                "requires": "local_channel",
+                "categories": [
+                    "Access Control"
+                ]
+            },
+            {
+                "name": "Content Import",
+                "label": "Content Import",
+                "url": "https://hz-ddev.ddev.site/content_import",
+                "photo": "icon:folder",
+                "requires": "local_channel",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Diaspora Protocol",
+                "label": "Diaspora Protocol",
+                "url": "https://hz-ddev.ddev.site/diaspora",
+                "photo": "$baseurl/addon/diaspora/diaspora.png",
+                "requires": "local_channel",
+                "categories": [
+                    "Federation"
+                ]
+            },
+            {
+                "name": "Directory",
+                "label": "Directory",
+                "url": "https://hz-ddev.ddev.site/directory, https://hz-ddev.ddev.site/settings/directory",
+                "photo": "icon:diagram-3",
+                "requires": "",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Files",
+                "label": "Files",
+                "url": "https://hz-ddev.ddev.site/cloud/utsuktaspike",
+                "photo": "icon:folder",
+                "requires": "local_channel",
+                "categories": [
+                    "Productivity"
+                ]
+            },
+            {
+                "name": "Gallery",
+                "label": "Gallery",
+                "url": "https://hz-ddev.ddev.site/gallery/utsuktaspike",
+                "photo": "icon:image",
+                "requires": "local_channel",
+                "categories": []
+            },
+            {
+                "name": "Guest Access",
+                "label": "Guest Access",
+                "url": "https://hz-ddev.ddev.site/tokens",
+                "photo": "icon:incognito",
+                "requires": "local_channel",
+                "categories": [
+                    "Access Control"
+                ]
+            },
+            {
+                "name": "Help",
+                "label": "Help",
+                "url": "https://hz-ddev.ddev.site/help",
+                "photo": "icon:question-lg",
+                "requires": "",
+                "categories": [
+                    "System"
+                ]
+            },
+            {
+                "name": "HQ",
+                "label": "HQ",
+                "url": "https://hz-ddev.ddev.site/hq",
+                "photo": "icon:person-circle",
+                "requires": "local_channel",
+                "categories": []
+            },
+            {
+                "name": "Language",
+                "label": "Language",
+                "url": "https://hz-ddev.ddev.site/lang",
+                "photo": "icon:translate",
+                "requires": "",
+                "categories": [
+                    "System"
+                ]
+            },
+            {
+                "name": "Network",
+                "label": "Network",
+                "url": "https://hz-ddev.ddev.site/network, https://hz-ddev.ddev.site/settings/network",
+                "photo": "icon:grid-3x3",
+                "requires": "local_channel",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Notes",
+                "label": "Notes",
+                "url": "https://hz-ddev.ddev.site/notes",
+                "photo": "icon:sticky",
+                "requires": "local_channel",
+                "categories": [
+                    "Personal",
+                    "Productivity"
+                ]
+            },
+            {
+                "name": "NSFW",
+                "label": "NSFW",
+                "url": "https://hz-ddev.ddev.site/nsfw",
+                "photo": "icon:filter-circle",
+                "requires": "local_channel",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "OAuth Apps Manager",
+                "label": "OAuth Apps Manager",
+                "url": "https://hz-ddev.ddev.site/oauth",
+                "photo": "icon:1-circle-fill",
+                "requires": "local_channel",
+                "categories": [
+                    "Access Control"
+                ]
+            },
+            {
+                "name": "OAuth2 Apps Manager",
+                "label": "OAuth2 Apps Manager",
+                "url": "https://hz-ddev.ddev.site/oauth2",
+                "photo": "icon:2-circle-fill",
+                "requires": "local_channel",
+                "categories": [
+                    "Access Control"
+                ]
+            },
+            {
+                "name": "PDL Editor",
+                "label": "PDL Editor",
+                "url": "https://hz-ddev.ddev.site/pdledit_gui",
+                "photo": "icon:columns-gap",
+                "requires": "local_channel",
+                "categories": [
+                    "Appearance"
+                ]
+            },
+            {
+                "name": "Photos",
+                "label": "Photos",
+                "url": "https://hz-ddev.ddev.site/photos/utsuktaspike, https://hz-ddev.ddev.site/settings/photos",
+                "photo": "icon:image",
+                "requires": "local_channel",
+                "categories": [
+                    "Multimedia"
+                ]
+            },
+            {
+                "name": "Post",
+                "label": "Post",
+                "url": "https://hz-ddev.ddev.site/rpost",
+                "photo": "icon:pencil-fill",
+                "requires": "observer",
+                "categories": [
+                    "Productivity"
+                ]
+            },
+            {
+                "name": "Privacy Groups",
+                "label": "Privacy Groups",
+                "url": "https://hz-ddev.ddev.site/group",
+                "photo": "icon:file-lock",
+                "requires": "local_channel",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Public Stream",
+                "label": "Public Stream",
+                "url": "https://hz-ddev.ddev.site/pubstream",
+                "photo": "icon:globe",
+                "requires": "public_stream",
+                "categories": [
+                    "Social"
+                ]
+            },
+            {
+                "name": "Random Channel",
+                "label": "Random Channel",
+                "url": "https://hz-ddev.ddev.site/randprof",
+                "photo": "icon:shuffle",
+                "requires": "",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Remote Diagnostics",
+                "label": "Remote Diagnostics",
+                "url": "https://hz-ddev.ddev.site/zot_probe",
+                "photo": "icon:tools",
+                "requires": "local_channel",
+                "categories": [
+                    "Developer"
+                ]
+            },
+            {
+                "name": "Report Bug",
+                "label": "Report Bug",
+                "url": "https://framagit.org/hubzilla/core/issues?zid=utsuktaspike%40hz-ddev.ddev.site",
+                "photo": "icon:bug",
+                "requires": "",
+                "categories": [
+                    "System"
+                ]
+            },
+            {
+                "name": "Search",
+                "label": "Search",
+                "url": "https://hz-ddev.ddev.site/search",
+                "photo": "icon:search",
+                "requires": "",
+                "categories": []
+            },
+            {
+                "name": "Suggest Channels",
+                "label": "Suggest Channels",
+                "url": "https://hz-ddev.ddev.site/suggest",
+                "photo": "icon:person-lines-fill",
+                "requires": "local_channel",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Superblock",
+                "label": "Superblock",
+                "url": "https://hz-ddev.ddev.site/superblock",
+                "photo": "icon:ban",
+                "requires": "local_channel",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Webpages",
+                "label": "Webpages",
+                "url": "https://hz-ddev.ddev.site/webpages/utsuktaspike",
+                "photo": "icon:layout-text-sidebar",
+                "requires": "local_channel",
+                "categories": [
+                    "Productivity"
+                ]
+            },
+            {
+                "name": "Wiki",
+                "label": "Wiki",
+                "url": "https://hz-ddev.ddev.site/wiki/utsuktaspike",
+                "photo": "icon:pencil-square",
+                "requires": "local_channel",
+                "categories": [
+                    "Productivity"
+                ]
+            }
+        ],
+        "channel_tabs": [],
+        "subject": null,
+        "has_public_stream": true,
+        "frontpage": "page/aristotle/widgets",
+        "startpage": "",
+        "installed_apps": [
+            "https://hz-ddev.ddev.site/cdav/calendar, https://hz-ddev.ddev.site/settings/calendar",
+            "https://hz-ddev.ddev.site/channel/utsuktaspike, https://hz-ddev.ddev.site/settings/channel_home",
+            "https://hz-ddev.ddev.site/connections, https://hz-ddev.ddev.site/settings/connections",
+            "https://hz-ddev.ddev.site/permcats",
+            "https://hz-ddev.ddev.site/directory, https://hz-ddev.ddev.site/settings/directory",
+            "https://hz-ddev.ddev.site/cloud/utsuktaspike",
+            "https://hz-ddev.ddev.site/help",
+            "https://hz-ddev.ddev.site/hq",
+            "https://hz-ddev.ddev.site/network, https://hz-ddev.ddev.site/settings/network",
+            "https://hz-ddev.ddev.site/photos/utsuktaspike, https://hz-ddev.ddev.site/settings/photos",
+            "https://hz-ddev.ddev.site/rpost",
+            "https://hz-ddev.ddev.site/search"
+        ],
+        "subject_frontend_overrides": null,
+        "osm": {
+            "tmsserver": "https://www.openstreetmap.org",
+            "zoom": 16,
+            "marker": 1
+        },
+        "language": "en"
+    }
+}

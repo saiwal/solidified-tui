@@ -1,0 +1,163 @@
+{
+    "data": {
+        "viewer": {
+            "is_local": false,
+            "is_remote": false,
+            "is_admin": false,
+            "is_owner": false,
+            "nick": "",
+            "hash": "",
+            "default_scope": "contacts",
+            "name": "",
+            "addr": "",
+            "avatar": "",
+            "avatar_s": "",
+            "avatar_l": "",
+            "avatar_mime": "",
+            "cover": "",
+            "forum": false,
+            "url": "",
+            "uid": 0,
+            "baseurl": "https://hz-ddev.ddev.site",
+            "location": "",
+            "theme": "",
+            "timezone": "",
+            "startpage": ""
+        },
+        "actions": {
+            "login": "https://hz-ddev.ddev.site/login",
+            "remote_login": "https://hz-ddev.ddev.site/rmagic",
+            "register": "https://hz-ddev.ddev.site/register"
+        },
+        "banner": "Hubzilla DDEV",
+        "sitelogo": "https://hz-ddev.ddev.site/photo/97d0781d-89f1-4973-81a3-2094cbf1bd8b-5?t=1793962532",
+        "sitelocation": "@hz-ddev.ddev.site",
+        "channels": [],
+        "nav_channel_select": false,
+        "pinned": [
+            {
+                "name": "Directory",
+                "label": "Directory",
+                "url": "https://hz-ddev.ddev.site/directory, https://hz-ddev.ddev.site/settings/directory",
+                "photo": "icon:diagram-3",
+                "requires": "",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Help",
+                "label": "Help",
+                "url": "https://hz-ddev.ddev.site/help",
+                "photo": "icon:question-lg",
+                "requires": "",
+                "categories": [
+                    "System"
+                ]
+            },
+            {
+                "name": "Public Stream",
+                "label": "Public Stream",
+                "url": "https://hz-ddev.ddev.site/pubstream",
+                "photo": "icon:globe",
+                "requires": "public_stream",
+                "categories": [
+                    "Social"
+                ]
+            }
+        ],
+        "pinned_paths": [],
+        "featured": [],
+        "system_apps": [
+            {
+                "name": "Calculator",
+                "label": "Calculator",
+                "url": "https://hz-ddev.ddev.site/calc",
+                "photo": "icon:calculator",
+                "requires": "",
+                "categories": []
+            },
+            {
+                "name": "Directory",
+                "label": "Directory",
+                "url": "https://hz-ddev.ddev.site/directory, https://hz-ddev.ddev.site/settings/directory",
+                "photo": "icon:diagram-3",
+                "requires": "",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Help",
+                "label": "Help",
+                "url": "https://hz-ddev.ddev.site/help",
+                "photo": "icon:question-lg",
+                "requires": "",
+                "categories": [
+                    "System"
+                ]
+            },
+            {
+                "name": "Language",
+                "label": "Language",
+                "url": "https://hz-ddev.ddev.site/lang",
+                "photo": "icon:translate",
+                "requires": "",
+                "categories": [
+                    "System"
+                ]
+            },
+            {
+                "name": "Public Stream",
+                "label": "Public Stream",
+                "url": "https://hz-ddev.ddev.site/pubstream",
+                "photo": "icon:globe",
+                "requires": "public_stream",
+                "categories": [
+                    "Social"
+                ]
+            },
+            {
+                "name": "Random Channel",
+                "label": "Random Channel",
+                "url": "https://hz-ddev.ddev.site/randprof",
+                "photo": "icon:shuffle",
+                "requires": "",
+                "categories": [
+                    "Networking"
+                ]
+            },
+            {
+                "name": "Report Bug",
+                "label": "Report Bug",
+                "url": "https://framagit.org/hubzilla/core/issues",
+                "photo": "icon:bug",
+                "requires": "",
+                "categories": [
+                    "System"
+                ]
+            },
+            {
+                "name": "Search",
+                "label": "Search",
+                "url": "https://hz-ddev.ddev.site/search",
+                "photo": "icon:search",
+                "requires": "",
+                "categories": []
+            }
+        ],
+        "channel_tabs": [],
+        "subject": null,
+        "has_public_stream": true,
+        "frontpage": "page/aristotle/widgets",
+        "startpage": "",
+        "installed_apps": [],
+        "subject_frontend_overrides": null,
+        "osm": {
+            "tmsserver": "https://www.openstreetmap.org",
+            "zoom": 16,
+            "marker": 1
+        },
+        "language": "en"
+    }
+}
