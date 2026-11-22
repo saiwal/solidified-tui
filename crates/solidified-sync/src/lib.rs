@@ -1,8 +1,10 @@
 //! Content pull/push engine and notification sources (SYNC-DESIGN Part A).
 
 mod flush;
+mod transport;
 
 pub use flush::{FlushReport, UNKNOWN_DELAY, flush_outbox};
+pub use transport::{POLL_IDLE, POLL_WATCHED, PollingTransport, Transport, store_notifications};
 
 use solidified_api::{ApiError, AuthProvider, Client, Item, Order};
 use solidified_store::{Account, ItemRow, Store};

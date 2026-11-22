@@ -27,6 +27,12 @@ pub enum Action {
         target: String,
         like: bool,
     },
+    /// Mark one hub notification (and its siblings about the same post) seen.
+    NotifySeen {
+        notify_id: i64,
+    },
+    /// Mark every hub notification seen.
+    NotifyAllSeen,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +40,8 @@ pub enum OutboxKind {
     Post,
     Comment,
     React,
+    NotifySeen,
+    NotifyAllSeen,
 }
 
 impl OutboxKind {
@@ -42,6 +50,8 @@ impl OutboxKind {
             OutboxKind::Post => "post",
             OutboxKind::Comment => "comment",
             OutboxKind::React => "react",
+            OutboxKind::NotifySeen => "notify_seen",
+            OutboxKind::NotifyAllSeen => "notify_all_seen",
         }
     }
 
@@ -49,13 +59,15 @@ impl OutboxKind {
         match s {
             "post" => OutboxKind::Post,
             "comment" => OutboxKind::Comment,
+            "notify_seen" => OutboxKind::NotifySeen,
+            "notify_all_seen" => OutboxKind::NotifyAllSeen,
             _ => OutboxKind::React,
         }
     }
 
     /// Can a retry after a lost response create a duplicate?
     pub fn is_idempotent(self) -> bool {
-        self == OutboxKind::React
+        !matches!(self, OutboxKind::Post | OutboxKind::Comment)
     }
 }
 
@@ -268,6 +280,47 @@ impl Store {
                     )?,
                 }
             }
+            Action::NotifySeen { notify_id } => {
+                // Mirror the hub: siblings about the same post are marked too (`Notify.php:40-47`).
+                tx.execute(
+                    "UPDATE notifications SET seen = 1 WHERE hub = ?1 AND channel = ?2
+                       AND (notify_id = ?3 OR (b64mid != '' AND b64mid =
+                            (SELECT b64mid FROM notifications WHERE hub = ?1 AND channel = ?2
+                               AND notify_id = ?3)))",
+                    params![acct.hub, acct.channel, notify_id],
+                )?;
+                let target = notify_id.to_string();
+                insert(
+                    &tx,
+                    acct,
+                    &new_key(),
+                    OutboxKind::NotifySeen,
+                    &target,
+                    "",
+                    "",
+                    None,
+                    None,
+                    "",
+                )?
+            }
+            Action::NotifyAllSeen => {
+                tx.execute(
+                    "UPDATE notifications SET seen = 1 WHERE hub = ?1 AND channel = ?2",
+                    params![acct.hub, acct.channel],
+                )?;
+                insert(
+                    &tx,
+                    acct,
+                    &new_key(),
+                    OutboxKind::NotifyAllSeen,
+                    "",
+                    "",
+                    "",
+                    None,
+                    None,
+                    "",
+                )?
+            }
         };
         tx.commit()?;
         Ok(id)
@@ -314,7 +367,7 @@ impl Store {
     /// After a crash: a `sending` row may or may not have reached the server.
     pub fn recover_interrupted(&self) -> Result<usize, Error> {
         self.conn.execute(
-            "UPDATE outbox SET state = CASE kind WHEN 'react' THEN 'pending' ELSE 'unknown' END
+            "UPDATE outbox SET state = CASE WHEN kind IN ('post', 'comment') THEN 'unknown' ELSE 'pending' END
              WHERE state = 'sending'",
             [],
         )
@@ -410,6 +463,13 @@ impl Store {
              WHERE hub = ?1 AND channel = ?2 AND uuid = (SELECT target FROM outbox WHERE id = ?5)",
             params![acct.hub, acct.channel, liked, like_count, id],
         )?;
+        sent(&tx, id, "")?;
+        tx.commit()
+    }
+
+    /// An action with nothing to reconcile locally (mark-seen kinds) reached the hub.
+    pub fn finish_simple(&mut self, id: i64) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
         sent(&tx, id, "")?;
         tx.commit()
     }
@@ -656,6 +716,8 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
                 )?;
             }
         }
+        // The next poll restores the hub's seen state.
+        OutboxKind::NotifySeen | OutboxKind::NotifyAllSeen => {}
     }
     tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
     Ok(true)

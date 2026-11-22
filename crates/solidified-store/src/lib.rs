@@ -3,6 +3,7 @@
 //! Knows nothing about the HTTP API: callers map API models to the row types here.
 
 mod items;
+mod notifications;
 mod outbox;
 
 use std::path::Path;
@@ -11,6 +12,7 @@ use std::time::Duration;
 use rusqlite::{Connection, params};
 
 pub use items::ItemRow;
+pub use notifications::{NotificationRow, notify_key, outbox_failed_key};
 pub use outbox::{Action, OutboxKind, OutboxRow, OutboxState};
 pub use rusqlite::Error;
 
@@ -84,6 +86,29 @@ const MIGRATIONS: &[&str] = &[
         body TEXT NOT NULL,
         updated_at TEXT NOT NULL DEFAULT (datetime('now')),
         PRIMARY KEY (hub, channel, target)
+    );",
+    // 3: hub notifications and the desktop-alert dedupe table (SYNC-DESIGN A4).
+    "CREATE TABLE notifications (
+        hub TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        notify_id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        url TEXT NOT NULL,
+        photo TEXT NOT NULL,
+        when_text TEXT NOT NULL,
+        message TEXT NOT NULL,
+        link TEXT NOT NULL,
+        b64mid TEXT NOT NULL,
+        seen INTEGER NOT NULL,
+        fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (hub, channel, notify_id)
+    );
+    CREATE TABLE notified (
+        hub TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        key TEXT NOT NULL,
+        at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (hub, channel, key)
     );",
 ];
 

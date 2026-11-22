@@ -16,6 +16,9 @@ serde_json.workspace = true
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 anyhow = "1.0.104"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+serde.workspace = true
+toml = "1.2.2"
 clap = { version = "4.6.9", features = ["derive"] }
 directories = "6.0.0"
 ratatui = "0.30.2"
@@ -25,3 +28,11 @@ keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "as
 
 [lints]
 workspace = true
+
+# Desktop notifications. Linux/BSD: one D-Bus call through the zbus 4 that keyring
+# already pulls in (notify-rust would add a second zbus major). Elsewhere: notify-rust.
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+zbus = { version = "4.4.0", default-features = false, features = ["blocking"] }
+
+[target.'cfg(any(target_os = "macos", windows))'.dependencies]
+notify-rust = "4.19.0"

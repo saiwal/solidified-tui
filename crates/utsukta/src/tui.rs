@@ -13,12 +13,22 @@ use ratatui::widgets::{Block, Clear, List, ListItem, ListState, Paragraph, Wrap}
 use ratatui::{DefaultTerminal, Frame};
 use serde_json::Value;
 use solidified_render::plain_text;
-use solidified_store::{Account, Action, ItemRow, OutboxKind, OutboxRow, OutboxState, Store};
+use solidified_store::{
+    Account, Action, ItemRow, NotificationRow, OutboxKind, OutboxRow, OutboxState, Store,
+};
 
 use crate::{ago, ipc};
 
 /// ponytail: the feed loads one fixed window; paging on scroll comes with the real Feed view.
 const FEED_WINDOW: u32 = 500;
+/// The hub only ever returns its newest 50, so a few more covers history.
+const NOTIFICATIONS_SHOWN: u32 = 100;
+
+/// Keeps a selection valid after the list changed length.
+fn clamp(list: &mut ListState, len: usize) {
+    let sel = list.selected().unwrap_or(0);
+    list.select((len > 0).then(|| sel.min(len - 1)));
+}
 
 enum Msg {
     Input(Event),
@@ -48,6 +58,10 @@ enum Mode {
         rows: Vec<OutboxRow>,
         list: ListState,
     },
+    Notifications {
+        rows: Vec<NotificationRow>,
+        list: ListState,
+    },
 }
 
 struct App {
@@ -58,6 +72,7 @@ struct App {
     list: ListState,
     queued: usize,
     failed: usize,
+    unread: u32,
     mode: Mode,
     daemon: Daemon,
     notice: Option<String>,
@@ -84,10 +99,17 @@ impl App {
         let sel = self.list.selected().unwrap_or(0);
         self.list
             .select((!self.rows.is_empty()).then(|| sel.min(self.rows.len() - 1)));
-        if let Mode::Outbox { rows, list } = &mut self.mode {
-            *rows = open;
-            let sel = list.selected().unwrap_or(0);
-            list.select((!rows.is_empty()).then(|| sel.min(rows.len() - 1)));
+        self.unread = self.store.unseen_count(&a)?;
+        match &mut self.mode {
+            Mode::Outbox { rows, list } => {
+                *rows = open;
+                clamp(list, rows.len());
+            }
+            Mode::Notifications { rows, list } => {
+                *rows = self.store.notifications(&a, NOTIFICATIONS_SHOWN)?;
+                clamp(list, rows.len());
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -146,6 +168,7 @@ pub fn run(store: Store, accounts: Vec<Account>, socket: PathBuf) -> Result<()> 
         list: ListState::default(),
         queued: 0,
         failed: 0,
+        unread: 0,
         mode: Mode::Feed,
         daemon: Daemon::NotRunning,
         notice: None,
@@ -282,6 +305,34 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                 _ => {}
             }
         }
+        Mode::Notifications { rows, list } => {
+            let sel = list.selected().and_then(|i| rows.get(i)).cloned();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => app.mode = Mode::Feed,
+                KeyCode::Char('j') | KeyCode::Down => list.select_next(),
+                KeyCode::Char('k') | KeyCode::Up => list.select_previous(),
+                KeyCode::Char('a') => {
+                    app.enqueue(Action::NotifyAllSeen)?;
+                    app.notice = Some("All marked read.".into());
+                }
+                KeyCode::Enter => {
+                    let Some(n) = sel else { return Ok(true) };
+                    if !n.seen {
+                        app.enqueue(Action::NotifySeen {
+                            notify_id: n.notify_id,
+                        })?;
+                    }
+                    // Jump to the post when it's in the cached feed.
+                    if let Some(i) = app.rows.iter().position(|r| r.uuid == n.b64mid) {
+                        app.list.select(Some(i));
+                        app.mode = Mode::Feed;
+                    } else if !n.link.is_empty() {
+                        app.notice = Some(format!("Not in the cached feed: {}", n.link));
+                    }
+                }
+                _ => {}
+            }
+        }
         Mode::Feed => {
             app.notice = None;
             let move_by = |app: &mut App, d: isize| {
@@ -356,6 +407,14 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                         app.mode = Mode::Outbox { rows, list };
                     }
                 }
+                KeyCode::Char('n') => {
+                    if let Some(a) = app.acct().cloned() {
+                        let rows = app.store.notifications(&a, NOTIFICATIONS_SHOWN)?;
+                        let mut list = ListState::default();
+                        list.select((!rows.is_empty()).then_some(0));
+                        app.mode = Mode::Notifications { rows, list };
+                    }
+                }
                 _ => {}
             }
         }
@@ -414,7 +473,9 @@ fn draw(f: &mut Frame, app: &mut App) {
     draw_status(f, app, status);
     let hint = match app.mode {
         Mode::Feed => {
-            let mut k = " c post  r reply  l like  s sync  o outbox  j/k move  q quit".to_owned();
+            let mut k =
+                " c post  r reply  l like  n notifications  o outbox  s sync  j/k move  q quit"
+                    .to_owned();
             if app.accounts.len() > 1 {
                 k.push_str("  Tab account");
             }
@@ -422,6 +483,9 @@ fn draw(f: &mut Frame, app: &mut App) {
         }
         Mode::Compose { .. } => " Ctrl+S send  Esc close (keeps a draft)  Enter new line".into(),
         Mode::Outbox { .. } => " Enter retry  d discard (text goes to drafts)  Esc back".into(),
+        Mode::Notifications { .. } => {
+            " Enter mark read + go to post  a mark all read  Esc back".into()
+        }
     };
     f.render_widget(Line::from(hint), keys);
 
@@ -463,6 +527,8 @@ fn draw(f: &mut Frame, app: &mut App) {
                         OutboxKind::Comment => format!("reply: {}", plain_text(&r.body)),
                         OutboxKind::React if r.desired == Some(false) => "unlike".into(),
                         OutboxKind::React => "like".into(),
+                        OutboxKind::NotifySeen => "mark notification read".into(),
+                        OutboxKind::NotifyAllSeen => "mark all notifications read".into(),
                     };
                     let mut lines = vec![Line::from(vec![
                         state,
@@ -480,6 +546,38 @@ fn draw(f: &mut Frame, app: &mut App) {
             let block = Block::bordered().title(" Outbox ");
             if items.is_empty() {
                 f.render_widget(Paragraph::new("Nothing queued.").block(block), area);
+            } else {
+                f.render_stateful_widget(
+                    List::new(items)
+                        .block(block)
+                        .highlight_style(Style::new().reversed()),
+                    area,
+                    list,
+                );
+            }
+        }
+        Mode::Notifications { rows, list } => {
+            let area = centered(body, 90, 80);
+            let width = area.width.saturating_sub(6) as usize;
+            let items: Vec<ListItem> = rows
+                .iter()
+                .map(|n| {
+                    // Unread is marked by text and weight, not colour alone.
+                    let (mark, name) = if n.seen {
+                        ("  ".into(), Span::from(n.name.clone()))
+                    } else {
+                        ("● ".bold(), Span::from(n.name.clone()).bold())
+                    };
+                    ListItem::new(vec![
+                        Line::from(vec![mark, name, format!("  {}", short_time(&n.when)).dim()]),
+                        Line::from(format!("  {}", one_line(&n.message, width))),
+                    ])
+                })
+                .collect();
+            f.render_widget(Clear, area);
+            let block = Block::bordered().title(format!(" Notifications · {} unread ", app.unread));
+            if items.is_empty() {
+                f.render_widget(Paragraph::new("No notifications yet.").block(block), area);
             } else {
                 f.render_stateful_widget(
                     List::new(items)
@@ -514,6 +612,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 spans.push(format!(" · {e}").bold());
             }
         }
+    }
+    if app.unread > 0 {
+        spans.push(format!(" · {} unread (n)", app.unread).bold());
     }
     if app.queued > 0 {
         spans.push(format!(" · {} queued", app.queued).into());

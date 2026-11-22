@@ -82,10 +82,10 @@ pending ──send──▶ sending ──2xx───────────�
 
 Transport (ARCHITECTURE §6) decides *when*; this decides *what*.
 
-1. Poll `/sse_bs` for bucket counts (cheap). If any count rose, or every 5 min regardless, fetch `/spa/notifications`.
+1. Poll `/spa/notifications` (30 s while a TUI is subscribed, 2 min otherwise, backoff to 5 min on errors) and act only when the `(notify_id, seen)` list changed. Also fetched in every pull cycle, so `sync_now` refreshes it. **Not** `/sse_bs`: its GET clears the browser's pending toasts (API-ASSUMPTIONS §8).
 2. Upsert rows by `notify_id`. For each unseen row whose key is not in `notified`, queue a desktop alert and insert into `notified` in the same transaction, so restarts never re-alert.
 3. Coalesce: more than 3 new alerts in one pass → one summary alert ("7 new notifications").
-4. Apply per-type toggles and quiet hours before showing; suppressed alerts still go into `notified`.
+4. Apply the switches (`hub`, `outbox_failures`; the hub sends no finer type, SERVER-GAPS G5), `desktop`, and quiet hours (local time, may wrap midnight) before showing; suppressed alerts still go into `notified`. Config: `config.toml` `[notifications]`, documented in `crates/utsukta/src/config.rs`.
 5. Sources outside the hub feed the same path with synthetic keys: `conflict:<path>:<date>`, `outbox_failed:<id>`, `delete_guard:<pass id>`.
 6. `when` is hub-local time (API-ASSUMPTIONS §9); stored as given and shown as relative time.
 

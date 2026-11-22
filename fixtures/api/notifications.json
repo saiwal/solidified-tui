@@ -1,0 +1,37 @@
+{
+    "data": [
+        {
+            "notify_id": 358,
+            "notify_link": "https://hz-ddev.ddev.site/display/2cc085a4-42fe-4c6d-b3df-5a83c8a69306",
+            "name": "Fixture Friend",
+            "url": "https://hz-ddev.ddev.site/channel/fixturefriend",
+            "photo": "https://hz-ddev.ddev.site/photo/profile/m/1",
+            "when": "2026-11-22 23:45:55",
+            "message": "commented on your post",
+            "seen": false,
+            "b64mid": "2cc085a4-42fe-4c6d-b3df-5a83c8a69306"
+        },
+        {
+            "notify_id": 359,
+            "notify_link": "https://hz-ddev.ddev.site/display/2cc085a4-42fe-4c6d-b3df-5a83c8a69306",
+            "name": "Other Person",
+            "url": "https://hz-ddev.ddev.site/channel/otherperson",
+            "photo": "https://hz-ddev.ddev.site/photo/profile/m/1",
+            "when": "2026-11-22 23:45:55",
+            "message": "liked your post",
+            "seen": false,
+            "b64mid": "2cc085a4-42fe-4c6d-b3df-5a83c8a69306"
+        },
+        {
+            "notify_id": 360,
+            "notify_link": "https://hz-ddev.ddev.site/display/8feaf89e-2e8e-495b-b73b-da5edb3fe078",
+            "name": "Fixture Friend",
+            "url": "https://hz-ddev.ddev.site/channel/fixturefriend",
+            "photo": "https://hz-ddev.ddev.site/photo/profile/m/1",
+            "when": "2026-11-22 22:45:55",
+            "message": "mentioned you in a post",
+            "seen": true,
+            "b64mid": "8feaf89e-2e8e-495b-b73b-da5edb3fe078"
+        }
+    ]
+}

@@ -72,3 +72,29 @@ pub struct Viewer {
     #[serde(default)]
     pub addr: String,
 }
+
+/// A row of `GET /spa/notifications` (`Handlers/Notifications.php:58-79`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Notification {
+    /// Stable id of the hub's `notify` row: the dedupe key for desktop alerts.
+    pub notify_id: i64,
+    #[serde(default)]
+    pub notify_link: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub photo: String,
+    /// In the **hub's** timezone, not UTC (API-ASSUMPTIONS §9).
+    #[serde(default)]
+    pub when: String,
+    /// Plain text, e.g. "commented on your post"; the actor is in `name`.
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub seen: bool,
+    /// Item uuid for item notifications, else empty.
+    #[serde(default)]
+    pub b64mid: String,
+}

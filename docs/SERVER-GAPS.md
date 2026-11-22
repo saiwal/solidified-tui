@@ -62,9 +62,11 @@ Priority: **P1** blocks a target design goal; **P2** costs correctness or effici
 
 **Today:** `/spa/notifications` returns a fixed 50-row window, unseen first, no paging, no count (it computes `unseenTotal` but doesn't return it, `Notifications.php:34-38`). `when` is converted to the server's timezone (`:74`). Per-bucket counts live in core's `/sse_bs`, whose paging is session-stateful.
 
-**Proposal:** add `meta.unseen` (the computed total), `?after_id=<notify_id>` for incremental fetch, and return `created` in UTC alongside `when`. Optionally `GET /spa/notifications/counts` returning the `/sse_bs` bucket counts without session side effects.
+Two more found in step 4: rows carry **no type** (`ntype` isn't returned), so a client can't offer per-type alert settings (comments vs likes vs mentions); and core's `/sse_bs`, the only source of bucket counts, **clears the channel's pending browser toasts on every GET** (API-ASSUMPTIONS §8), so it is unusable for a second client.
 
-**Client meanwhile:** poll `/spa/notifications`, dedupe on `notify_id`; counts from `/sse_bs`; timestamps stored as hub-local strings.
+**Proposal:** add `meta.unseen` (the computed total), `?after_id=<notify_id>` for incremental fetch, `created` in UTC alongside `when`, and `ntype` (or a named `type`: comment, like, mention, dm, intro…) per row. Add `GET /spa/notifications/counts` returning the bucket counts with no session or XConfig side effects.
+
+**Client meanwhile:** poll `/spa/notifications` (30 s with a TUI open, 2 min otherwise), dedupe on `notify_id`; no bucket counts; alert switches are only "hub" and "outbox failures"; timestamps stored as hub-local strings.
 
 ---
 

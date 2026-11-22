@@ -1,5 +1,7 @@
+mod config;
 mod daemon;
 mod ipc;
+mod notify;
 mod secrets;
 mod tui;
 
@@ -328,9 +330,10 @@ fn status() -> Result<()> {
             .filter(|r| r.state == OutboxState::Failed)
             .collect();
         println!(
-            "{}@{}: {} queued, {} failed",
+            "{}@{}: {} unread notifications, {} queued, {} failed",
             acct.channel,
             acct.hub,
+            store.unseen_count(&acct)?,
             open.len() - failed.len(),
             failed.len()
         );

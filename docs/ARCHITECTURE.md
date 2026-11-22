@@ -100,7 +100,7 @@ Outbox states: `pending → sending → sent` | `→ retry_wait → sending` | `
 
 - `PullEngine`: one function per resource (`network`, `hq`, `notifications`, `chat`, `connections`). Each reads its cursor, fetches via the best strategy the hub supports (window re-fetch today, `changed_since` when probed), writes rows and the cursor in one transaction, and returns a `Changes` summary that the daemon turns into IPC events and notifications.
 - `OutboxFlusher`: picks due rows, sends, applies the result; exponential backoff with full jitter (base 2 s, cap 15 min); 408/429/5xx/network → retry; other 4xx → `failed`.
-- `Transport` trait: `async fn next_event(&mut self) -> Event`. `PollingTransport` computes its own interval (5–30 s while a TUI is subscribed, 2–10 min idle, backed off further after errors). `WsTransport` is a stub until SERVER-GAPS G8.
+- `Transport` trait: `async fn next(&mut self) -> Result<Vec<Notification>>`, resolving when the hub's notifications changed. `PollingTransport` (30 s while a TUI is subscribed, 2 min idle, error backoff to 5 min) is the only implementation; a websocket one plugs in at the marked spot in `daemon.rs::load_sessions` once SERVER-GAPS G8 exists. The daemon runs one transport task per account (`tokio::spawn`, client shared via `Arc`) and receives its results over a channel.
 - Health: online = last request outcome; while offline, probe `GET /spa/csrf` with backoff. OS network flags are only hints.
 
 ## 7. Daemon
@@ -115,7 +115,7 @@ Current-thread tokio runtime. A single `select!` loop over:
 
 DAV transfers run as bounded concurrent tasks (default 2) inside the same runtime; hashing large files uses `spawn_blocking`.
 
-Notifications: `notify-rust` behind a small `Notifier` trait so a missing D-Bus logs once and disables alerts instead of failing. Quiet hours, per-type toggles and coalescing (more than N in one pass → a single summary) apply before calling it.
+Notifications: `utsukta/src/notify.rs`. `plan()` (pure) applies the switches, quiet hours and coalescing (more than `max_individual` → one summary); `show()` is one blocking call run via `spawn_blocking`. On Linux/BSD it's a direct `org.freedesktop.Notifications.Notify` call over the zbus 4 that keyring already brings in (notify-rust would add a second zbus major, verified with `cargo tree`); on macOS/Windows it's `notify-rust`. A failing call logs once and disables alerts until restart. Clicking an alert does not open the TUI (documented limitation).
 
 Service install (`daemon install|uninstall`, **not built yet**: deferred to delivery step 7 with packaging; run `utsukta daemon` by hand until then) writes and enables: systemd user unit (Linux), launchd agent plist (macOS), a Task Scheduler logon task (Windows). Templates are embedded with `include_str!`.
 

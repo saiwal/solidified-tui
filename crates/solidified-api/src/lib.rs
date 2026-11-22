@@ -8,7 +8,7 @@ mod models;
 pub use auth::{AuthProvider, Cookies, Credentials, Hub, SessionAuth};
 pub use client::{Client, Created, LikeResult, Order, http_client};
 pub use error::ApiError;
-pub use models::{Item, Page, PageMeta, Person, Viewer};
+pub use models::{Item, Notification, Page, PageMeta, Person, Viewer};
 
 /// The HTTP client type `http_client()` returns, so callers needn't depend on reqwest.
 pub type HttpClient = reqwest::Client;

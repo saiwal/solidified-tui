@@ -123,6 +123,22 @@ async fn send<A: AuthProvider>(
                 store.finish_react(acct, row.id, r.liked(), r.like_count)?;
             }
         }
+        OutboxKind::NotifySeen => {
+            let id: i64 = row
+                .target
+                .parse()
+                .map_err(|_| ApiError::Invalid(format!("bad notification id {:?}", row.target)))?;
+            match client.mark_notification_seen(id).await {
+                // Already gone on the hub: nothing left to mark.
+                Ok(()) | Err(ApiError::Rejected { status: 404, .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+            store.finish_simple(row.id)?;
+        }
+        OutboxKind::NotifyAllSeen => {
+            client.mark_all_notifications_seen().await?;
+            store.finish_simple(row.id)?;
+        }
     }
     Ok(())
 }

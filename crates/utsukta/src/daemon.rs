@@ -5,16 +5,26 @@
 
 use std::fs::{File, TryLockError};
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
-use solidified_api::{ApiError, Client, Cookies, SessionAuth};
-use solidified_store::{Account, Store};
-use solidified_sync::{SyncError, flush_outbox, sync_account};
+use solidified_api::{ApiError, Client, Cookies, Notification, SessionAuth};
+use solidified_store::{Account, OutboxKind, Store, notify_key, outbox_failed_key};
+use solidified_sync::{
+    PollingTransport, SyncError, Transport, flush_outbox, store_notifications, sync_account,
+};
+use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 
+use crate::config::{self, NotifyConfig};
+use crate::notify::{self, Alert};
 use crate::secrets::{self, Kind};
+
+/// What a transport task hands the main loop.
+type NotifyMsg = (Account, Result<Vec<Notification>, String>);
 
 /// Pull interval while a TUI is subscribed / while nobody is watching (SYNC-DESIGN A1).
 const PULL_WATCHED: Duration = Duration::from_secs(60);
@@ -45,8 +55,18 @@ pub fn try_lock(data_dir: &Path) -> Result<Option<File>> {
 /// outside async code (see `secrets`).
 pub struct Session {
     pub acct: Account,
-    pub client: Client<SessionAuth>,
+    pub client: Arc<Client<SessionAuth>>,
     saved: Cookies,
+    /// The account's notification transport task (daemon only).
+    transport: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(t) = &self.transport {
+            t.abort();
+        }
+    }
 }
 
 impl Session {
@@ -66,8 +86,9 @@ impl Session {
         let auth = SessionAuth::new(http.clone(), hub.clone(), saved.clone(), creds);
         Ok(Some(Self {
             acct: acct.clone(),
-            client: Client::new(http.clone(), hub, auth),
+            client: Arc::new(Client::new(http.clone(), hub, auth)),
             saved,
+            transport: None,
         }))
     }
 
@@ -88,6 +109,8 @@ enum Cmd {
 }
 
 pub fn run(data_dir: &Path) -> Result<()> {
+    // Validate the config before anything else, so a typo fails before "running".
+    let cfg = config::load(config::path().as_deref())?.notifications;
     let Some(_lock) = try_lock(data_dir)? else {
         bail!(
             "another utsukta daemon (or a running `utsukta sync`) already uses {}",
@@ -115,19 +138,19 @@ pub fn run(data_dir: &Path) -> Result<()> {
         .enable_all()
         .build()?;
     let socket = crate::ipc::socket_path(data_dir);
-    let result = runtime.block_on(serve(store, &socket));
+    let result = runtime.block_on(serve(store, &socket, cfg));
     let _ = std::fs::remove_file(&socket);
     info!("daemon stopped");
     result
 }
 
 #[cfg(not(unix))]
-async fn serve(_: Store, _: &Path) -> Result<()> {
+async fn serve(_: Store, _: &Path, _: NotifyConfig) -> Result<()> {
     bail!("the daemon is not supported on this platform yet")
 }
 
 #[cfg(unix)]
-async fn serve(mut store: Store, socket: &Path) -> Result<()> {
+async fn serve(mut store: Store, socket: &Path, cfg: NotifyConfig) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::signal::unix::{SignalKind, signal};
     use tokio::sync::{broadcast, mpsc, watch};
@@ -147,6 +170,9 @@ async fn serve(mut store: Store, socket: &Path) -> Result<()> {
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let http = solidified_api::http_client()?;
+    let (ntx, mut nrx) = mpsc::unbounded_channel::<NotifyMsg>();
+    let watched = Arc::new(AtomicBool::new(false));
+    let mut desktop_broken = false;
     let mut sessions: Vec<Session> = Vec::new();
     let mut next_pull = Instant::now();
     let mut probe = PROBE_MIN;
@@ -161,19 +187,32 @@ async fn serve(mut store: Store, socket: &Path) -> Result<()> {
             .min()
             .map(|t| Instant::now() + Duration::from_secs(t.saturating_sub(now).max(0) as u64));
         let wake = flush_at.map_or(next_pull, |f| f.min(next_pull));
+        watched.store(events.receiver_count() > 0, Ordering::Relaxed);
         tokio::select! {
             _ = tokio::time::sleep_until(wake.into()) => {}
             cmd = cmd_rx.recv() => match cmd {
                 Some(Cmd::SyncNow) => next_pull = Instant::now(),
                 Some(Cmd::Flush) | None => {}
             },
+            Some((acct, res)) = nrx.recv() => {
+                match res {
+                    Ok(list) => {
+                        store_notifications(&mut store, &acct, &list)?;
+                        if deliver(&mut store, &acct, &cfg, &mut desktop_broken).await? {
+                            let _ = events.send(json!({"v": 1, "event": "changed", "resource": "notifications"}).to_string());
+                        }
+                    }
+                    Err(e) => warn!(account = %acct.channel, "notifications: {e}"),
+                }
+                continue;
+            }
             _ = tokio::signal::ctrl_c() => return Ok(()),
             _ = sigterm.recv() => return Ok(()),
         }
 
         let pulling = Instant::now() >= next_pull;
         if pulling || sessions.is_empty() {
-            sessions = load_sessions(&store, sessions, &http).await?;
+            sessions = load_sessions(&store, sessions, &http, &ntx, &watched).await?;
         }
         let mut changed = false;
         let mut offline = false;
@@ -191,6 +230,14 @@ async fn serve(mut store: Store, socket: &Path) -> Result<()> {
             };
             match r {
                 Ok((f, pulled)) => {
+                    if pulling {
+                        // Also on demand (`s` in the TUI), not only on the transport's timer.
+                        match s.client.notifications().await {
+                            Ok(list) => store_notifications(&mut store, &s.acct, &list)?,
+                            Err(e) => warn!(account = %s.acct.channel, "notifications: {e}"),
+                        }
+                    }
+                    changed |= deliver(&mut store, &s.acct, &cfg, &mut desktop_broken).await?;
                     if f.sent + f.failed + f.unknown + f.retrying + pulled > 0 {
                         changed = true;
                         info!(account = %s.acct.channel, sent = f.sent, failed = f.failed,
@@ -255,12 +302,68 @@ async fn serve(mut store: Store, socket: &Path) -> Result<()> {
     }
 }
 
+/// Shows desktop alerts for new hub notifications and newly failed outbox rows,
+/// then records them all as notified (also the suppressed ones) so nothing
+/// alerts twice (SYNC-DESIGN A4). Returns whether anything new was recorded.
+async fn deliver(
+    store: &mut Store,
+    acct: &Account,
+    cfg: &NotifyConfig,
+    broken: &mut bool,
+) -> Result<bool> {
+    let mut keys = Vec::new();
+    let mut alerts = Vec::new();
+    for n in store.unnotified(acct)? {
+        keys.push(notify_key(n.notify_id));
+        if cfg.hub {
+            alerts.push(Alert {
+                summary: n.name,
+                body: n.message,
+            });
+        }
+    }
+    for r in store.unnotified_failures(acct)? {
+        keys.push(outbox_failed_key(r.id));
+        if cfg.outbox_failures {
+            let what = match r.kind {
+                OutboxKind::Post => "post",
+                OutboxKind::Comment => "reply",
+                OutboxKind::React => "like",
+                OutboxKind::NotifySeen | OutboxKind::NotifyAllSeen => "read marker",
+            };
+            alerts.push(Alert {
+                summary: format!("Couldn't send your {what}"),
+                body: format!("{} (see `o` in the TUI)", r.last_error),
+            });
+        }
+    }
+    if keys.is_empty() {
+        return Ok(false);
+    }
+    let shown = notify::plan(cfg, &alerts, chrono::Local::now().time());
+    info!(account = %acct.channel, new = keys.len(), shown = shown.len(), "alerts");
+    if !*broken && !shown.is_empty() {
+        // Blocking D-Bus call: off the async thread (see `notify`).
+        let r =
+            tokio::task::spawn_blocking(move || shown.iter().try_for_each(notify::show)).await?;
+        if let Err(e) = r {
+            // No notification daemon (headless, no D-Bus): say so once, keep running.
+            warn!("desktop notifications unavailable, disabled until restart: {e}");
+            *broken = true;
+        }
+    }
+    store.mark_notified(acct, &keys)?;
+    Ok(true)
+}
+
 /// Keeps existing sessions and loads accounts added since (e.g. `utsukta login`
-/// while the daemon runs).
+/// while the daemon runs), starting a notification transport for each.
 async fn load_sessions(
     store: &Store,
     mut have: Vec<Session>,
     http: &solidified_api::HttpClient,
+    ntx: &UnboundedSender<NotifyMsg>,
+    watched: &Arc<AtomicBool>,
 ) -> Result<Vec<Session>> {
     let accounts = store.accounts()?;
     have.retain(|s| accounts.contains(&s.acct));
@@ -270,8 +373,19 @@ async fn load_sessions(
         }
         let http = http.clone();
         let loaded = tokio::task::spawn_blocking(move || Session::load(&acct, &http)).await??;
-        if let Some(s) = loaded {
+        if let Some(mut s) = loaded {
             info!(account = %s.acct.channel, hub = %s.acct.hub, "account loaded");
+            // ws: prefer a websocket transport here once a hub offers one (SERVER-GAPS G8).
+            let mut t = PollingTransport::new(s.client.clone(), watched.clone());
+            let (tx, acct) = (ntx.clone(), s.acct.clone());
+            s.transport = Some(tokio::spawn(async move {
+                loop {
+                    let r = t.next().await.map_err(|e| e.to_string());
+                    if tx.send((acct.clone(), r)).is_err() {
+                        return;
+                    }
+                }
+            }));
             have.push(s);
         }
     }

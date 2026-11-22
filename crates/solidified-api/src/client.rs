@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{AuthProvider, Hub};
 use crate::error::{ApiError, classify};
-use crate::models::{Item, Page, PageMeta, Viewer};
+use crate::models::{Item, Notification, Page, PageMeta, Viewer};
 
 /// The HTTP client every process should share: rustls, bounded timeouts.
 pub fn http_client() -> Result<reqwest::Client, ApiError> {
@@ -145,6 +145,30 @@ impl<A: AuthProvider> Client<A> {
         raw.into_iter().map(item_from).collect()
     }
 
+    /// `GET /spa/notifications`: the newest 50 notifications, unseen first. No side effects.
+    pub async fn notifications(&self) -> Result<Vec<Notification>, ApiError> {
+        let v = self
+            .request(Method::GET, "/spa/notifications", None)
+            .await?;
+        field(v, "/data")
+    }
+
+    /// `GET /spa/notify/:id`: marks the notification seen, together with others
+    /// about the same post (`Handlers/Notify.php:40-47`). Idempotent.
+    pub async fn mark_notification_seen(&self, notify_id: i64) -> Result<(), ApiError> {
+        self.request(Method::GET, &format!("/spa/notify/{notify_id}"), None)
+            .await
+            .map(drop)
+    }
+
+    /// `POST /spa/notifications/markread {"keys":["notify"]}`: all notifications seen.
+    pub async fn mark_all_notifications_seen(&self) -> Result<(), ApiError> {
+        let body = json!({"keys": ["notify"]});
+        self.request(Method::POST, "/spa/notifications/markread", Some(&body))
+            .await
+            .map(drop)
+    }
+
     /// `POST /spa/item`: a new top-level BBCode post on the account's own wall.
     pub async fn create_post(&self, title: &str, body: &str, key: &str) -> Result<Item, ApiError> {
         let req = json!({"title": title, "body": body, "mimetype": "text/bbcode"});
@@ -252,6 +276,10 @@ mod tests {
         assert!(c.mid.ends_with(&c.uuid));
         let cs: Vec<Item> = field(fixture("item-comments.json"), "/comments").unwrap();
         assert!(!cs.is_empty() && cs.iter().all(|c| c.parent_mid != c.mid));
+        let ns: Vec<Notification> = field(fixture("notifications.json"), "/data").unwrap();
+        assert_eq!(ns.iter().filter(|n| !n.seen).count(), 2);
+        assert_eq!(ns[0].message, "commented on your post");
+        assert!(!ns[0].b64mid.is_empty());
         let l: LikeResult = serde_json::from_value(fixture("item-like.json")).unwrap();
         assert!(l.liked() && l.like_count == 1);
     }

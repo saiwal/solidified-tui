@@ -178,7 +178,9 @@ None. No endpoint reads an idempotency key or dedupes (grep for `idempot`/`dedup
 - The SPA **polls** core's `/sse_bs` (JSON) every few seconds while open (`NotificationsAside.tsx:64,1247-1271`). `/sse_bs/<bucket>/0` rebases `$_SESSION['sse_loadtime']`, so its paging is session-stateful.
 - Browser push: Web Push via `/spa/push-subscription` + `spa/src/hooks/webpush.php`. Not usable by a native daemon without implementing a Web Push receiver.
 
-**Decision:** `Transport` trait with a polling implementation over `/sse_bs` (counts) + `/spa/notifications` (items); websocket impl stubbed until the Go service exists.
+- **`/sse_bs` is not side-effect free** (verified in step 4, `core/Zotlabs/Module/Sse_bs.php:26-126`): every plain GET rebases `$_SESSION['sse_loadtime']` and clears `XConfig(<channel xchan>, 'sse', 'notifications')`, the pending info/notice toasts. That XConfig is keyed by the **channel**, not the session, so any extra poller steals toasts from the user's browser tabs (core's `/sse` push reads the same list).
+
+**Decision (revised in step 4):** the client never calls `/sse_bs`. `Transport` trait with one implementation, `PollingTransport`, over `/spa/notifications` (a plain SELECT, no side effects), detecting changes itself by `(notify_id, seen)`. Feed-bucket unread counts (network/DM/home) are not shown; the feed refreshes through pulls. Websocket: SERVER-GAPS G8.
 
 ---
 
@@ -187,7 +189,11 @@ None. No endpoint reads an idempotency key or dedupes (grep for `idempot`/`dedup
 - Items: `/spa/notifications` rows carry a stable `notify_id` (DB id) → use as dedupe key for the `notified` table. `b64mid` links to the item for `otype == item`.
 - Unseen total: computed inside `/spa/notifications` but **not returned** (`Notifications.php:34-38`); per-bucket unseen counts come from `/sse_bs`.
 - `/sse_bs` rows have `notify_id` only for notify rows; others are keyed by `b64mid` (the SPA's `rowKey`, `spa/src/modules/notify/rows.ts`). Likes on the same post share a `b64mid`.
-- `when` is converted to the **server's** default timezone, not UTC (`Notifications.php:74`) — store raw and treat as hub-local.
+- `when` is converted to the **server's** default timezone, not UTC (`Notifications.php:74`) — store raw and treat as hub-local. Verified: a row created at 18:15 UTC came back as `23:45` on the ddev hub (UTC+5:30).
+- The response has **no notification type** (`ntype` isn't returned), so per-type desktop switches can only distinguish "hub notifications" from client-side sources (outbox failures).
+- `GET /spa/notify/:id` marks seen **every** unseen row with the same `parent`+`otype` or the same `link` (`Notify.php:40-47`): opening one "liked your post" also clears the comment on that post. Verified live; the client mirrors it optimistically.
+- `POST /spa/notifications/markread {"keys":["notify"]}` marks all `notify` rows seen; other keys touch `item_unseen` buckets.
+- Fixtures: `fixtures/api/notifications.json`, `notify-seen.json`, `notifications-markread.json`, `error-404-notify.json` (rows seeded for the `utsuktaspike` channel).
 
 ---
 
