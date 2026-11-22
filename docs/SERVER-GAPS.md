@@ -1,0 +1,130 @@
+# Server gaps
+
+Proposals only — no server code is changed by this project (handoff §2.8). Each gap lists what the client does in the meantime, so none of them block client work.
+
+Evidence for every "today" statement is in `API-ASSUMPTIONS.md`. Paths: plain = `hubzilla-spa/packages/spa-core/php/Api/`, `core/` = Hubzilla core.
+
+Priority: **P1** blocks a target design goal; **P2** costs correctness or efficiency; **P3** is polish.
+
+---
+
+## G1. Token auth for `/spa/*` — P1
+
+**Today:** `/spa/*` authenticates only by PHP session cookie (`Auth.php:10-30`). Core's OAuth2 bearer verification (`core/include/api_auth.php:14-60`) runs only for core's `/api/*`. Core registers `client_credentials` and `authorization_code` grants only (`core/Zotlabs/Identity/OAuth2Server.php:21-25`): no refresh tokens, no PKCE, no device code.
+
+**Proposal:**
+1. In `Auth::requireLocal()` / `requireLoggedIn()`: if `local_channel()` is empty and an `Authorization: Bearer` header is present, verify it with core's `OAuth2Server::verifyResourceRequest()` and set the channel for this request only (no session write, unlike `api_login()`, which calls `authenticate_success()` and creates a session).
+2. Skip `Csrf::validate()` when the request was bearer-authenticated. CSRF protects ambient cookies; a bearer header is not ambient.
+3. Core (`OAuth2Server.php`): add `OAuth2\GrantType\RefreshToken`; set `enforce_pkce` / accept `code_challenge` (supported by bshaffer ≥1.11) so a public client without a secret can use the loopback flow.
+4. Scopes: at least `read`, `write`, `files`. Check them in the `Auth::require*` helpers.
+5. Device code (RFC 8628): bshaffer has no grant for it. Lower priority — loopback + PKCE covers desktops; device code only matters on headless machines, which can also run `utsukta login` with password auth.
+
+**Client meanwhile:** `SessionAuth` provider: `GET/POST /spa/login` with `remember: true`, session cookie + credentials stored in the keyring, re-login on 401, CSRF token re-fetched on 403 "Invalid CSRF token".
+
+---
+
+## G2. Idempotency keys on writes — P1
+
+**Today:** no write endpoint dedupes. `POST /spa/item`, `…/comment` and chat `send` duplicate on retry; `like`/`dislike`/`repeat` are toggles, so a retry reverses the first call (`Item.php:1053-1090`).
+
+**Proposal:**
+1. Accept an `Idempotency-Key` header (client UUIDv7) on every POST in `Item`, `Chat`, `Notifications`. Store `(uid, key) → response JSON` in core's `Cache` with a 24 h TTL; a repeat key returns the stored response without re-executing. One shared helper called from `Router::dispatch()` before `$handler->$method()` covers all handlers.
+2. Reactions: accept an explicit target state, like `star` already does (`Item.php:1205-1225`): `POST /spa/item/:mid/like {"state": true|false}`. Toggle stays the default for the SPA.
+
+**Client meanwhile:** reactions are sent only when the local `viewer_*` flag differs from the desired state, and the reply's `state` is authoritative. For posts and comments the outbox records "sent, response lost" separately and checks the user's recent wall for a matching body before retrying (SYNC-DESIGN).
+
+---
+
+## G3. Delta reads and tombstones — P2
+
+**Today:** no `since`/cursor on `network`, `hq-messages`, `channel`, `notifications`. `dbegin`/`dend` filter `created` only and, when threaded, apply only to the thread root (`StreamFilters.php:296-304`). Deleted items disappear without a trace (`FormatsItems.php:159-216` keeps only stubs for deleted parents).
+
+**Proposal:**
+1. `?changed_since=<UTC ISO8601>` on stream endpoints: return threads where `item.changed > X` for any item in the thread (core already maintains `item.changed`), ordered by `changed ASC`, and return `meta.cursor` = max `changed` seen. An ascending order makes the cursor safe; the offset paging used today is not.
+2. Tombstones: with `changed_since`, include items with `item_deleted = 1` as `{uuid, mid, flags:["deleted"]}` instead of filtering them out.
+3. Chat `messages`: accept `after_id` (`chat_id` is monotonic) in place of second-precision `since` (`Chat.php:484-497`).
+
+**Client meanwhile:** re-fetch the first K pages with `order=commented`, diff by `uuid` + `edited` + `comment_count`; confirm suspected deletions with `GET /spa/item/:mid`. Chat: `since = last − 1 s`, dedupe on `id`. Log the cost in `doctor`.
+
+---
+
+## G4. API version — P2
+
+**Today:** `/spa/manifest` is the PWA manifest, no version (`Handlers/Manifest.php`). `/spa/siteinfo` returns core's version, nullable by admin config (`Siteinfo.php:77`). spa-core's package version (`0.0.1`) is not exposed.
+
+**Proposal:** `GET /spa/version` (no auth, no DB): `{"api": <int>, "spa_core": "<semver>", "features": ["changed_since", "idempotency", "bearer", …], "min_client": {"utsukta": "<semver>"}}`. Bump `api` on any breaking response change. The feature list lets clients gate on capability instead of version arithmetic.
+
+**Client meanwhile:** detect features by probing (404/405 = missing) and cache the result per hub for a day.
+
+---
+
+## G5. Notifications endpoint — P2
+
+**Today:** `/spa/notifications` returns a fixed 50-row window, unseen first, no paging, no count (it computes `unseenTotal` but doesn't return it, `Notifications.php:34-38`). `when` is converted to the server's timezone (`:74`). Per-bucket counts live in core's `/sse_bs`, whose paging is session-stateful.
+
+**Proposal:** add `meta.unseen` (the computed total), `?after_id=<notify_id>` for incremental fetch, and return `created` in UTC alongside `when`. Optionally `GET /spa/notifications/counts` returning the `/sse_bs` bucket counts without session side effects.
+
+**Client meanwhile:** poll `/spa/notifications`, dedupe on `notify_id`; counts from `/sse_bs`; timestamps stored as hub-local strings.
+
+---
+
+## G6. Consistent error envelope — P2
+
+**Today:** `Item.php` (68 calls) and `Itemsrc.php` (5) use core's `json_return_and_die`, returning bare objects and `{"error":"<string>"}` with HTTP **200**.
+
+**Proposal:** replace with `Response::send` / `Response::error` and real status codes, and add a stable `error.code` (`csrf_invalid`, `not_found`, `forbidden`, `rate_limited`, `validation`). The SPA's `fetch.ts:9` already checks `code === 'csrf_invalid'`, so this fixes a dead branch there too.
+
+**Client meanwhile:** every response goes through one decoder that accepts all four shapes and treats a top-level `error` key as failure regardless of status.
+
+---
+
+## G7. Page size on streams — P3
+
+**Today:** page size is the user's `itemspage` pconfig, clamped 1–30, default 10 (`Network.php:41`).
+
+**Proposal:** honor `?limit=` (clamped to 1–50) when present.
+
+**Client meanwhile:** more requests per sync; acceptable.
+
+---
+
+## G8. Realtime transport — P2
+
+**Today:** no websocket; the SPA polls `/sse_bs`; browser push uses Web Push (`spa/src/hooks/webpush.php`).
+
+**Proposal for the planned Go service (`saiwal/hubzilla-docker`):**
+- Auth: the client gets a short-lived ticket from `POST /spa/realtime/ticket` (authenticated as in G1), then connects to `wss://<hub>/rt?ticket=…`. This avoids putting long-lived tokens in URLs or relying on cookies across services.
+- Messages: `{"v":1,"type":"notify"|"item_changed"|"chat"|"counts","id":…,"data":{…}}`, at-least-once delivery, the client dedupes by `id`. On reconnect the client resyncs via G3 deltas rather than relying on replay.
+- PHP side publishes events from the existing hooks (`spa/src/hooks/notifyrace.php`, `chatids.php`, the web push hook) to the Go service.
+
+**Client meanwhile:** polling transport behind the `Transport` trait.
+
+---
+
+## G9. DAV auth — P3
+
+**Today:** DAV accepts HTTP Basic with the account password, HTTP Signatures, or an existing session (`core/Zotlabs/Module/Dav.php:30-90`, `core/Zotlabs/Storage/BasicAuth.php:99-127,185`). No app passwords; guest `atoken`s are xchan-scoped, not channel-scoped.
+
+**Proposal:** per-channel app passwords (name, hash, scope `files`, revocable) checked in `BasicAuth::validateUserPass()` before `account_verify_password()`; or accept the G1 bearer token with `files` scope in `BasicAuth::check()`.
+
+**Client meanwhile:** Basic auth with the account password from the keyring, stored separately from the session. Documented in `doctor` and in the login prompt as "this is your full account password".
+
+---
+
+## G10. DAV ETags don't change with content — P1 for file sync
+
+**Today:** `File::getETag()` returns the attach UUID (`core/Zotlabs/Storage/File.php:323-329`). Overwriting a file keeps the same ETag, so `If-Match` gives no lost-update protection and `If-Range`/`If-None-Match` validate stale data (`fixtures/dav/run2.log`). Collections have no ETag/ctag; folder `getlastmodified` doesn't reflect deletes (`Directory.php:613-625`). Server is also case-insensitive on names and keeps NFC/NFD names as separate files.
+
+**Proposal (core):**
+1. `getETag()` = `'"' . hash . '-' . <revision> . '"'`, where revision is a counter or `edited` + `filesize`; any content write changes it. Changing the ETag format is backward compatible for well-behaved DAV clients.
+2. Collection `getetag` / `getctag` that changes on any add, edit, rename or delete in the subtree (store a `rev` on the folder row and bump it up the ancestor chain on writes and deletes).
+3. Normalize names to NFC on create.
+
+**Client meanwhile:** detect remote changes by `(getlastmodified, getcontentlength)` from full `Depth: infinity` listings; before overwriting a remote file, PROPFIND it and compare those two values with the base state (a race window of one round trip remains, documented in SYNC-DESIGN); after a ranged resume, verify size and re-download if the metadata changed mid-transfer. Never use `If-Range` for resume validation.
+
+---
+
+## Not gaps, but worth knowing
+
+- `Login::post()` compares `account_flags !== 0` (`Login.php:336`); this works only if the DB driver returns ints. If logins fail with "Account is not active" on another DB setup, that comparison is the cause.
+- `POST /spa/chat/…/messages` and `POST /spa/files/:nick/download` skip CSRF by design (read-only actions over POST).

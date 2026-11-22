@@ -1,0 +1,146 @@
+## OPTIONS auth
+status=200
+accept-ranges: bytes
+dav: 1, 3, extended-mkcol, 2
+content-length: 0
+accept-ranges: bytes
+allow: OPTIONS, GET, HEAD, DELETE, PROPFIND, PUT, PROPPATCH, COPY, MOVE, REPORT, LOCK, UNLOCK
+dav: 1, 3, extended-mkcol, 2
+## PROPFIND Depth infinity
+status=207
+dav: 1, 3, extended-mkcol, 2
+## MKCOL
+status=201
+content-length: 0
+## MKCOL again
+status=405
+## MKCOL nested without parent
+status=409
+## PUT If-None-Match:* (create)
+status=201
+content-length: 0
+## PUT If-None-Match:* (exists)
+status=412
+etag(head)="c6e75f4b-485b-4fb5-8cbd-5fa1a82e5739"
+## HEAD
+status=200
+etag: "c6e75f4b-485b-4fb5-8cbd-5fa1a82e5739"
+last-modified: Sun, 22 Nov 2026 17:06:05 GMT
+content-length: 23
+## GET Range 0-4
+status=206
+content-range: bytes 0-4/23
+etag: "c6e75f4b-485b-4fb5-8cbd-5fa1a82e5739"
+last-modified: Sun, 22 Nov 2026 17:06:05 GMT
+content-length: 5
+body=hello
+## GET Range + If-Range match
+status=206
+content-range: bytes 6-10/23
+etag: "c6e75f4b-485b-4fb5-8cbd-5fa1a82e5739"
+last-modified: Sun, 22 Nov 2026 17:06:05 GMT
+content-length: 5
+body=world
+## GET Range + If-Range stale
+status=200
+etag: "c6e75f4b-485b-4fb5-8cbd-5fa1a82e5739"
+last-modified: Sun, 22 Nov 2026 17:06:05 GMT
+content-length: 23
+len=23
+## GET If-None-Match etag
+status=304
+etag: "c6e75f4b-485b-4fb5-8cbd-5fa1a82e5739"
+## PUT If-Match wrong
+status=412
+etag: "c6e75f4b-485b-4fb5-8cbd-5fa1a82e5739"
+## PUT If-Match right
+status=204
+etag after=&quot;c6e75f4b-485b-4fb5-8cbd-5fa1a82e5739&quot;
+collection before/after:
+/home/acad/Documents/Projects/Hubzilla/hz-rust-tui/scripts/dav-spike/../../fixtures/dav/propfind-spike-before.xml:<d:getlastmodified>Sun, 22 Nov 2026 17:06:05 GMT
+/home/acad/Documents/Projects/Hubzilla/hz-rust-tui/scripts/dav-spike/../../fixtures/dav/propfind-spike-after.xml:<d:getlastmodified>Sun, 22 Nov 2026 17:06:07 GMT
+root lastmodified after child change:
+<d:getlastmodified>Sun, 22 Nov 2026 17:06:07 GMT
+## PUT 3MB
+status=201
+content-length: 0
+3MB roundtrip OK
+## PUT chunked (no length)
+status=201
+content-length: 0
+chunked roundtrip OK
+## PUT zero bytes
+status=201
+content-length: 0
+## PUT name 'Ünïcödé.txt'
+status=201
+content-length: 0
+## PUT name 'with space.txt'
+status=201
+content-length: 0
+## PUT name 'Case.txt'
+status=201
+content-length: 0
+## PUT name 'case.txt'
+status=204
+## PUT name 'CON.txt'
+status=201
+content-length: 0
+## PUT name '.hidden'
+status=403
+etag: W/"6adea66d-c52"
+## PUT NFD name
+status=201
+content-length: 0
+listing:
+<d:href>/dav/utsuktaspike/utsukta-spike/
+<d:href>/dav/utsuktaspike/utsukta-spike/big.bin
+<d:href>/dav/utsuktaspike/utsukta-spike/Case.txt
+<d:href>/dav/utsuktaspike/utsukta-spike/chunked.txt
+<d:href>/dav/utsuktaspike/utsukta-spike/CON.txt
+<d:href>/dav/utsuktaspike/utsukta-spike/empty.txt
+<d:href>/dav/utsuktaspike/utsukta-spike/small.txt
+<d:href>/dav/utsuktaspike/utsukta-spike/%c3%9cn%c3%afc%c3%b6d%c3%a9.txt
+<d:href>/dav/utsuktaspike/utsukta-spike/U%cc%88ni%cc%88co%cc%88de%cc%81-nfd.txt
+<d:href>/dav/utsuktaspike/utsukta-spike/with%20space.txt
+## MOVE no overwrite onto existing
+status=412
+## MOVE rename
+status=201
+content-length: 0
+## GET moved
+status=200
+etag: "c6e75f4b-485b-4fb5-8cbd-5fa1a82e5739"
+last-modified: Sun, 22 Nov 2026 17:06:07 GMT
+content-length: 20
+body=hello world CHANGED
+etag after move: <d:getetag>&quot;c6e75f4b-485b-4fb5-8cbd-5fa1a82e5739&quot;
+## MKCOL sub
+status=201
+content-length: 0
+## MOVE into sub
+status=201
+content-length: 0
+## COPY
+status=201
+content-length: 0
+## DELETE file
+status=204
+## DELETE missing
+status=404
+## GET deleted
+status=404
+{"data":{"nick":"utsuktaspike"}}
+## PROPFIND with session cookie only
+status=207
+## GET with session cookie only
+status=200
+## anon PROPFIND /cloud spike
+status=200
+## auth PROPFIND /cloud == /dav?
+status=207
+## DELETE spike collection
+status=204
+## PROPFIND after delete
+status=404
+dav: 1, 3, extended-mkcol, 2

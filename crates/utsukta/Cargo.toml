@@ -1,0 +1,16 @@
+[package]
+name = "utsukta"
+description = "Terminal client for Hubzilla-Solidified: tui, daemon and CLI."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+solidified-api.workspace = true
+solidified-store.workspace = true
+solidified-sync.workspace = true
+solidified-dav.workspace = true
+solidified-render.workspace = true
+
+[lints]
+workspace = true

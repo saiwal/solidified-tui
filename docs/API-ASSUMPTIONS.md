@@ -1,0 +1,248 @@
+# API assumptions (discovery, deliverable 0)
+
+Read against:
+- SPA/API: `/home/acad/Documents/Projects/Hubzilla/hubzilla-spa` at `649c94f`
+- Hubzilla core: `/home/acad/Documents/Projects/Hubzilla/hz-ddev/core` at `e74a39894` (`STD_VERSION` 12.1, `boot.php:74`)
+
+Paths below are relative to `hubzilla-spa/packages/spa-core/php/Api/` unless prefixed `core/` (Hubzilla core) or `spa/` (SPA repo root).
+
+The prior prototype `~hz-tui/docs/api-gaps.md` captured live fixtures from the ddev hub; where it is cited, the claim was re-checked against the source here.
+
+---
+
+## 0. Corrections to the handoff
+
+| Handoff says | Reality | Evidence |
+|---|---|---|
+| API in `src/Api/`, namespace `Theme\Solidified\Api` | `packages/spa-core/php/Api/`, namespace `Utsukta\SpaCore\Api`, shipped as a Composer package | `Router.php:2`, `spa/src/mod/spa.php:4-8` |
+| `Manifest.php` may carry an API version | It is the **PWA web manifest** (`application/manifest+json`), no version of any kind | `Handlers/Manifest.php` |
+| Auth will use Hubzilla OAuth2 | Core OAuth2 bearer tokens are only honored by core's `/api/*` module, **not** `/spa/*`. `/spa/*` is session-cookie + CSRF only | §3 below |
+| Web SPA uses `@bbob/*` | Hand-written renderer `src/lib/bbcode.ts` (1442 lines); no `@bbob` dependency | `spa/packages/spa-core/src/lib/bbcode.ts`, `renderBody.ts` |
+| Response envelope via `Response.php` | Holds for most handlers; `Item` and `Itemsrc` bypass it (73 `json_return_and_die` calls) | §2 below |
+| Websocket may exist | None. Unseen counts come from core's `/sse_bs` polled as JSON; browser push is Web Push | §8 below |
+
+---
+
+## 1. Endpoints relevant to the client
+
+Dispatch: `spa/src/mod/spa.php` → `Router::dispatch()` (`Router.php:96`). `argv[1]` picks the handler from `Router::$map` (`Router.php:8-94`); method name = lowercased HTTP method. GET/DELETE/PUT/PATCH arrive via `Spa::get()` and are re-dispatched on `$_SERVER['REQUEST_METHOD']` (`spa.php:16-21`). Unknown resource → 404, missing method → 405. Path segments are `urldecode`d (`Router.php:101`), so item mids that are full URLs are passed percent-encoded and reassembled (`Handlers/Item.php:143-158`).
+
+### Auth / session
+| Method | Path | Notes | Source |
+|---|---|---|---|
+| GET | `/spa/login` | `{token}` — one-time form token, also set as cookie `spa_login_tok` (10 min) | `Handlers/Login.php:274`, `Auth.php:143` |
+| POST | `/spa/login` | JSON `{username, password, token, remember}`; username = email or channel nick. Returns `{nick}` and a session cookie (1 year when `remember`). 10 fails / 15 min / IP → 429 | `Handlers/Login.php:279-352` |
+| POST | `/spa/logout` | | `Handlers/Logout.php` |
+| GET | `/spa/csrf` | `{token}` — session-scoped CSRF token, required as `X-CSRF-Token` on writes | `Handlers/Csrf.php` |
+| GET | `/spa/nav` | Viewer identity (`viewer.uid` = 0 when anonymous; never absent), channels list, apps | `Handlers/Nav.php:37-131` |
+| GET | `/spa/pconfig[?channel=nick]` | Per-user SPA prefs; Android client uses it to confirm login | `Handlers/Pconfig.php`; `hubzilla-android/.../AuthRepository.kt` |
+| GET/POST | `/spa/manage` | Switch channel within the account | `Handlers/Manage.php` |
+
+### Stream / feed
+| Method | Path | Notes | Source |
+|---|---|---|---|
+| GET | `/spa/network` | Main ("grid") stream. Params: `start` (offset), `order` (`created`\|`commented`\|`unthreaded`\|ranked), filters `star, liked, conv, dm, unseen, gid, cid, xchan, net, search, tag, cat, lang, verb, file, has, dbegin, dend, cmin, cmax, pf` | `Handlers/Network.php`, `Concerns/StreamFilters.php:39-89`, `Concerns/StreamOrdering.php:66` |
+| GET | `/spa/hq-messages` | HQ/inbox, same filter params | `Handlers/HqMessages.php`, `StreamFilters.php:13-16` |
+| GET | `/spa/channel/:nick` | Channel wall | `Handlers/Channel.php` |
+| GET | `/spa/pubstream` | Public stream — **different pagination**: `data.posts`, `data.page`, `data.has_more` | `Handlers/Pubstream.php`; `~hz-tui/docs/api-gaps.md` §6 |
+| GET | `/spa/display/:uuid` | Thread **root only** (`{post, blocked, imported}`), no comments | `Handlers/Display.php:176,219` |
+| GET | `/spa/search` | | `Handlers/Search.php` |
+
+### Item (post / comment / reactions)
+Route table: `Handlers/Item.php:39-63`.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/spa/item/:mid` | item + thread root |
+| GET | `/spa/item/:mid/comments[/:count]` | **flat** list `{mid,total,comments}`; tree via `thr_parent → mid` (not `parent_mid`). Also `?offset ?order ?around ?flat ?branch`. Deleted parents appended as stubs (`Concerns/FormatsItems.php:159`) |
+| POST | `/spa/item` | new top-level post. JSON `{body, mimetype, title, summary, category, location, profile_uid, nocomment, local_only, acl…}` → `{data:{post, comments:[]}}` (`Item.php:876-982`). Markdown is converted to BBCode before storage |
+| POST | `/spa/item/:mid/comment` (alias `POST /spa/item/:mid`) | → bare `{success, iid, mid, uuid}` (`Item.php:1045-1050`) |
+| POST | `/spa/item/:mid/{like,dislike,repeat}` | **toggle** → `{success, state:"added"\|"removed", counts}` (`Item.php:1053-1100`) |
+| POST | `/spa/item/:mid/star` | toggle, or explicit `{starred: bool}` (idempotent form) (`Item.php:1205-1225`) |
+| POST | `/spa/item/:mid/seen` | sets `item_unseen` on the item and its thread (`Item.php:~1840-1859`) |
+| POST | `/spa/item/:mid/{edit,delete,pin,follow,unfollow,vote,reshare,accept,reject,tentativeaccept,addtocal,saveto,fetchreplies}` | |
+
+### Notifications
+| Method | Path | Notes | Source |
+|---|---|---|---|
+| GET | `/spa/notifications` | Up to 50 `notify` rows, unseen first; each `{notify_id, notify_link, name, url, photo, when, message, seen, b64mid}` | `Handlers/Notifications.php:24-81` |
+| POST | `/spa/notifications/markread` | `{keys:[...]}` bucket names | `Handlers/Notifications.php:84-152` |
+| GET | `/spa/notify/:id` | marks that notify row (and siblings with same parent/link) seen, returns `{link}` | `Handlers/Notify.php` |
+| GET | `/sse_bs`, `/sse_bs/<bucket>[/<offset>]` | **core**, not `/spa`. Per-bucket unseen counts and rows (`network, dm, home, notify, intros, pubs, files, all_events, register, forum_<abook_id>`) | `spa/src/modules/notify/widgets/NotificationsAside.tsx:64-104` |
+| POST | `/sse_bs` | form `sse_rmids=<b64mid,…>` marks items seen | `spa/src/modules/notify/rows.ts` (markSeenAndRefetch) |
+| POST | `/spa/push-subscription` | Web Push subscription (browser endpoint + keys) | `Handlers/PushSubscription.php`, `spa/src/hooks/webpush.php` |
+
+### Chat
+Routes: `Handlers/Chat.php:5-15`. Key ones: `GET /spa/chat/:nick` (rooms), `GET /spa/chat/:nick/:room` (detail + presence), `POST …/messages` `{since?, limit≤100}` (**POST, no CSRF**, `Chat.php:480`), `POST …/send`, `POST …/join|leave`. Message body is BBCode (`Chat.php:623-634`). Federated rooms: `Handlers/ChatFed.php`.
+
+### Connections, profile, channels
+- `GET /spa/connections` (filters `type`, `filter`, `limit`, `address`, `id`), `…/:id/perms|groups|profile`, `POST …/connect|:id/approve|:id`, `DELETE …/:id` — `Handlers/Connections.php:13-270`.
+- `GET /spa/profile/:nick`, `/spa/profiles` — `Handlers/Profile.php`, `Profiles.php`.
+- `GET /spa/siteinfo` — includes `version` (core project version, null when `hidden_version_siteinfo`), addons, themes, registration — `Handlers/Siteinfo.php:70-85`.
+
+### Files (non-DAV, for reference only)
+`/spa/files/:nick/{folder/:hash, meta/:hash, quota, download/:hash, search, …}` — `Handlers/Files.php:11-26`. File sync uses DAV (§9), but `quota` is a cheap way to show storage usage.
+
+---
+
+## 2. Envelope, pagination, errors
+
+Four shapes coexist; the client must parse all of them on every call.
+
+| Shape | Emitted by |
+|---|---|
+| `{"data": X, "meta": {...}?}` | `Response::send` (`Response.php:6-18`) |
+| `{"error": {"status": N, "message": "..."}}` with matching HTTP status | `Response::error` (`Response.php:40-46`) |
+| bare object, no `data` | `Item.php`, `Itemsrc.php` via core `json_return_and_die` |
+| `{"error": "<string>"}` with **HTTP 200** | same two handlers' failure paths, e.g. `Item.php:1065` |
+
+So "HTTP 2xx" does not mean success for Item routes; check for an `error` key. There is no machine-readable error code; CSRF failure is identified by `message == "Invalid CSRF token"` (`Handlers/Csrf.php:163`; the SPA's `code === 'csrf_invalid'` branch in `src/lib/fetch.ts:9` is dead).
+
+Pagination (`Response::paginate`, `Response.php:20-30`): `meta = {offset, limit, count, root_count, has_more, nouveau, …extra}`; request param is `start`. `has_more = root_count >= limit` (a full page ⇒ "maybe more"). Page size comes from the user's `itemspage` pconfig, clamped 1–30, default 10 (`Network.php:41`) — the client cannot request a size. Offset paging over a live, `created`-ordered list skips/duplicates items when new posts arrive. Ranked orders are cached 15 min server-side (`Concerns/CachesRanking.php`).
+
+`pubstream` uses page numbers instead (see §1).
+
+---
+
+## 3. Auth
+
+**What `/spa/*` accepts today: a Hubzilla PHP session cookie only.**
+- Reads: `Auth::requireLocalGet()` → `local_channel()` (`Auth.php:10-22`).
+- Writes: additionally `X-CSRF-Token` header equal to `$_SESSION['solidified_csrf']` (`Auth.php:25-30`, `Csrf.php:159-166`). Some POSTs skip CSRF (chat `messages`, files `download`).
+- Remote/OWA visitors can react and comment (`Auth::requireLoggedIn`, `Auth.php:43-50`).
+
+**OAuth2 in core:**
+- bshaffer `oauth2-server-php` with grant types `client_credentials` and OpenID `authorization_code` only (`core/Zotlabs/Identity/OAuth2Server.php:21-25`). **No `refresh_token` grant registered** (the class ships in vendor but is not added), no device-code grant, PKCE not enforced/configured.
+- Bearer tokens are verified only in `api_login()` (`core/include/api_auth.php:14-60`), which is called only by core's `/api/*` router (`core/include/api.php:99-101`). Nothing in `/spa/*` or `Auth.php` reads `Authorization`. **An OAuth2 token does not authenticate `/spa/*`.**
+- Clients are registered per channel through core's OAuth2 app UI (`core/Zotlabs/Module/Oauth2.php`), not dynamically.
+
+**Dev provider (decision):** do what the SPA and Android client do — `GET /spa/login` → `POST /spa/login` with `remember: true` → keep the session cookie (in keyring) → fetch `/spa/csrf` and resend on 403 "Invalid CSRF token". Username + password also go in the keyring so the daemon can re-login when the session expires. This is the `AuthProvider` dev implementation; OAuth2 is blocked on a server change (→ SERVER-GAPS).
+
+Note: login stores one session per cookie; the TUI and daemon must share one cookie jar (or each log in), and CSRF token is per session.
+
+---
+
+## 4. Manifest / versioning
+
+`/spa/manifest` is a PWA manifest: `name, short_name, icons, start_url, shortcuts…` — no API or schema version (`Handlers/Manifest.php`). Available signals:
+- `/spa/siteinfo` → `version` (core version, may be null) (`Siteinfo.php:77`).
+- `/spa/nodeinfo` → `software` (`Handlers/Nodeinfo.php`).
+- spa-core package version `0.0.1` in `spa/packages/spa-core/package.json` — not exposed over HTTP.
+
+**Assumption:** feature-gate by probing (404 = endpoint missing) until a version field exists. Health probe: `GET /spa/csrf` or `/spa/nav` (cheap, no DB-heavy work) rather than Manifest, which sends `Cache-Control: max-age=86400` and may be served from caches.
+
+---
+
+## 5. Post body format
+
+**BBCode (raw), plus `mimetype`.** `body` is the stored source; `mimetype` `''` or `text/bbcode` means BBCode; other types (`text/markdown`, `text/html`, `text/plain`, `application/x-pdl`, `application/x-php`) are passed through decoded (`Concerns/FormatsItems.php:431-441`). Markdown input is converted to BBCode at write time (`Item.php:903`), so new posts are BBCode. No rendered-HTML field is returned.
+
+The SPA renders client-side with its own `src/lib/bbcode.ts`, then `marked` for markdown and DOMPurify (`renderBody.ts:1-6,110-133`). Tags it handles include `zrl`, `zmg`, `nobb`, `summary`, `spoiler`, `share`, `attachment`, `crypt`, `embed`. `katex` is a dependency (`spa/package.json:44`) but is not referenced in `bbcode.ts`; how math is delimited still needs checking before writing the renderer.
+
+**Decision:** `solidified-render` is a BBCode → ratatui renderer, with `bbcode.ts` and its tests (`bbcode-*.test.ts`) as the reference; markdown/plain as minor paths; HTML → strip to text.
+
+---
+
+## 6. Delta fetching and deletions
+
+- **No delta parameters.** No `since`, `after_id`, `updated_since`, or cursor on `network`, `hq-messages`, `channel`, or `notifications`. `dbegin`/`dend` filter on `created` only (`StreamFilters.php:296-304`); in threaded mode the date applies to the thread root, so new comments on old threads are invisible to it.
+- `order=commented` sorts threads by last activity (`StreamOrdering.php`); fetching the first N pages ordered by `commented` is the closest thing to "what changed".
+- Edits: `edited` timestamp per item (`FormatsItems.php:428`).
+- **No tombstones.** Deleted items vanish from results (`item_normal()` filters them); only deleted *parents* of surviving comments appear as stubs with `flags:["deleted"]` (`FormatsItems.php:159-216`).
+- Chat: `messages` takes `since` (ISO datetime, strict `created >`), ≤100 rows (`Chat.php:484-497`). Second-precision timestamps mean messages sharing a second with the cursor can be missed; dedupe by `id` and re-request from `since - 1s`.
+- Notifications: fixed 50-row window, no paging or cursor (`Notifications.php:34-56`).
+
+**Assumption:** pull = re-fetch first K pages with `order=commented`, diff by `uuid` + `edited` + `comment_count`; treat an item missing from a window it should be in as "possibly deleted" and verify with `GET /spa/item/:mid` before removing locally.
+
+---
+
+## 7. Idempotency of writes
+
+None. No endpoint reads an idempotency key or dedupes (grep for `idempot`/`dedupe` finds only unrelated code).
+
+| Write | Retry-safe? |
+|---|---|
+| `POST /spa/item` (new post), `…/comment`, chat `send` | **No** — retry after a lost response duplicates the post |
+| `like` / `dislike` / `repeat` | **No** — a toggle; a retry undoes the first request (`Item.php:1053-1090`) |
+| `star` with `{starred: bool}` | Yes |
+| `seen`, `notifications/markread`, `notify/:id` | Yes (set-to-value) |
+| `delete` | Effectively yes (second call fails "not found") |
+
+**Client mitigation until the server changes:** for likes, read `viewer_liked` before sending and only send if the state differs (and treat `state` in the reply as truth). For posts/comments, after a timeout, look for the post before retrying (search own recent wall items for the same body/title). Proposal for a real key goes in SERVER-GAPS.
+
+---
+
+## 8. Realtime
+
+- No websocket in the SPA or core for this purpose (only the Jellyfin module uses one, against Jellyfin).
+- The SPA **polls** core's `/sse_bs` (JSON) every few seconds while open (`NotificationsAside.tsx:64,1247-1271`). `/sse_bs/<bucket>/0` rebases `$_SESSION['sse_loadtime']`, so its paging is session-stateful.
+- Browser push: Web Push via `/spa/push-subscription` + `spa/src/hooks/webpush.php`. Not usable by a native daemon without implementing a Web Push receiver.
+
+**Decision:** `Transport` trait with a polling implementation over `/sse_bs` (counts) + `/spa/notifications` (items); websocket impl stubbed until the Go service exists.
+
+---
+
+## 9. Notification data
+
+- Items: `/spa/notifications` rows carry a stable `notify_id` (DB id) → use as dedupe key for the `notified` table. `b64mid` links to the item for `otype == item`.
+- Unseen total: computed inside `/spa/notifications` but **not returned** (`Notifications.php:34-38`); per-bucket unseen counts come from `/sse_bs`.
+- `/sse_bs` rows have `notify_id` only for notify rows; others are keyed by `b64mid` (the SPA's `rowKey`, `spa/src/modules/notify/rows.ts`). Likes on the same post share a `b64mid`.
+- `when` is converted to the **server's** default timezone, not UTC (`Notifications.php:74`) — store raw and treat as hub-local.
+
+---
+
+## 10. WebDAV
+
+- Module `core/Zotlabs/Module/Dav.php` (SabreDAV), mounted at `/dav/`; files live under `/dav/<channel_nick>/`. (`/cloud/` is the HTML file browser over the same tree, `core/Zotlabs/Module/Cloud.php`.)
+- Auth (`Dav.php:30-90`, `core/Zotlabs/Storage/BasicAuth.php`):
+  - **HTTP Basic** with account email or channel nick + **account password** (`account_verify_password`, `core/include/auth.php:42`). There are no app passwords. Guest `atoken`s authenticate as an xchan, not a channel, so they get guest access only.
+  - HTTP Signature (zot `hubloc` keys) — not practical for a client.
+  - Existing session: `BasicAuth::check()` accepts `local_channel()` (`BasicAuth.php:185-187`), so the session cookie from §3 should also work. Needs a live test.
+  - **No bearer/OAuth2.**
+- Locks: SabreDAV file lock backend enabled (`Dav.php` lock plugin).
+
+### 10a. Live spike results (ddev, 2026-11-22, SabreDAV 4.7.1)
+
+Run: `scripts/dav-spike/spike.sh`, `spike2.sh` (need `HZ_USER`/`HZ_PASS`; write only under `/dav/<user>/utsukta-spike/` and delete it). Raw output and PROPFIND bodies: `fixtures/dav/`. Test channel `utsuktaspike` (account 41) was created in the ddev DB for this and left in place for future fixture captures.
+
+**ETags are resource ids, not content versions.** `ETag = '"' . attach.hash . '"'` (`core/Zotlabs/Storage/File.php:323-329`), a UUID assigned at creation. It is **unchanged after the content is overwritten** and unchanged after MOVE (`run2.log`). Consequences:
+- `If-Match` checks only "same file", not "same version": a PUT with an etag read *before* another change still succeeds (204, `run2.log` "lost-update check"). **No lost-update protection from the server.**
+- `If-None-Match` → 304 and `If-Range` → 206 work mechanically, so a cached copy or a partial download would be accepted as current after a remote change. Do not use them for validation.
+- `If-None-Match: *` on create works (201, then 412 when the file exists): safe create-only uploads.
+
+**Change detection must use `getlastmodified` + `getcontentlength`**, both updated on PUT (`File.php:217-235`; seconds precision). Content hash only after download (BLAKE3, local).
+
+**Collections:**
+- No `getetag`, no `getctag` (404 in propstat), no `oc:checksums` (`fixtures/dav/propfind-root-depth0.xml`).
+- A folder's `getlastmodified` = newest `edited` among its direct children (`core/Zotlabs/Storage/Directory.php:613-625`). A write deep in the tree also bumped the parent's value (observed one level up, `run2.log`). Deleting the newest child makes it go **backwards**; deleting an older child leaves it **unchanged**. So it cannot prove a subtree unchanged; it's only a hint.
+- Channel root has no `getlastmodified` at all when empty.
+- `Depth: infinity` PROPFIND is allowed (207): one request lists the whole tree. Use it for full scans instead of a recursive Depth-1 walk.
+- `quota-used-bytes` / `quota-available-bytes` report the **host disk**, not the channel quota (728 GB used on a fresh channel). Use `/spa/files/:nick/quota` instead.
+
+**Methods:** `OPTIONS` advertises `DAV: 1, 3, extended-mkcol, 2` and `GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, COPY, MOVE, LOCK, UNLOCK, REPORT`. Observed: MKCOL 201 / 405 if it exists / 409 if the parent is missing (no recursive MKCOL); PUT new 201, overwrite 204; chunked PUT without Content-Length OK; 3 MB round trip byte-identical; zero-byte PUT OK; `Range` GET → 206 with `Content-Range`; MOVE 201, `Overwrite: F` onto an existing target → 412; COPY 201; DELETE 204, again 404; DELETE on a folder removes it recursively.
+
+**Names:**
+- **Case-insensitive on the server.** PUT `case.txt` after `Case.txt` returned 204 and overwrote `Case.txt` (listing keeps `Case.txt`). The handoff assumed a case-sensitive remote; it is the other way round (MariaDB collation on `attach.filename`). Two local files differing only by case cannot both sync.
+- NFC and NFD forms of the same name are stored as **two distinct files** (`propfind-spike-depth1.xml`). The client must normalize to NFC before upload and compare in NFC.
+- `CON.txt` accepted (the server doesn't care about Windows reserved names; the client must when downloading to Windows).
+- Dotfiles (`.hidden`) → 403 from **nginx** (`hz-ddev/.ddev/nginx_full/nginx-site.conf:78-79`, `location ~ /\. { deny all; }`), before PHP is reached. It depends on the deployment, but common: treat 403 on a dot-name as "unsyncable", report it, don't retry.
+- hrefs come back percent-encoded in lowercase hex (`%c3%9c`); decode before comparing.
+
+**Auth:** Basic with nick + account password works. **The `/spa/login` session cookie alone also works** for PROPFIND and GET (207/200), as `BasicAuth::check()` suggested. `/cloud/<nick>/` serves the same tree (207 when authenticated); anonymous `/cloud` PROPFIND on a private folder returned 200 (an HTML page, not a listing).
+
+**Decision:** DAV reuses the session from §3 when present and falls back to Basic with the stored password; there is no separate DAV credential to manage unless SERVER-GAPS G9 introduces one. Sync state compares `(getlastmodified, getcontentlength)` per file; the ETag is stored only as the file's stable remote id, which also lets the client detect a server-side rename (same id, new path) on a full listing.
+
+---
+
+## Open items carried to SERVER-GAPS.md
+
+1. Bearer/OAuth2 auth for `/spa/*` (plus refresh-token grant and PKCE) — blocks the target auth design.
+2. Idempotency key on `POST /spa/item`, `…/comment`, chat `send`; explicit-state form for like/dislike/repeat.
+3. Delta reads: `since`/`updated_since` cursor and tombstones on `network`, `hq-messages`, `notifications`; id-based cursor for chat.
+4. API version field (in `/spa/siteinfo` or a new `/spa/version`) and a minimum-client-version.
+5. Unseen notification count and paging on `/spa/notifications`; UTC timestamps.
+6. Consistent error envelope in `Item`/`Itemsrc` (no HTTP-200 errors).
+7. Client-settable page size on streams.
+8. Websocket handshake/auth for the planned Go service.
+9. DAV: app-password or token auth.
+10. DAV: ETags that change with content, collection ctag, NFC normalization (G10).

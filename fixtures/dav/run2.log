@@ -1,0 +1,27 @@
+etag="12870930-1757-4144-8b0d-4a4c436b325b"
+file    : getlastmodified>Sun, 22 Nov 2026 17:05:21 GMT getcontentlength>12 getetag>&quot;12870930-1757-4144-8b0d-4a4c436b325b&quot; 
+sub     : getlastmodified>Sun, 22 Nov 2026 17:05:21 GMT 
+spike   : getlastmodified>Sun, 22 Nov 2026 17:05:21 GMT 
+## If-None-Match current (expect 304)
+status=304
+etag: "12870930-1757-4144-8b0d-4a4c436b325b"
+## Range+If-Range current (expect 206)
+status=206
+content-range: bytes 0-6/12
+etag: "12870930-1757-4144-8b0d-4a4c436b325b"
+last-modified: Sun, 22 Nov 2026 17:05:21 GMT
+content-length: 7
+body=version
+## PUT If-Match current (expect 2xx)
+status=204
+etag after content change="12870930-1757-4144-8b0d-4a4c436b325b"  same=YES
+file    : getlastmodified>Sun, 22 Nov 2026 17:05:23 GMT getcontentlength>20 getetag>&quot;12870930-1757-4144-8b0d-4a4c436b325b&quot; 
+sub     : getlastmodified>Sun, 22 Nov 2026 17:05:23 GMT 
+spike   : getlastmodified>Sun, 22 Nov 2026 17:05:23 GMT 
+## PUT If-Match old etag after change (lost-update check)
+status=204
+version one
+after adding g,h -> sub: getlastmodified>Sun, 22 Nov 2026 17:05:26 GMT 
+after deleting older g -> sub: getlastmodified>Sun, 22 Nov 2026 17:05:26 GMT 
+after deleting newest h -> sub: getlastmodified>Sun, 22 Nov 2026 17:05:23 GMT 
+cleaned: 404

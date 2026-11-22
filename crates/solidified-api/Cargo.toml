@@ -1,0 +1,11 @@
+[package]
+name = "solidified-api"
+description = "Typed client for the Hubzilla-Solidified /spa API. No TUI or OS dependencies."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

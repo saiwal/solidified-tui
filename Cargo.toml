@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89" # std::fs::File::try_lock (daemon single-instance lock)
+
+[workspace.dependencies]
+solidified-api = { path = "crates/solidified-api" }
+solidified-store = { path = "crates/solidified-store" }
+solidified-sync = { path = "crates/solidified-sync" }
+solidified-dav = { path = "crates/solidified-dav" }
+solidified-render = { path = "crates/solidified-render" }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

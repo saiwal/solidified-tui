@@ -1,0 +1,11 @@
+[package]
+name = "solidified-store"
+description = "SQLite schema, migrations, outbox, cursors and FTS5 search."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

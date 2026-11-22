@@ -1,0 +1,13 @@
+[package]
+name = "solidified-sync"
+description = "Content pull/push engine and notification sources."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+solidified-api.workspace = true
+solidified-store.workspace = true
+
+[lints]
+workspace = true

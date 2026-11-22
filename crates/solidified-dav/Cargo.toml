@@ -1,0 +1,13 @@
+[package]
+name = "solidified-dav"
+description = "Minimal WebDAV client and three-way file sync."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+solidified-api.workspace = true
+solidified-store.workspace = true
+
+[lints]
+workspace = true
