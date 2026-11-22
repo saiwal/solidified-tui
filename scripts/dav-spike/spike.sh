@@ -39,7 +39,7 @@ st "PUT If-Match right" -T small2.txt -H "If-Match: $ET" "$R/small.txt"
 pf "$R/small.txt" 0 > $F/propfind-file-after-put.xml
 pf "$R/" 0 > $F/propfind-spike-after.xml
 echo "etag after=$(grep -o '<d:getetag>[^<]*' $F/propfind-file-after-put.xml | cut -d'>' -f2)"
-echo "collection before/after:"; grep -oE '<d:(getetag|getlastmodified)>[^<]*|<cs:getctag>[^<]*' $F/propfind-spike-before.xml $F/propfind-spike-after.xml
+echo "collection before/after:"; for s in before after; do echo "$s: $(grep -oE '<d:(getetag|getlastmodified)>[^<]*|<cs:getctag>[^<]*' "$F/propfind-spike-$s.xml")"; done
 echo "root lastmodified after child change:"; pf "$B/" 0 | grep -oE '<d:(getetag|getlastmodified)>[^<]*'
 
 st "PUT 3MB" -T big.bin "$R/big.bin"

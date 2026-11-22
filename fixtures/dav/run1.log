@@ -57,8 +57,8 @@ etag: "c6e75f4b-485b-4fb5-8cbd-5fa1a82e5739"
 status=204
 etag after=&quot;c6e75f4b-485b-4fb5-8cbd-5fa1a82e5739&quot;
 collection before/after:
-/home/acad/Documents/Projects/Hubzilla/hz-rust-tui/scripts/dav-spike/../../fixtures/dav/propfind-spike-before.xml:<d:getlastmodified>Sun, 22 Nov 2026 17:06:05 GMT
-/home/acad/Documents/Projects/Hubzilla/hz-rust-tui/scripts/dav-spike/../../fixtures/dav/propfind-spike-after.xml:<d:getlastmodified>Sun, 22 Nov 2026 17:06:07 GMT
+before: <d:getlastmodified>Sun, 22 Nov 2026 17:06:05 GMT
+after: <d:getlastmodified>Sun, 22 Nov 2026 17:06:07 GMT
 root lastmodified after child change:
 <d:getlastmodified>Sun, 22 Nov 2026 17:06:07 GMT
 ## PUT 3MB
