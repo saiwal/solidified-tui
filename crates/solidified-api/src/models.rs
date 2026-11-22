@@ -51,6 +51,8 @@ pub struct Item {
     #[serde(default)]
     pub like_count: u32,
     #[serde(default)]
+    pub viewer_liked: bool,
+    #[serde(default)]
     pub flags: Vec<String>,
     #[serde(default)]
     pub author: Person,

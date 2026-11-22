@@ -40,7 +40,7 @@ crates/
 Dependency direction (no cycles, no upward edges):
 
 ```
-utsukta ─▶ solidified-sync ─▶ solidified-api
+utsukta ─▶ solidified-sync ─▶ solidified-api, solidified-render (text fingerprints for A3 lookups)
    │            └──────────▶ solidified-store
    ├──────▶ solidified-dav ─▶ solidified-api (AuthProvider, HTTP client), solidified-store
    └──────▶ solidified-render
@@ -87,7 +87,7 @@ Core tables (columns abbreviated; all carry `hub, channel` unless noted):
 | `chat_rooms`, `chat_messages(id, room, created, body, author_json)` | chat cache |
 | `connections(abook_id, …)` | connections cache |
 | `cursors(resource, value, updated_at)` | per-resource sync position (whatever form the hub supports) |
-| `outbox(id, idempotency_key, kind, target, payload_json, desired, depends_on, created_at, attempts, next_attempt_at, state, last_error, server_ref)` | queued writes (SYNC-DESIGN A2) |
+| `outbox(id, idempotency_key, kind, target, title, body, desired, depends_on, local_uuid, created_at, attempts, next_attempt_at, state, last_error, server_ref)` | queued writes (SYNC-DESIGN A2) |
 | `drafts`, `ui_state` | TUI-local |
 | `file_state(...)`, `file_roots(...)` | DAV sync state (handoff §8; detailed in SYNC-DESIGN) |
 | `capabilities(hub, json, probed_at)` | feature probes |
@@ -117,11 +117,11 @@ DAV transfers run as bounded concurrent tasks (default 2) inside the same runtim
 
 Notifications: `notify-rust` behind a small `Notifier` trait so a missing D-Bus logs once and disables alerts instead of failing. Quiet hours, per-type toggles and coalescing (more than N in one pass → a single summary) apply before calling it.
 
-Service install (`daemon install|uninstall`) writes and enables: systemd user unit (Linux), launchd agent plist (macOS), a Task Scheduler logon task (Windows). Templates are embedded with `include_str!`.
+Service install (`daemon install|uninstall`, **not built yet**: deferred to delivery step 7 with packaging; run `utsukta daemon` by hand until then) writes and enables: systemd user unit (Linux), launchd agent plist (macOS), a Task Scheduler logon task (Windows). Templates are embedded with `include_str!`.
 
 ## 8. IPC
 
-Unix domain socket in the runtime dir (Unix) / named pipe `\\.\pipe\utsukta-<user>` (Windows), both via tokio. Line-delimited JSON, one object per line, every message carries `"v":1`.
+Unix domain socket `$XDG_RUNTIME_DIR/utsukta-<hash of data dir>.sock` (or `<data dir>/daemon.sock` without a runtime dir), mode 0600 / named pipe `\\.\pipe\utsukta-<user>` (Windows, **not built yet**: the TUI there reports "daemon not running"). Ops implemented: `ping`, `status`, `sync_now`, `flush`, `subscribe_events`; events `status` and `changed`. Line-delimited JSON, one object per line, every message carries `"v":1`.
 
 ```
 → {"v":1,"id":1,"op":"ping"}                       ← {"v":1,"id":1,"ok":true}

@@ -3,7 +3,7 @@ use std::time::Duration;
 use reqwest::Method;
 use reqwest::header::RETRY_AFTER;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::auth::{AuthProvider, Hub};
 use crate::error::{ApiError, classify};
@@ -65,6 +65,18 @@ impl<A: AuthProvider> Client<A> {
         path: &str,
         body: Option<&Value>,
     ) -> Result<Value, ApiError> {
+        self.request_with_key(method, path, body, None).await
+    }
+
+    /// Like `request`, sending `Idempotency-Key` when given. The server ignores it
+    /// today (SERVER-GAPS G2); it costs nothing and protects as soon as G2 lands.
+    async fn request_with_key(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        idempotency_key: Option<&str>,
+    ) -> Result<Value, ApiError> {
         let write = method != Method::GET;
         let (mut reauthed, mut new_csrf) = (false, false);
         loop {
@@ -74,6 +86,9 @@ impl<A: AuthProvider> Client<A> {
                 .headers(self.auth.headers(write).await?);
             if let Some(b) = body {
                 rb = rb.json(b);
+            }
+            if let Some(k) = idempotency_key {
+                rb = rb.header("idempotency-key", k);
             }
             let resp = rb.send().await.map_err(ApiError::from_reqwest)?;
             self.auth.observe(resp.headers());
@@ -109,17 +124,92 @@ impl<A: AuthProvider> Client<A> {
         let v = self.request(Method::GET, &path, None).await?;
         let meta: PageMeta = field(v.clone(), "/meta")?;
         let raw: Vec<Value> = field(v, "/data")?;
-        let items = raw
-            .into_iter()
-            .map(|r| {
-                let mut item: Item = serde_json::from_value(r.clone())
-                    .map_err(|e| ApiError::Decode(format!("item: {e}")))?;
-                item.raw = r;
-                Ok(item)
-            })
-            .collect::<Result<_, ApiError>>()?;
+        let items = raw.into_iter().map(item_from).collect::<Result<_, _>>()?;
         Ok(Page { items, meta })
     }
+
+    /// `GET /spa/item/:uuid` (bare `{"item": …}`).
+    pub async fn item(&self, uuid: &str) -> Result<Item, ApiError> {
+        let v = self
+            .request(Method::GET, &format!("/spa/item/{}", item_id(uuid)?), None)
+            .await?;
+        item_from(field(v, "/item")?)
+    }
+
+    /// `GET /spa/item/:uuid/comments`: every comment of a thread, flat
+    /// (nest via `thr_parent` → `mid`).
+    pub async fn comments(&self, uuid: &str) -> Result<Vec<Item>, ApiError> {
+        let path = format!("/spa/item/{}/comments", item_id(uuid)?);
+        let v = self.request(Method::GET, &path, None).await?;
+        let raw: Vec<Value> = field(v, "/comments")?;
+        raw.into_iter().map(item_from).collect()
+    }
+
+    /// `POST /spa/item`: a new top-level BBCode post on the account's own wall.
+    pub async fn create_post(&self, title: &str, body: &str, key: &str) -> Result<Item, ApiError> {
+        let req = json!({"title": title, "body": body, "mimetype": "text/bbcode"});
+        let v = self
+            .request_with_key(Method::POST, "/spa/item", Some(&req), Some(key))
+            .await?;
+        item_from(field(v, "/data/post")?)
+    }
+
+    /// `POST /spa/item/:uuid/comment` → the new comment's `(uuid, mid)`.
+    pub async fn comment(&self, parent: &str, body: &str, key: &str) -> Result<Created, ApiError> {
+        let path = format!("/spa/item/{}/comment", item_id(parent)?);
+        let req = json!({"body": body});
+        let v = self
+            .request_with_key(Method::POST, &path, Some(&req), Some(key))
+            .await?;
+        serde_json::from_value(v).map_err(|e| ApiError::Decode(format!("comment: {e}")))
+    }
+
+    /// `POST /spa/item/:uuid/like`. A **toggle** on the server: callers check
+    /// `viewer_liked` first and send only when it differs (SYNC-DESIGN A3).
+    pub async fn toggle_like(&self, uuid: &str, key: &str) -> Result<LikeResult, ApiError> {
+        let path = format!("/spa/item/{}/like", item_id(uuid)?);
+        let v = self
+            .request_with_key(Method::POST, &path, Some(&json!({})), Some(key))
+            .await?;
+        serde_json::from_value(v).map_err(|e| ApiError::Decode(format!("like: {e}")))
+    }
+}
+
+/// Response of `POST /spa/item/:uuid/comment`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Created {
+    pub uuid: String,
+    pub mid: String,
+}
+
+/// Response of `POST /spa/item/:uuid/like`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct LikeResult {
+    /// `"added"` or `"removed"`.
+    pub state: String,
+    pub like_count: u32,
+}
+
+impl LikeResult {
+    pub fn liked(&self) -> bool {
+        self.state == "added"
+    }
+}
+
+/// Items are addressed by uuid, which `resolveItem` (`Handlers/Item.php:1942`)
+/// accepts and which needs no escaping, unlike full-URL mids.
+fn item_id(uuid: &str) -> Result<&str, ApiError> {
+    if uuid.is_empty() || !uuid.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(ApiError::Invalid(format!("not an item uuid: {uuid:?}")));
+    }
+    Ok(uuid)
+}
+
+fn item_from(raw: Value) -> Result<Item, ApiError> {
+    let mut item: Item =
+        serde_json::from_value(raw.clone()).map_err(|e| ApiError::Decode(format!("item: {e}")))?;
+    item.raw = raw;
+    Ok(item)
 }
 
 fn field<T: DeserializeOwned>(mut v: Value, pointer: &str) -> Result<T, ApiError> {
@@ -154,5 +244,23 @@ mod tests {
         assert_eq!((v.uid, v.nick.as_str()), (53, "utsuktaspike"));
         let anon: Viewer = field(fixture("nav-anonymous.json"), "/data/viewer").unwrap();
         assert_eq!(anon.uid, 0);
+        let one = item_from(field(fixture("item-get.json"), "/item").unwrap()).unwrap();
+        assert!(one.viewer_liked && one.like_count == 1);
+        let created = item_from(field(fixture("item-create.json"), "/data/post").unwrap()).unwrap();
+        assert_eq!(created.title, "Fixture one");
+        let c: Created = serde_json::from_value(fixture("item-comment.json")).unwrap();
+        assert!(c.mid.ends_with(&c.uuid));
+        let cs: Vec<Item> = field(fixture("item-comments.json"), "/comments").unwrap();
+        assert!(!cs.is_empty() && cs.iter().all(|c| c.parent_mid != c.mid));
+        let l: LikeResult = serde_json::from_value(fixture("item-like.json")).unwrap();
+        assert!(l.liked() && l.like_count == 1);
+    }
+
+    #[test]
+    fn item_ids_must_be_uuids() {
+        assert!(item_id("2cc085a4-42fe-4c6d-b3df-5a83c8a69306").is_ok());
+        assert!(item_id("").is_err());
+        assert!(item_id("https://hub/item/x").is_err());
+        assert!(item_id("local:abc").is_err());
     }
 }

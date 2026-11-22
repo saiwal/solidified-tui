@@ -1,5 +1,9 @@
 //! Content pull/push engine and notification sources (SYNC-DESIGN Part A).
 
+mod flush;
+
+pub use flush::{FlushReport, UNKNOWN_DELAY, flush_outbox};
+
 use solidified_api::{ApiError, AuthProvider, Client, Item, Order};
 use solidified_store::{Account, ItemRow, Store};
 
@@ -47,7 +51,7 @@ pub async fn pull_network<A: AuthProvider>(
     Ok(report)
 }
 
-fn item_row(it: &Item) -> ItemRow {
+pub(crate) fn item_row(it: &Item) -> ItemRow {
     ItemRow {
         uuid: it.uuid.clone(),
         mid: it.mid.clone(),
@@ -63,7 +67,22 @@ fn item_row(it: &Item) -> ItemRow {
         author_addr: it.author.address.clone(),
         comment_count: it.comment_count,
         like_count: it.like_count,
+        viewer_liked: it.viewer_liked,
+        local_state: "synced".into(),
         flags: serde_json::to_string(&it.flags).unwrap_or_else(|_| "[]".into()),
         raw_json: it.raw.to_string(),
     }
+}
+
+/// One full sync of an account: send queued writes first (so a pull doesn't
+/// overwrite them with stale server state), then pull.
+pub async fn sync_account<A: AuthProvider>(
+    client: &Client<A>,
+    store: &mut Store,
+    acct: &Account,
+    now: i64,
+) -> Result<(FlushReport, PullReport), SyncError> {
+    let flushed = flush_outbox(client, store, acct, now).await?;
+    let pulled = pull_network(client, store, acct).await?;
+    Ok((flushed, pulled))
 }

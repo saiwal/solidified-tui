@@ -31,7 +31,7 @@ One pull = fetch → one write transaction (upsert rows, update `streams` order,
 
 Every user write becomes an `outbox` row first, in the same transaction as its optimistic local change. The daemon flushes it; the UI never sends directly.
 
-Columns (adds `depends_on`, `desired` to ARCHITECTURE §5): `id, idempotency_key (UUIDv7), kind, target (mid/uuid/room), payload_json, desired (for state-setting kinds), depends_on (outbox id), created_at, attempts, next_attempt_at, state, last_error, server_ref`.
+Columns (as implemented, `solidified-store` migration 2): `id, idempotency_key, kind, target (item uuid), title, body, desired (for state-setting kinds), depends_on (outbox id), local_uuid (the optimistic row), created_at, attempts, next_attempt_at, state, last_error, server_ref`. Items are addressed by uuid, not mid: `resolveItem` accepts both and a uuid needs no URL escaping.
 
 ### Kinds
 
@@ -47,9 +47,9 @@ Columns (adds `depends_on`, `desired` to ARCHITECTURE §5): `id, idempotency_key
 
 `Idempotency-Key: <idempotency_key>` is sent on every request now; it is ignored today and becomes real protection when G2 lands, at which point the lookup in A3 is skipped for hubs that advertise it.
 
-**Coalescing.** Before sending, pending rows for the same `(kind, target)` with a `desired` value collapse to the newest (like → unlike → like = one "like"). `seen` rows for the same thread collapse. Posts and comments never coalesce.
+**Coalescing.** At enqueue time, a reaction for a target that already has an unsent (`pending`/`retry_wait`/`failed`) reaction row updates that row's `desired` instead of adding one (like → unlike → like = one "like"). A row already `sending` is not touched, so quick presses while the daemon is flushing can produce two requests; the final state is still right. `seen` rows for the same thread collapse. Posts and comments never coalesce.
 
-**Ordering.** A comment on a post that is itself still in the outbox has `depends_on` = that post's row; it is not sent until the parent is `sent` and its `target` is rewritten to the server `mid`. Otherwise rows are independent and flushed oldest first, at most 2 in flight per account.
+**Ordering.** A comment on a post that is itself still in the outbox has `depends_on` = that post's row; it is not sent until the parent is `sent` and its `target` is rewritten to the server `mid`. Otherwise rows are independent and flushed oldest first, one at a time (fast enough so far; 2 in flight is allowed if it isn't).
 
 ### States
 
@@ -62,6 +62,7 @@ pending ──send──▶ sending ──2xx───────────�
 ```
 
 - "Connect error" = DNS, refused, TLS handshake, i.e. the request provably never reached PHP. Anything later on a non-idempotent kind is `unknown`, never a blind retry.
+- As implemented, a **5xx or an unparsable 2xx on a post/comment is also `unknown`**, not `retry_wait` as the diagram suggests: a proxy 502/504 can arrive after PHP stored the post. Reactions still retry (they re-read state first).
 - Backoff: full jitter, base 2 s, ×2, cap 15 min; `Retry-After` honored on 429. Attempts are unbounded for retryable errors (offline for a week is normal); the UI shows the age.
 - 401 → `AuthProvider::refresh()` once, then retry immediately; repeated 401 pauses the whole outbox for that account and raises a "login required" event. 403 "Invalid CSRF token" → refetch token, retry once.
 - A `{"error": "…"}` body with HTTP 200 (API-ASSUMPTIONS §2) is a 4xx-class failure.

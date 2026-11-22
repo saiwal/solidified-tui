@@ -1,14 +1,17 @@
+mod daemon;
+mod ipc;
 mod secrets;
 mod tui;
 
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use daemon::{Session, try_lock, unix_now};
 use secrets::Kind;
-use solidified_api::{Client, Cookies, Credentials, Hub, SessionAuth, http_client};
-use solidified_store::{Account, Store};
+use solidified_api::{Client, Credentials, Hub, SessionAuth, http_client};
+use solidified_store::{Account, Action, OutboxState, Store};
 
 #[derive(Parser)]
 #[command(version, about = "Terminal client for Hubzilla-Solidified hubs")]
@@ -37,15 +40,30 @@ enum Cmd {
         /// `channel` or `channel@host`; may be omitted when there is one account
         account: Option<String>,
     },
-    /// Fetch new posts for all accounts now
+    /// Send queued posts and fetch new ones now (asks the daemon if it is running)
     Sync,
+    /// Queue a new post and send it (offline: it is sent at the next sync)
+    Post {
+        /// Post text (BBCode). Omit or use `-` to read it from stdin
+        text: Option<String>,
+        #[arg(long, default_value = "")]
+        title: String,
+        /// `channel` or `channel@host`; may be omitted when there is one account
+        #[arg(long)]
+        account: Option<String>,
+    },
+    /// Run the background sync daemon in the foreground
+    Daemon,
+    /// Show daemon state and queued or failed actions
+    Status,
 }
 
 fn main() -> Result<()> {
     match Cli::parse().cmd.unwrap_or(Cmd::Tui) {
         Cmd::Tui => {
             let store = open_store()?;
-            tui::run(&store, store.accounts()?)
+            let accounts = store.accounts()?;
+            tui::run(store, accounts, ipc::socket_path(&ensure_data_dir()?))
         }
         Cmd::Login {
             hub,
@@ -54,6 +72,13 @@ fn main() -> Result<()> {
         } => login(hub, user, password_stdin),
         Cmd::Logout { account } => logout(account.as_deref()),
         Cmd::Sync => sync(),
+        Cmd::Post {
+            text,
+            title,
+            account,
+        } => post(text, title, account.as_deref()),
+        Cmd::Daemon => daemon::run(&ensure_data_dir()?),
+        Cmd::Status => status(),
     }
 }
 
@@ -72,10 +97,14 @@ fn data_dir() -> Result<PathBuf> {
         .context("cannot determine a data directory; set UTSUKTA_DATA_DIR")
 }
 
-fn open_store() -> Result<Store> {
+fn ensure_data_dir() -> Result<PathBuf> {
     let dir = data_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("cannot create {}", dir.display()))?;
-    let path = dir.join("utsukta.db");
+    Ok(dir)
+}
+
+fn open_store() -> Result<Store> {
+    let path = ensure_data_dir()?.join("utsukta.db");
     Store::open(&path).with_context(|| format!("cannot open {}", path.display()))
 }
 
@@ -169,6 +198,13 @@ fn logout(query: Option<&str>) -> Result<()> {
 }
 
 fn sync() -> Result<()> {
+    let dir = ensure_data_dir()?;
+    let Some(_lock) = try_lock(&dir)? else {
+        ipc::call(&ipc::socket_path(&dir), "sync_now")
+            .context("another utsukta process holds the data directory and isn't answering")?;
+        println!("The daemon is running; asked it to sync now.");
+        return Ok(());
+    };
     let mut store = open_store()?;
     let accounts = store.accounts()?;
     if accounts.is_empty() {
@@ -178,36 +214,37 @@ fn sync() -> Result<()> {
     let http = http_client()?;
     let mut failed = false;
     for acct in accounts {
-        let session = secrets::load(&acct, Kind::Session)?;
-        let password = secrets::load(&acct, Kind::Password)?;
-        if session.is_none() && password.is_none() {
-            println!("{}@{}: logged out, skipped", acct.channel, acct.hub);
+        let name = format!("{}@{}", acct.channel, acct.hub);
+        let Some(mut s) = Session::load(&acct, &http)? else {
+            println!("{name}: logged out, skipped");
             continue;
-        }
-        let hub = Hub::parse(&acct.hub)?;
-        let creds = password.map(|password| Credentials {
-            username: acct.channel.clone(),
-            password,
-        });
-        let cookies = Cookies::parse(session.as_deref().unwrap_or(""));
-        let client = Client::new(
-            http.clone(),
-            hub.clone(),
-            SessionAuth::new(http.clone(), hub, cookies.clone(), creds),
-        );
-        let result = rt.block_on(solidified_sync::pull_network(&client, &mut store, &acct));
-        let now = client.auth().session();
-        if now != cookies && !now.is_empty() {
-            secrets::save(&acct, Kind::Session, &now.to_string())?;
+        };
+        let result = rt.block_on(solidified_sync::sync_account(
+            &s.client,
+            &mut store,
+            &acct,
+            unix_now(),
+        ));
+        if let Some(cookie) = s.changed_session() {
+            secrets::save(&acct, Kind::Session, &cookie)?;
         }
         match result {
-            Ok(r) => println!(
-                "{}@{}: {} posts fetched, {} new or changed",
-                acct.channel, acct.hub, r.fetched, r.changed
-            ),
+            Ok((f, p)) => {
+                println!(
+                    "{name}: {} posts fetched, {} new or changed",
+                    p.fetched, p.changed
+                );
+                if f.sent + f.failed + f.unknown + f.retrying > 0 {
+                    println!(
+                        "{name}: outbox: {} sent, {} failed, {} retrying, {} awaiting check",
+                        f.sent, f.failed, f.retrying, f.unknown
+                    );
+                }
+                failed |= f.failed > 0 || f.auth_failed;
+            }
             Err(e) => {
                 failed = true;
-                eprintln!("{}@{}: {e}", acct.channel, acct.hub);
+                eprintln!("{name}: {e}");
             }
         }
     }
@@ -215,4 +252,102 @@ fn sync() -> Result<()> {
         std::process::exit(1);
     }
     Ok(())
+}
+
+fn post(text: Option<String>, title: String, account: Option<&str>) -> Result<()> {
+    let body = match text.as_deref() {
+        Some(t) if t != "-" => t.to_owned(),
+        _ => {
+            let mut s = String::new();
+            std::io::stdin().read_to_string(&mut s)?;
+            s
+        }
+    };
+    if body.trim().is_empty() {
+        bail!("nothing to post");
+    }
+    let dir = ensure_data_dir()?;
+    let mut store = open_store()?;
+    let acct = find_account(&store, account)?;
+    let id = store.enqueue(&acct, &Action::Post { title, body })?;
+
+    let Some(_lock) = try_lock(&dir)? else {
+        let _ = ipc::call(&ipc::socket_path(&dir), "flush");
+        println!("Queued; the daemon is sending it.");
+        return Ok(());
+    };
+    let http = http_client()?;
+    let Some(mut s) = Session::load(&acct, &http)? else {
+        println!(
+            "Queued, but {} is logged out; it is sent after `utsukta login`.",
+            acct.channel
+        );
+        return Ok(());
+    };
+    let r = runtime()?.block_on(solidified_sync::flush_outbox(
+        &s.client,
+        &mut store,
+        &acct,
+        unix_now(),
+    ));
+    if let Some(cookie) = s.changed_session() {
+        secrets::save(&acct, Kind::Session, &cookie)?;
+    }
+    r?;
+    let row = store.outbox_open(&acct)?.into_iter().find(|r| r.id == id);
+    match row {
+        None => println!("Posted."),
+        Some(r) if r.state == OutboxState::Failed => bail!("rejected by the hub: {}", r.last_error),
+        Some(r) => println!("Queued ({}); it is sent at the next sync.", r.last_error),
+    }
+    Ok(())
+}
+
+fn status() -> Result<()> {
+    let dir = ensure_data_dir()?;
+    match ipc::call(&ipc::socket_path(&dir), "status") {
+        Ok(v) => {
+            let online = match v["online"].as_bool() {
+                Some(true) => "online",
+                Some(false) => "offline",
+                None => "starting",
+            };
+            let last = v["last_sync"].as_i64().map_or("never".into(), ago);
+            println!("daemon: running, {online}, last sync {last}");
+            if let Some(e) = v["error"].as_str() {
+                println!("daemon: {e}");
+            }
+        }
+        Err(_) => println!("daemon: not running (start it with `utsukta daemon`)"),
+    }
+    let store = open_store()?;
+    for acct in store.accounts()? {
+        let open = store.outbox_open(&acct)?;
+        let failed: Vec<_> = open
+            .iter()
+            .filter(|r| r.state == OutboxState::Failed)
+            .collect();
+        println!(
+            "{}@{}: {} queued, {} failed",
+            acct.channel,
+            acct.hub,
+            open.len() - failed.len(),
+            failed.len()
+        );
+        for r in failed {
+            println!("  failed {:?} #{}: {}", r.kind, r.id, r.last_error);
+        }
+    }
+    Ok(())
+}
+
+/// `1700000000` → `3 min ago`.
+pub(crate) fn ago(unix: i64) -> String {
+    let s = (unix_now() - unix).max(0);
+    match s {
+        0..60 => "just now".into(),
+        60..3600 => format!("{} min ago", s / 60),
+        3600..86400 => format!("{} h ago", s / 3600),
+        _ => format!("{} d ago", s / 86400),
+    }
 }

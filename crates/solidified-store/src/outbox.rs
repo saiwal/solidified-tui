@@ -1,0 +1,864 @@
+//! Queued writes (SYNC-DESIGN A2). Every user action is an outbox row written in
+//! the same transaction as its optimistic local change; the daemon flushes it.
+
+use std::collections::hash_map::RandomState;
+use std::hash::BuildHasher;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
+
+use crate::items::{add_to_stream, upsert};
+use crate::{Account, Error, ItemRow, Store};
+
+/// A user action to queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Action {
+    Post {
+        title: String,
+        body: String,
+    },
+    /// `parent` is an item uuid, possibly the `local:` uuid of a queued post.
+    Comment {
+        parent: String,
+        body: String,
+    },
+    /// Like (`true`) or unlike (`false`). Stored as the desired state, never as a toggle.
+    React {
+        target: String,
+        like: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxKind {
+    Post,
+    Comment,
+    React,
+}
+
+impl OutboxKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            OutboxKind::Post => "post",
+            OutboxKind::Comment => "comment",
+            OutboxKind::React => "react",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "post" => OutboxKind::Post,
+            "comment" => OutboxKind::Comment,
+            _ => OutboxKind::React,
+        }
+    }
+
+    /// Can a retry after a lost response create a duplicate?
+    pub fn is_idempotent(self) -> bool {
+        self == OutboxKind::React
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboxState {
+    Pending,
+    Sending,
+    RetryWait,
+    /// Response lost on a non-idempotent write; resolved by a lookup (SYNC-DESIGN A3).
+    Unknown,
+    Failed,
+    Sent,
+}
+
+impl OutboxState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OutboxState::Pending => "pending",
+            OutboxState::Sending => "sending",
+            OutboxState::RetryWait => "retry_wait",
+            OutboxState::Unknown => "unknown",
+            OutboxState::Failed => "failed",
+            OutboxState::Sent => "sent",
+        }
+    }
+
+    fn parse(s: &str) -> Self {
+        match s {
+            "sending" => OutboxState::Sending,
+            "retry_wait" => OutboxState::RetryWait,
+            "unknown" => OutboxState::Unknown,
+            "failed" => OutboxState::Failed,
+            "sent" => OutboxState::Sent,
+            _ => OutboxState::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboxRow {
+    pub id: i64,
+    pub idempotency_key: String,
+    pub kind: OutboxKind,
+    /// Item uuid the action applies to (comment parent, reaction target); empty for posts.
+    pub target: String,
+    pub title: String,
+    pub body: String,
+    pub desired: Option<bool>,
+    /// The optimistic item row this action created (`local:<key>`), if any.
+    pub local_uuid: String,
+    /// UTC `YYYY-MM-DD HH:MM:SS`, comparable with hub timestamps.
+    pub created_at: String,
+    pub attempts: u32,
+    pub state: OutboxState,
+    pub last_error: String,
+    /// `created_at` minus 10 minutes: lower bound when looking for this action on
+    /// the server after a lost response, tolerant of clock skew (SYNC-DESIGN A3).
+    pub lookup_since: String,
+}
+
+const COLUMNS: &str =
+    "id, idempotency_key, kind, target, title, body, desired, local_uuid, created_at,
+    attempts, state, last_error, datetime(created_at, '-10 minutes')";
+
+fn from_row(r: &Row) -> rusqlite::Result<OutboxRow> {
+    Ok(OutboxRow {
+        id: r.get(0)?,
+        idempotency_key: r.get(1)?,
+        kind: OutboxKind::parse(&r.get::<_, String>(2)?),
+        target: r.get(3)?,
+        title: r.get(4)?,
+        body: r.get(5)?,
+        desired: r.get(6)?,
+        local_uuid: r.get(7)?,
+        created_at: r.get(8)?,
+        attempts: r.get(9)?,
+        state: OutboxState::parse(&r.get::<_, String>(10)?),
+        last_error: r.get(11)?,
+        lookup_since: r.get(12)?,
+    })
+}
+
+/// Sortable, unique enough for one user's actions: ms timestamp + per-process random bits.
+/// ponytail: not a real UUIDv7; switch if the server ever validates the format (SERVER-GAPS G2).
+fn new_key() -> String {
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or_default();
+    let rand = RandomState::new().hash_one(ms);
+    format!("{ms:012x}-{rand:016x}")
+}
+
+/// Current UTC time in the hub's timestamp format.
+fn now_utc(tx: &Connection) -> Result<String, Error> {
+    tx.query_row("SELECT datetime('now')", [], |r| r.get(0))
+}
+
+impl Store {
+    /// Queues an action and applies its optimistic change, atomically. Returns the outbox id.
+    pub fn enqueue(&mut self, acct: &Account, action: &Action) -> Result<i64, Error> {
+        let tx = self.conn.transaction()?;
+        let id = match action {
+            Action::Post { title, body } => {
+                let key = new_key();
+                let local = format!("local:{key}");
+                let row = local_item(&tx, acct, &local, title, body, "", "[\"thread_parent\"]")?;
+                upsert(&tx, acct, &row)?;
+                mark_local(&tx, acct, &local, "pending")?;
+                add_to_stream(&tx, acct, "network", &local)?;
+                insert(
+                    &tx,
+                    acct,
+                    &key,
+                    OutboxKind::Post,
+                    "",
+                    title,
+                    body,
+                    None,
+                    None,
+                    &local,
+                )?
+            }
+            Action::Comment { parent, body } => {
+                let key = new_key();
+                let local = format!("local:{key}");
+                let parent_mid: String = tx
+                    .query_row(
+                        "SELECT mid FROM items WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
+                        params![acct.hub, acct.channel, parent],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_default();
+                let row = local_item(&tx, acct, &local, "", body, &parent_mid, "[]")?;
+                upsert(&tx, acct, &row)?;
+                mark_local(&tx, acct, &local, "pending")?;
+                tx.execute(
+                    "UPDATE items SET comment_count = comment_count + 1, commented = datetime('now')
+                     WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
+                    params![acct.hub, acct.channel, parent],
+                )?;
+                // A reply to a queued post waits for that post (SYNC-DESIGN A2, ordering).
+                let depends_on: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM outbox WHERE local_uuid = ?1 AND state != 'sent'",
+                        params![parent],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                insert(
+                    &tx,
+                    acct,
+                    &key,
+                    OutboxKind::Comment,
+                    parent,
+                    "",
+                    body,
+                    None,
+                    depends_on,
+                    &local,
+                )?
+            }
+            Action::React { target, like } => {
+                let current: Option<bool> = tx
+                    .query_row(
+                        "SELECT viewer_liked FROM items WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
+                        params![acct.hub, acct.channel, target],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if current.is_some_and(|c| c != *like) {
+                    tx.execute(
+                        "UPDATE items SET viewer_liked = ?4,
+                            like_count = MAX(0, like_count + CASE WHEN ?4 THEN 1 ELSE -1 END)
+                         WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
+                        params![acct.hub, acct.channel, target, like],
+                    )?;
+                }
+                // Coalesce with a reaction that hasn't been sent yet (SYNC-DESIGN A2).
+                let queued: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = 'react'
+                           AND target = ?3 AND state IN ('pending', 'retry_wait', 'failed')
+                         ORDER BY id DESC LIMIT 1",
+                        params![acct.hub, acct.channel, target],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match queued {
+                    Some(id) => {
+                        tx.execute(
+                            "UPDATE outbox SET desired = ?2, state = 'pending', attempts = 0,
+                                next_attempt_at = 0, last_error = '' WHERE id = ?1",
+                            params![id, like],
+                        )?;
+                        id
+                    }
+                    None => insert(
+                        &tx,
+                        acct,
+                        &new_key(),
+                        OutboxKind::React,
+                        target,
+                        "",
+                        "",
+                        Some(*like),
+                        None,
+                        "",
+                    )?,
+                }
+            }
+        };
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// Rows ready to send now: due, and not waiting on an unsent parent post.
+    pub fn due(&self, acct: &Account, now: i64) -> Result<Vec<OutboxRow>, Error> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM outbox o
+             WHERE hub = ?1 AND channel = ?2 AND state IN ('pending', 'retry_wait', 'unknown')
+               AND next_attempt_at <= ?3
+               AND (depends_on IS NULL
+                    OR (SELECT state FROM outbox p WHERE p.id = o.depends_on) = 'sent')
+             ORDER BY id"
+        ))?;
+        st.query_map(params![acct.hub, acct.channel, now], from_row)?
+            .collect()
+    }
+
+    /// Earliest `next_attempt_at` of any row `due` could return, for the daemon's
+    /// timer. Uses the same filter as `due`, or a reply stuck behind a failed post
+    /// would look permanently due and spin the timer.
+    pub fn next_due(&self, acct: &Account) -> Result<Option<i64>, Error> {
+        self.conn.query_row(
+            "SELECT MIN(next_attempt_at) FROM outbox o
+             WHERE hub = ?1 AND channel = ?2 AND state IN ('pending', 'retry_wait', 'unknown')
+               AND (depends_on IS NULL
+                    OR (SELECT state FROM outbox p WHERE p.id = o.depends_on) = 'sent')",
+            params![acct.hub, acct.channel],
+            |r| r.get(0),
+        )
+    }
+
+    /// Atomically moves a row to `sending`; false if another flusher took it first.
+    pub fn claim(&self, id: i64) -> Result<bool, Error> {
+        let n = self.conn.execute(
+            "UPDATE outbox SET state = 'sending', attempts = attempts + 1
+             WHERE id = ?1 AND state IN ('pending', 'retry_wait', 'unknown')",
+            params![id],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// After a crash: a `sending` row may or may not have reached the server.
+    pub fn recover_interrupted(&self) -> Result<usize, Error> {
+        self.conn.execute(
+            "UPDATE outbox SET state = CASE kind WHEN 'react' THEN 'pending' ELSE 'unknown' END
+             WHERE state = 'sending'",
+            [],
+        )
+    }
+
+    pub fn set_retry(&self, id: i64, next_at: i64, error: &str) -> Result<(), Error> {
+        self.set_state(id, OutboxState::RetryWait, next_at, error)
+    }
+
+    pub fn set_unknown(&self, id: i64, next_at: i64, error: &str) -> Result<(), Error> {
+        self.set_state(id, OutboxState::Unknown, next_at, error)
+    }
+
+    /// Permanent failure: kept until the user retries or discards it.
+    pub fn set_failed(&mut self, id: i64, error: &str) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE outbox SET state = 'failed', last_error = ?2 WHERE id = ?1",
+            params![id, error],
+        )?;
+        set_local_state_of(&tx, id, "failed")?;
+        tx.commit()
+    }
+
+    fn set_state(
+        &self,
+        id: i64,
+        state: OutboxState,
+        next_at: i64,
+        error: &str,
+    ) -> Result<(), Error> {
+        self.conn.execute(
+            "UPDATE outbox SET state = ?2, next_attempt_at = ?3, last_error = ?4 WHERE id = ?1",
+            params![id, state.as_str(), next_at, error],
+        )?;
+        Ok(())
+    }
+
+    /// A post reached the server: swap the optimistic row for the server's and
+    /// point queued replies at the real uuid.
+    pub fn finish_post(&mut self, acct: &Account, id: i64, server: &ItemRow) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
+        let local: String =
+            tx.query_row("SELECT local_uuid FROM outbox WHERE id = ?1", [id], |r| {
+                r.get(0)
+            })?;
+        delete_local(&tx, acct, &local)?;
+        upsert(&tx, acct, server)?;
+        add_to_stream(&tx, acct, "network", &server.uuid)?;
+        tx.execute(
+            "UPDATE outbox SET target = ?2 WHERE hub = ?3 AND channel = ?4 AND target = ?1",
+            params![local, server.uuid, acct.hub, acct.channel],
+        )?;
+        tx.execute(
+            "UPDATE items SET parent_mid = ?2, thr_parent = ?2
+             WHERE hub = ?3 AND channel = ?4 AND parent_mid = '' AND uuid IN
+               (SELECT local_uuid FROM outbox WHERE target = ?1)",
+            params![server.uuid, server.mid, acct.hub, acct.channel],
+        )?;
+        sent(&tx, id, &server.uuid)?;
+        tx.commit()
+    }
+
+    /// A comment reached the server.
+    pub fn finish_comment(
+        &mut self,
+        acct: &Account,
+        id: i64,
+        uuid: &str,
+        mid: &str,
+    ) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE items SET uuid = ?3, mid = ?4, local_state = 'synced'
+             WHERE hub = ?1 AND channel = ?2 AND uuid = (SELECT local_uuid FROM outbox WHERE id = ?5)",
+            params![acct.hub, acct.channel, uuid, mid, id],
+        )?;
+        sent(&tx, id, uuid)?;
+        tx.commit()
+    }
+
+    /// A reaction is in the desired state on the server.
+    pub fn finish_react(
+        &mut self,
+        acct: &Account,
+        id: i64,
+        liked: bool,
+        like_count: u32,
+    ) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE items SET viewer_liked = ?3, like_count = ?4
+             WHERE hub = ?1 AND channel = ?2 AND uuid = (SELECT target FROM outbox WHERE id = ?5)",
+            params![acct.hub, acct.channel, liked, like_count, id],
+        )?;
+        sent(&tx, id, "")?;
+        tx.commit()
+    }
+
+    /// Everything not yet sent, oldest first (for the outbox view).
+    pub fn outbox_open(&self, acct: &Account) -> Result<Vec<OutboxRow>, Error> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM outbox WHERE hub = ?1 AND channel = ?2 AND state != 'sent' ORDER BY id"
+        ))?;
+        st.query_map(params![acct.hub, acct.channel], from_row)?
+            .collect()
+    }
+
+    /// Failed → pending, to be sent at the next flush.
+    pub fn retry(&mut self, id: i64) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE outbox SET state = 'pending', attempts = 0, next_attempt_at = 0, last_error = ''
+             WHERE id = ?1 AND state = 'failed'",
+            params![id],
+        )?;
+        if n == 1 {
+            set_local_state_of(&tx, id, "pending")?;
+        }
+        tx.commit()
+    }
+
+    /// Drops a queued or failed action. Text the user wrote goes to drafts first,
+    /// and replies waiting on a discarded post are discarded with it. Rows that may
+    /// already be on the server (`sending`, `unknown`) can't be discarded.
+    pub fn discard(&mut self, acct: &Account, id: i64) -> Result<bool, Error> {
+        let tx = self.conn.transaction()?;
+        let ok = discard_one(&tx, acct, id)?;
+        tx.commit()?;
+        Ok(ok)
+    }
+
+    /// Removes `sent` rows older than `days`.
+    pub fn prune_sent(&self, days: u32) -> Result<usize, Error> {
+        self.conn.execute(
+            "DELETE FROM outbox WHERE state = 'sent' AND created_at < datetime('now', ?1)",
+            params![format!("-{days} days")],
+        )
+    }
+
+    /// The saved draft for a new post (`target` = "") or a reply (`target` = parent uuid).
+    pub fn draft(&self, acct: &Account, target: &str) -> Result<Option<String>, Error> {
+        self.conn
+            .query_row(
+                "SELECT body FROM drafts WHERE hub = ?1 AND channel = ?2 AND target = ?3",
+                params![acct.hub, acct.channel, target],
+                |r| r.get(0),
+            )
+            .optional()
+    }
+
+    /// Saves (or, with blank text, deletes) a draft.
+    pub fn save_draft(&self, acct: &Account, target: &str, body: &str) -> Result<(), Error> {
+        if body.trim().is_empty() {
+            self.conn.execute(
+                "DELETE FROM drafts WHERE hub = ?1 AND channel = ?2 AND target = ?3",
+                params![acct.hub, acct.channel, target],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO drafts (hub, channel, target, body) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (hub, channel, target)
+                 DO UPDATE SET body = excluded.body, updated_at = datetime('now')",
+                params![acct.hub, acct.channel, target, body],
+            )?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert(
+    tx: &Transaction,
+    acct: &Account,
+    key: &str,
+    kind: OutboxKind,
+    target: &str,
+    title: &str,
+    body: &str,
+    desired: Option<bool>,
+    depends_on: Option<i64>,
+    local_uuid: &str,
+) -> Result<i64, Error> {
+    tx.execute(
+        "INSERT INTO outbox (hub, channel, idempotency_key, kind, target, title, body, desired,
+            depends_on, local_uuid)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        params![
+            acct.hub,
+            acct.channel,
+            key,
+            kind.as_str(),
+            target,
+            title,
+            body,
+            desired,
+            depends_on,
+            local_uuid
+        ],
+    )?;
+    Ok(tx.last_insert_rowid())
+}
+
+/// Optimistic row for a queued post or comment, authored by the account itself.
+fn local_item(
+    tx: &Transaction,
+    acct: &Account,
+    uuid: &str,
+    title: &str,
+    body: &str,
+    parent_mid: &str,
+    flags: &str,
+) -> Result<ItemRow, Error> {
+    let name: String = tx
+        .query_row(
+            "SELECT display_name FROM accounts WHERE hub = ?1 AND channel = ?2",
+            params![acct.hub, acct.channel],
+            |r| r.get(0),
+        )
+        .optional()?
+        .filter(|n: &String| !n.is_empty())
+        .unwrap_or_else(|| acct.channel.clone());
+    let host = acct.hub.split("://").nth(1).unwrap_or(&acct.hub);
+    let now = now_utc(tx)?;
+    Ok(ItemRow {
+        uuid: uuid.into(),
+        parent_mid: parent_mid.into(),
+        thr_parent: parent_mid.into(),
+        created: now.clone(),
+        edited: now.clone(),
+        commented: now,
+        title: title.into(),
+        body: body.into(),
+        mimetype: "text/bbcode".into(),
+        author_name: name,
+        author_addr: format!("{}@{host}", acct.channel),
+        flags: flags.into(),
+        raw_json: "{}".into(),
+        local_state: "pending".into(),
+        ..Default::default()
+    })
+}
+
+fn mark_local(tx: &Transaction, acct: &Account, uuid: &str, state: &str) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE items SET local_state = ?4 WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
+        params![acct.hub, acct.channel, uuid, state],
+    )?;
+    Ok(())
+}
+
+fn set_local_state_of(tx: &Transaction, id: i64, state: &str) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE items SET local_state = ?2
+         WHERE (hub, channel, uuid) = (SELECT hub, channel, local_uuid FROM outbox WHERE id = ?1)",
+        params![id, state],
+    )?;
+    Ok(())
+}
+
+fn delete_local(tx: &Transaction, acct: &Account, uuid: &str) -> Result<(), Error> {
+    tx.execute(
+        "DELETE FROM items WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
+        params![acct.hub, acct.channel, uuid],
+    )?;
+    tx.execute(
+        "DELETE FROM streams WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
+        params![acct.hub, acct.channel, uuid],
+    )?;
+    Ok(())
+}
+
+fn sent(tx: &Transaction, id: i64, server_ref: &str) -> Result<(), Error> {
+    tx.execute(
+        "UPDATE outbox SET state = 'sent', server_ref = ?2, last_error = '' WHERE id = ?1",
+        params![id, server_ref],
+    )?;
+    Ok(())
+}
+
+fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error> {
+    let Some(row) = tx
+        .query_row(
+            &format!(
+                "SELECT {COLUMNS} FROM outbox WHERE id = ?1 AND hub = ?2 AND channel = ?3
+                   AND state IN ('pending', 'retry_wait', 'failed')"
+            ),
+            params![id, acct.hub, acct.channel],
+            from_row,
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let dependents: Vec<i64> = tx
+        .prepare("SELECT id FROM outbox WHERE depends_on = ?1")?
+        .query_map([id], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    for d in dependents {
+        discard_one(tx, acct, d)?;
+    }
+    match row.kind {
+        OutboxKind::Post | OutboxKind::Comment => {
+            // Never lose typed text: append to the draft for the same target.
+            let draft_target = if row.kind == OutboxKind::Post {
+                ""
+            } else {
+                row.target.as_str()
+            };
+            let text = if row.title.is_empty() {
+                row.body.clone()
+            } else {
+                format!("{}\n\n{}", row.title, row.body)
+            };
+            tx.execute(
+                "INSERT INTO drafts (hub, channel, target, body) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (hub, channel, target) DO UPDATE SET
+                    body = drafts.body || char(10) || char(10) || excluded.body,
+                    updated_at = datetime('now')",
+                params![acct.hub, acct.channel, draft_target, text],
+            )?;
+            delete_local(tx, acct, &row.local_uuid)?;
+            if row.kind == OutboxKind::Comment {
+                tx.execute(
+                    "UPDATE items SET comment_count = MAX(0, comment_count - 1)
+                     WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
+                    params![acct.hub, acct.channel, row.target],
+                )?;
+            }
+        }
+        OutboxKind::React => {
+            // Undo the optimistic like; the next pull brings the server's truth anyway.
+            if let Some(want) = row.desired {
+                tx.execute(
+                    "UPDATE items SET viewer_liked = ?4,
+                        like_count = MAX(0, like_count + CASE WHEN ?4 THEN 1 ELSE -1 END)
+                     WHERE hub = ?1 AND channel = ?2 AND uuid = ?3 AND viewer_liked = ?5",
+                    params![acct.hub, acct.channel, row.target, !want, want],
+                )?;
+            }
+        }
+    }
+    tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::items::tests::item;
+    use crate::tests::acct;
+
+    fn store_with_post() -> Store {
+        let mut s = Store::open_in_memory().unwrap();
+        s.add_account(&acct(), "Alice").unwrap();
+        s.upsert_stream(&acct(), "network", &[item("p1", "2026-01-01 00:00:00", 0)])
+            .unwrap();
+        s
+    }
+
+    fn post(body: &str) -> Action {
+        Action::Post {
+            title: String::new(),
+            body: body.into(),
+        }
+    }
+
+    #[test]
+    fn post_is_optimistic_then_replaced_by_server_row() {
+        let mut s = store_with_post();
+        let a = acct();
+        let id = s.enqueue(&a, &post("hello")).unwrap();
+        let feed = s.stream(&a, "network", 10, 0).unwrap();
+        assert_eq!(feed[0].body, "hello");
+        assert_eq!(feed[0].local_state, "pending");
+        assert_eq!(feed[0].author_name, "Alice");
+        assert_eq!(feed[0].author_addr, "alice@hub.example");
+
+        let due = s.due(&a, 0).unwrap();
+        assert_eq!(due.len(), 1);
+        assert!(s.claim(id).unwrap());
+        assert!(!s.claim(id).unwrap(), "a second flusher must not claim it");
+
+        let server = item("srv", "2026-05-01 00:00:00", 0);
+        s.finish_post(&a, id, &server).unwrap();
+        let uuids: Vec<_> = s
+            .stream(&a, "network", 10, 0)
+            .unwrap()
+            .into_iter()
+            .map(|r| r.uuid)
+            .collect();
+        assert_eq!(uuids, ["srv", "p1"]);
+        assert!(s.outbox_open(&a).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reply_to_queued_post_waits_and_follows_the_real_uuid() {
+        let mut s = store_with_post();
+        let a = acct();
+        let pid = s.enqueue(&a, &post("parent")).unwrap();
+        let local = s.outbox_open(&a).unwrap()[0].local_uuid.clone();
+        let cid = s
+            .enqueue(
+                &a,
+                &Action::Comment {
+                    parent: local.clone(),
+                    body: "child".into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(s.item(&a, &local).unwrap().unwrap().comment_count, 1);
+        assert_eq!(
+            s.due(&a, 0)
+                .unwrap()
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            [pid]
+        );
+
+        assert!(s.claim(pid).unwrap());
+        s.finish_post(&a, pid, &item("srv", "2026-05-01 00:00:00", 0))
+            .unwrap();
+        let due = s.due(&a, 0).unwrap();
+        assert_eq!(
+            due.iter()
+                .map(|r| (r.id, r.target.as_str()))
+                .collect::<Vec<_>>(),
+            [(cid, "srv")]
+        );
+
+        assert!(s.claim(cid).unwrap());
+        s.finish_comment(&a, cid, "c-srv", "https://hub.example/item/c-srv")
+            .unwrap();
+        let c = s.item(&a, "c-srv").unwrap().unwrap();
+        assert_eq!(
+            (c.local_state.as_str(), c.parent_mid.as_str()),
+            ("synced", "https://hub.example/item/srv")
+        );
+    }
+
+    #[test]
+    fn reactions_coalesce_and_survive_a_pull() {
+        let mut s = store_with_post();
+        let a = acct();
+        let like = |l| Action::React {
+            target: "p1".into(),
+            like: l,
+        };
+        let id = s.enqueue(&a, &like(true)).unwrap();
+        assert_eq!(s.enqueue(&a, &like(false)).unwrap(), id);
+        assert_eq!(s.enqueue(&a, &like(true)).unwrap(), id);
+        assert_eq!(s.outbox_open(&a).unwrap().len(), 1);
+        let p = s.item(&a, "p1").unwrap().unwrap();
+        assert_eq!((p.viewer_liked, p.like_count), (true, 1));
+
+        // A pull before the flush must not undo the optimistic like.
+        s.upsert_stream(&a, "network", &[item("p1", "2026-01-01 00:00:00", 0)])
+            .unwrap();
+        let p = s.item(&a, "p1").unwrap().unwrap();
+        assert_eq!((p.viewer_liked, p.like_count), (true, 1));
+
+        assert!(s.claim(id).unwrap());
+        s.finish_react(&a, id, true, 5).unwrap();
+        let p = s.item(&a, "p1").unwrap().unwrap();
+        assert_eq!((p.viewer_liked, p.like_count), (true, 5));
+    }
+
+    #[test]
+    fn failure_retry_and_discard_keep_the_text() {
+        let mut s = store_with_post();
+        let a = acct();
+        let pid = s.enqueue(&a, &post("lost?")).unwrap();
+        let local = s.outbox_open(&a).unwrap()[0].local_uuid.clone();
+        s.enqueue(
+            &a,
+            &Action::Comment {
+                parent: local.clone(),
+                body: "reply".into(),
+            },
+        )
+        .unwrap();
+
+        assert!(s.claim(pid).unwrap());
+        s.set_failed(pid, "rejected (400): body is required")
+            .unwrap();
+        assert_eq!(s.item(&a, &local).unwrap().unwrap().local_state, "failed");
+        s.retry(pid).unwrap();
+        assert_eq!(s.item(&a, &local).unwrap().unwrap().local_state, "pending");
+
+        s.save_draft(&a, "", "older draft").unwrap();
+        assert!(s.discard(&a, pid).unwrap());
+        assert!(
+            s.outbox_open(&a).unwrap().is_empty(),
+            "dependent reply is discarded too"
+        );
+        assert!(s.item(&a, &local).unwrap().is_none());
+        assert_eq!(s.draft(&a, "").unwrap().unwrap(), "older draft\n\nlost?");
+        assert_eq!(s.draft(&a, &local).unwrap().unwrap(), "reply");
+    }
+
+    #[test]
+    fn sending_and_unknown_rows_cannot_be_discarded_and_recover_after_crash() {
+        let mut s = store_with_post();
+        let a = acct();
+        let pid = s.enqueue(&a, &post("x")).unwrap();
+        let rid = s
+            .enqueue(
+                &a,
+                &Action::React {
+                    target: "p1".into(),
+                    like: true,
+                },
+            )
+            .unwrap();
+        assert!(s.claim(pid).unwrap() && s.claim(rid).unwrap());
+        assert!(!s.discard(&a, pid).unwrap());
+        assert_eq!(s.recover_interrupted().unwrap(), 2);
+        let states: Vec<_> = s
+            .outbox_open(&a)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.id, r.state))
+            .collect();
+        assert_eq!(
+            states,
+            [(pid, OutboxState::Unknown), (rid, OutboxState::Pending)]
+        );
+    }
+
+    #[test]
+    fn backoff_hides_rows_until_due_and_drafts_roundtrip() {
+        let mut s = store_with_post();
+        let a = acct();
+        let id = s.enqueue(&a, &post("x")).unwrap();
+        assert!(s.claim(id).unwrap());
+        s.set_retry(id, 1_000, "server error 502").unwrap();
+        assert!(s.due(&a, 999).unwrap().is_empty());
+        assert_eq!(s.due(&a, 1_000).unwrap().len(), 1);
+        assert_eq!(s.next_due(&a).unwrap(), Some(1_000));
+
+        s.save_draft(&a, "p1", "half a reply").unwrap();
+        assert_eq!(s.draft(&a, "p1").unwrap().as_deref(), Some("half a reply"));
+        s.save_draft(&a, "p1", "  ").unwrap();
+        assert_eq!(s.draft(&a, "p1").unwrap(), None);
+    }
+}

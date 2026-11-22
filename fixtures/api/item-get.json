@@ -1,0 +1,60 @@
+{
+    "item": {
+        "uuid": "2cc085a4-42fe-4c6d-b3df-5a83c8a69306",
+        "mid": "https://hz-ddev.ddev.site/item/2cc085a4-42fe-4c6d-b3df-5a83c8a69306",
+        "parent_mid": "https://hz-ddev.ddev.site/item/2cc085a4-42fe-4c6d-b3df-5a83c8a69306",
+        "thr_parent": "https://hz-ddev.ddev.site/item/2cc085a4-42fe-4c6d-b3df-5a83c8a69306",
+        "message_top": "https://hz-ddev.ddev.site/item/2cc085a4-42fe-4c6d-b3df-5a83c8a69306",
+        "created": "2026-11-22 17:17:44",
+        "edited": "2026-11-22 17:17:44",
+        "commented": "2026-11-22 17:17:45",
+        "title": "Fixture one",
+        "body": "First fixture post with [b]bold[/b], a [url=https://example.org]link[/url] and [zrl=https://hz-ddev.ddev.site/search?tag=tag]#tag[/zrl]",
+        "mimetype": "text/bbcode",
+        "verb": "Create",
+        "obj_type": "Note",
+        "like_count": 1,
+        "dislike_count": 0,
+        "announce_count": 0,
+        "comment_count": 1,
+        "item_private": 1,
+        "item_thread_top": 1,
+        "item_unseen": 0,
+        "iid": 29249,
+        "profile_uid": 53,
+        "flags": [
+            "thread_parent",
+            "wall",
+            "private"
+        ],
+        "author": {
+            "name": "Utsukta Spike",
+            "address": "utsuktaspike@hz-ddev.ddev.site",
+            "url": "https://hz-ddev.ddev.site/channel/utsuktaspike",
+            "hash": "wibEAymZKq1B0lKAlE87pZgTU3Du05QhEmO8Aqp5S1EhLnFV1O7Rsl5eCIybDmiQxR1Y1zuyOTbDbLkp6TcXmw",
+            "network": "zot6",
+            "photo": {
+                "src": "https://hz-ddev.ddev.site/photo/profile/m/53",
+                "mimetype": "image/png"
+            }
+        },
+        "owner": null,
+        "recipients": "",
+        "permalink": "https://hz-ddev.ddev.site/item/2cc085a4-42fe-4c6d-b3df-5a83c8a69306",
+        "location": "",
+        "coord": "",
+        "expires": null,
+        "viewer_liked": true,
+        "viewer_disliked": false,
+        "viewer_repeated": false,
+        "viewer_attending": false,
+        "viewer_declining": false,
+        "viewer_maybe": false,
+        "viewer_following": true,
+        "can_comment": true,
+        "attach": [],
+        "poll": null,
+        "categories": [],
+        "bookmark_links": []
+    }
+}

@@ -1,0 +1,234 @@
+use rusqlite::{Connection, OptionalExtension, Row, params};
+
+use crate::{Account, Error, Store};
+
+/// A cached post or comment.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ItemRow {
+    pub uuid: String,
+    pub mid: String,
+    pub parent_mid: String,
+    pub thr_parent: String,
+    /// UTC, `YYYY-MM-DD HH:MM:SS` as the hub sends it.
+    pub created: String,
+    pub edited: String,
+    pub commented: String,
+    pub title: String,
+    pub body: String,
+    pub mimetype: String,
+    pub author_name: String,
+    pub author_addr: String,
+    pub comment_count: u32,
+    pub like_count: u32,
+    pub viewer_liked: bool,
+    /// JSON array, e.g. `["thread_parent","private"]`.
+    pub flags: String,
+    pub raw_json: String,
+    /// `synced`, or for optimistic rows `pending` / `failed` (SYNC-DESIGN A2).
+    pub local_state: String,
+}
+
+const COLUMNS: &str = "uuid, mid, parent_mid, thr_parent, created, edited, commented, title, body,
+    mimetype, author_name, author_addr, comment_count, like_count, viewer_liked, flags, raw_json,
+    local_state";
+
+fn from_row(r: &Row) -> rusqlite::Result<ItemRow> {
+    Ok(ItemRow {
+        uuid: r.get(0)?,
+        mid: r.get(1)?,
+        parent_mid: r.get(2)?,
+        thr_parent: r.get(3)?,
+        created: r.get(4)?,
+        edited: r.get(5)?,
+        commented: r.get(6)?,
+        title: r.get(7)?,
+        body: r.get(8)?,
+        mimetype: r.get(9)?,
+        author_name: r.get(10)?,
+        author_addr: r.get(11)?,
+        comment_count: r.get(12)?,
+        like_count: r.get(13)?,
+        viewer_liked: r.get(14)?,
+        flags: r.get(15)?,
+        raw_json: r.get(16)?,
+        local_state: r.get(17)?,
+    })
+}
+
+/// Inserts or replaces a server item (`local_state` becomes `synced`).
+/// Returns whether it was new or changed (`edited`, `commented`, `comment_count`).
+pub(crate) fn upsert(conn: &Connection, acct: &Account, it: &ItemRow) -> Result<bool, Error> {
+    let prev: Option<(String, String, u32)> = conn
+        .query_row(
+            "SELECT edited, commented, comment_count FROM items
+             WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
+            params![acct.hub, acct.channel, it.uuid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let changed =
+        prev.as_ref() != Some(&(it.edited.clone(), it.commented.clone(), it.comment_count));
+    conn.execute(
+        "INSERT INTO items (hub, channel, uuid, mid, parent_mid, thr_parent, created, edited,
+            commented, title, body, mimetype, author_name, author_addr, comment_count,
+            like_count, viewer_liked, flags, raw_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+         ON CONFLICT (hub, channel, uuid) DO UPDATE SET
+            mid = excluded.mid, parent_mid = excluded.parent_mid,
+            thr_parent = excluded.thr_parent, created = excluded.created,
+            edited = excluded.edited, commented = excluded.commented,
+            title = excluded.title, body = excluded.body, mimetype = excluded.mimetype,
+            author_name = excluded.author_name, author_addr = excluded.author_addr,
+            comment_count = excluded.comment_count, like_count = excluded.like_count,
+            viewer_liked = excluded.viewer_liked, flags = excluded.flags,
+            raw_json = excluded.raw_json, fetched_at = datetime('now'), local_state = 'synced'",
+        params![
+            acct.hub, acct.channel, it.uuid, it.mid, it.parent_mid, it.thr_parent, it.created,
+            it.edited, it.commented, it.title, it.body, it.mimetype, it.author_name,
+            it.author_addr, it.comment_count, it.like_count, it.viewer_liked, it.flags,
+            it.raw_json
+        ],
+    )?;
+    Ok(changed)
+}
+
+pub(crate) fn add_to_stream(
+    conn: &Connection,
+    acct: &Account,
+    stream: &str,
+    uuid: &str,
+) -> Result<(), Error> {
+    conn.execute(
+        "INSERT OR IGNORE INTO streams (hub, channel, stream, uuid) VALUES (?1, ?2, ?3, ?4)",
+        params![acct.hub, acct.channel, stream, uuid],
+    )?;
+    Ok(())
+}
+
+impl Store {
+    /// Inserts or updates server items and adds them to `stream`, in one transaction.
+    /// Returns how many were new or changed, which drives the pull stop rule
+    /// (SYNC-DESIGN A1). A reaction still queued in the outbox keeps its local
+    /// like state, so a pull doesn't undo what the user just did.
+    pub fn upsert_stream(
+        &mut self,
+        acct: &Account,
+        stream: &str,
+        items: &[ItemRow],
+    ) -> Result<usize, Error> {
+        let tx = self.conn.transaction()?;
+        let mut changed = 0;
+        for it in items {
+            let pending_like: Option<bool> = tx
+                .query_row(
+                    "SELECT desired FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = 'react'
+                       AND target = ?3 AND state != 'sent' ORDER BY id DESC LIMIT 1",
+                    params![acct.hub, acct.channel, it.uuid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let mut it = it.clone();
+            if let Some(want) = pending_like
+                && want != it.viewer_liked
+            {
+                it.viewer_liked = want;
+                it.like_count = if want {
+                    it.like_count + 1
+                } else {
+                    it.like_count.saturating_sub(1)
+                };
+            }
+            changed += usize::from(upsert(&tx, acct, &it)?);
+            add_to_stream(&tx, acct, stream, &it.uuid)?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// Items of a stream, most recent activity first, including optimistic
+    /// (pending/failed) rows.
+    pub fn stream(
+        &self,
+        acct: &Account,
+        stream: &str,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ItemRow>, Error> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM streams s JOIN items i USING (hub, channel, uuid)
+             WHERE s.hub = ?1 AND s.channel = ?2 AND s.stream = ?3 AND i.local_state != 'deleted'
+             ORDER BY i.commented DESC, i.created DESC
+             LIMIT ?4 OFFSET ?5"
+        ))?;
+        st.query_map(
+            params![acct.hub, acct.channel, stream, limit, offset],
+            from_row,
+        )?
+        .collect()
+    }
+
+    pub fn item(&self, acct: &Account, uuid: &str) -> Result<Option<ItemRow>, Error> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM items WHERE hub = ?1 AND channel = ?2 AND uuid = ?3"
+                ),
+                params![acct.hub, acct.channel, uuid],
+                from_row,
+            )
+            .optional()
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::tests::acct;
+
+    pub fn item(uuid: &str, commented: &str, comments: u32) -> ItemRow {
+        ItemRow {
+            uuid: uuid.into(),
+            mid: format!("https://hub.example/item/{uuid}"),
+            created: "2026-01-01 00:00:00".into(),
+            edited: "2026-01-01 00:00:00".into(),
+            commented: commented.into(),
+            body: format!("body {uuid}"),
+            mimetype: "text/bbcode".into(),
+            author_name: "Alice".into(),
+            author_addr: "alice@hub.example".into(),
+            comment_count: comments,
+            flags: "[]".into(),
+            raw_json: "{}".into(),
+            local_state: "synced".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn upsert_counts_changes_and_orders_by_activity() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = acct();
+        let page = [
+            item("a", "2026-01-01 10:00:00", 0),
+            item("b", "2026-01-01 12:00:00", 0),
+        ];
+        assert_eq!(s.upsert_stream(&a, "network", &page).unwrap(), 2);
+        assert_eq!(s.upsert_stream(&a, "network", &page).unwrap(), 0);
+
+        let newer = [item("a", "2026-01-02 09:00:00", 1)];
+        assert_eq!(s.upsert_stream(&a, "network", &newer).unwrap(), 1);
+        let rows = s.stream(&a, "network", 10, 0).unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.uuid.as_str()).collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(rows[0].comment_count, 1);
+
+        let other = Account {
+            channel: "bob".into(),
+            ..a.clone()
+        };
+        assert!(s.stream(&other, "network", 10, 0).unwrap().is_empty());
+        assert!(s.stream(&a, "hq", 10, 0).unwrap().is_empty());
+    }
+}
