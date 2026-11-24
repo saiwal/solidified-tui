@@ -33,6 +33,19 @@ pub enum Action {
     },
     /// Mark every hub notification seen.
     NotifyAllSeen,
+    /// Ask to connect (address or URL). The hub dedupes repeats.
+    Connect {
+        address: String,
+    },
+    /// Approve a pending connection request (`abook_id`).
+    Approve {
+        id: i64,
+    },
+    /// A chat message to one of our rooms.
+    Chat {
+        room: i64,
+        body: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +55,9 @@ pub enum OutboxKind {
     React,
     NotifySeen,
     NotifyAllSeen,
+    Connect,
+    Approve,
+    Chat,
 }
 
 impl OutboxKind {
@@ -52,6 +68,9 @@ impl OutboxKind {
             OutboxKind::React => "react",
             OutboxKind::NotifySeen => "notify_seen",
             OutboxKind::NotifyAllSeen => "notify_all_seen",
+            OutboxKind::Connect => "connect",
+            OutboxKind::Approve => "approve",
+            OutboxKind::Chat => "chat",
         }
     }
 
@@ -61,13 +80,19 @@ impl OutboxKind {
             "comment" => OutboxKind::Comment,
             "notify_seen" => OutboxKind::NotifySeen,
             "notify_all_seen" => OutboxKind::NotifyAllSeen,
+            "connect" => OutboxKind::Connect,
+            "approve" => OutboxKind::Approve,
+            "chat" => OutboxKind::Chat,
             _ => OutboxKind::React,
         }
     }
 
     /// Can a retry after a lost response create a duplicate?
     pub fn is_idempotent(self) -> bool {
-        !matches!(self, OutboxKind::Post | OutboxKind::Comment)
+        !matches!(
+            self,
+            OutboxKind::Post | OutboxKind::Comment | OutboxKind::Chat
+        )
     }
 }
 
@@ -194,22 +219,26 @@ impl Store {
             Action::Comment { parent, body } => {
                 let key = new_key();
                 let local = format!("local:{key}");
-                let parent_mid: String = tx
+                // Like the hub (`Handlers/Item.php` createComment): parent_mid is
+                // the thread top, thr_parent the item replied to (post or comment).
+                let (pmid, ppmid): (String, String) = tx
                     .query_row(
-                        "SELECT mid FROM items WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
+                        "SELECT mid, parent_mid FROM items WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
                         params![acct.hub, acct.channel, parent],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?
                     .unwrap_or_default();
-                let row = local_item(&tx, acct, &local, "", body, &parent_mid, "[]")?;
+                let root_mid = if ppmid.is_empty() || ppmid == pmid {
+                    pmid.clone()
+                } else {
+                    ppmid
+                };
+                let mut row = local_item(&tx, acct, &local, "", body, &root_mid, "[]")?;
+                row.thr_parent = pmid;
                 upsert(&tx, acct, &row)?;
                 mark_local(&tx, acct, &local, "pending")?;
-                tx.execute(
-                    "UPDATE items SET comment_count = comment_count + 1, commented = datetime('now')
-                     WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
-                    params![acct.hub, acct.channel, parent],
-                )?;
+                bump_thread(&tx, acct, &root_mid, parent, 1)?;
                 // A reply to a queued post waits for that post (SYNC-DESIGN A2, ordering).
                 let depends_on: Option<i64> = tx
                     .query_row(
@@ -321,6 +350,49 @@ impl Store {
                     "",
                 )?
             }
+            Action::Connect { address } => insert(
+                &tx,
+                acct,
+                &new_key(),
+                OutboxKind::Connect,
+                address.trim(),
+                "",
+                "",
+                None,
+                None,
+                "",
+            )?,
+            Action::Approve { id } => {
+                tx.execute(
+                    "UPDATE connections SET pending = 0 WHERE hub = ?1 AND channel = ?2 AND id = ?3",
+                    params![acct.hub, acct.channel, id],
+                )?;
+                let target = id.to_string();
+                insert(
+                    &tx,
+                    acct,
+                    &new_key(),
+                    OutboxKind::Approve,
+                    &target,
+                    "",
+                    "",
+                    None,
+                    None,
+                    "",
+                )?
+            }
+            Action::Chat { room, body } => insert(
+                &tx,
+                acct,
+                &new_key(),
+                OutboxKind::Chat,
+                &room.to_string(),
+                "",
+                body.trim(),
+                None,
+                None,
+                "",
+            )?,
         };
         tx.commit()?;
         Ok(id)
@@ -618,6 +690,36 @@ fn local_item(
     })
 }
 
+/// Adjusts the thread top's reply count (and activity time when adding). The
+/// top is found by `root_mid`, or by uuid when the parent is a queued post
+/// (no mid yet).
+fn bump_thread(
+    tx: &Transaction,
+    acct: &Account,
+    root_mid: &str,
+    parent_uuid: &str,
+    by: i64,
+) -> Result<(), Error> {
+    let (col, val) = if root_mid.is_empty() {
+        ("uuid", parent_uuid)
+    } else {
+        ("mid", root_mid)
+    };
+    let activity = if by > 0 {
+        ", commented = datetime('now')"
+    } else {
+        ""
+    };
+    tx.execute(
+        &format!(
+            "UPDATE items SET comment_count = MAX(0, comment_count + ?4){activity}
+             WHERE hub = ?1 AND channel = ?2 AND {col} = ?3"
+        ),
+        params![acct.hub, acct.channel, val, by],
+    )?;
+    Ok(())
+}
+
 fn mark_local(tx: &Transaction, acct: &Account, uuid: &str, state: &str) -> Result<(), Error> {
     tx.execute(
         "UPDATE items SET local_state = ?4 WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
@@ -696,14 +798,18 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
                     updated_at = datetime('now')",
                 params![acct.hub, acct.channel, draft_target, text],
             )?;
-            delete_local(tx, acct, &row.local_uuid)?;
             if row.kind == OutboxKind::Comment {
-                tx.execute(
-                    "UPDATE items SET comment_count = MAX(0, comment_count - 1)
-                     WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
-                    params![acct.hub, acct.channel, row.target],
-                )?;
+                let root_mid: String = tx
+                    .query_row(
+                        "SELECT parent_mid FROM items WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
+                        params![acct.hub, acct.channel, row.local_uuid],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .unwrap_or_default();
+                bump_thread(tx, acct, &root_mid, &row.target, -1)?;
             }
+            delete_local(tx, acct, &row.local_uuid)?;
         }
         OutboxKind::React => {
             // Undo the optimistic like; the next pull brings the server's truth anyway.
@@ -716,8 +822,12 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
                 )?;
             }
         }
-        // The next poll restores the hub's seen state.
-        OutboxKind::NotifySeen | OutboxKind::NotifyAllSeen => {}
+        // The next poll / refresh restores the hub's state.
+        OutboxKind::NotifySeen
+        | OutboxKind::NotifyAllSeen
+        | OutboxKind::Connect
+        | OutboxKind::Approve
+        | OutboxKind::Chat => {}
     }
     tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
     Ok(true)
@@ -816,6 +926,45 @@ mod tests {
             (c.local_state.as_str(), c.parent_mid.as_str()),
             ("synced", "https://hub.example/item/srv")
         );
+    }
+
+    #[test]
+    fn reply_to_a_comment_stays_in_its_thread() {
+        let mut s = store_with_post(); // p1, mid https://hub.example/item/p1
+        let a = acct();
+        let root_mid = "https://hub.example/item/p1";
+        let c1 = ItemRow {
+            uuid: "c1".into(),
+            mid: "https://hub.example/item/c1".into(),
+            parent_mid: root_mid.into(),
+            thr_parent: root_mid.into(),
+            ..item("c1", "2026-01-01 01:00:00", 0)
+        };
+        s.replace_thread(&a, root_mid, &[c1]).unwrap();
+        let id = s
+            .enqueue(
+                &a,
+                &Action::Comment {
+                    parent: "c1".into(),
+                    body: "re: c1".into(),
+                },
+            )
+            .unwrap();
+        let local = s.outbox_open(&a).unwrap()[0].local_uuid.clone();
+        let r = s.item(&a, &local).unwrap().unwrap();
+        assert_eq!(r.parent_mid, root_mid, "thread top, like the hub");
+        assert_eq!(
+            r.thr_parent, "https://hub.example/item/c1",
+            "the comment replied to"
+        );
+        assert_eq!(s.thread(&a, root_mid).unwrap().len(), 2);
+        assert_eq!(
+            s.item(&a, "p1").unwrap().unwrap().comment_count,
+            1,
+            "counted on the top"
+        );
+        assert!(s.discard(&a, id).unwrap());
+        assert_eq!(s.item(&a, "p1").unwrap().unwrap().comment_count, 0);
     }
 
     #[test]

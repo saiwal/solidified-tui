@@ -121,7 +121,7 @@ Service install (`daemon install|uninstall`, **not built yet**: deferred to deli
 
 ## 8. IPC
 
-Unix domain socket `$XDG_RUNTIME_DIR/utsukta-<hash of data dir>.sock` (or `<data dir>/daemon.sock` without a runtime dir), mode 0600 / named pipe `\\.\pipe\utsukta-<user>` (Windows, **not built yet**: the TUI there reports "daemon not running"). Ops implemented: `ping`, `status`, `sync_now`, `flush`, `subscribe_events`; events `status` and `changed`. Line-delimited JSON, one object per line, every message carries `"v":1`.
+Unix domain socket `$XDG_RUNTIME_DIR/utsukta-<hash of data dir>.sock` (or `<data dir>/daemon.sock` without a runtime dir), mode 0600 / named pipe `\\.\pipe\utsukta-<user>` (Windows, **not built yet**: the TUI there reports "daemon not running"). Ops implemented: `ping`, `status`, `sync_now`, `flush`, `subscribe_events`, `fetch_thread {uuid}`, `confirm_deletes`, `chat_watch {hub, channel, room?}` (the daemon polls that room every 5 s while a TUI is subscribed; `{}` stops and leaves the room); events `status` and `changed`. Line-delimited JSON, one object per line, every message carries `"v":1`.
 
 ```
 → {"v":1,"id":1,"op":"ping"}                       ← {"v":1,"id":1,"ok":true}
@@ -157,7 +157,7 @@ Events say *what* changed, not the data; the TUI re-reads SQLite. Unknown ops ge
 | BBCode renderer, SPA's `bbcode.ts` as reference | bodies are raw BBCode | — |
 | Hand-rolled migrations | a version pragma + loop is enough | migrations need branching |
 | DAV reuses the `/spa` session, Basic auth as fallback | both verified live (API-ASSUMPTIONS §10a) | G9 |
-| File change detection by `(getlastmodified, getcontentlength)` + full `Depth: infinity` scans; ETag kept only as stable remote id | ETags never change with content; no collection ETag/ctag (§10a) | SERVER-GAPS G10 |
+| File change detection by `(getlastmodified, getcontentlength)` + full listings (Depth-1 walk; `infinity` is downgraded by the server); ETag kept only as stable remote id | ETags never change with content; no collection ETag/ctag (§10a) | SERVER-GAPS G10 |
 | Remote treated as case-insensitive, names NFC-normalized | verified live (§10a) | G10 |
 
 ## 12. Not decided yet (needs live spikes)

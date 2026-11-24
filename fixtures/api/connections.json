@@ -1,0 +1,32 @@
+{
+    "data": [
+        {
+            "id": 169,
+            "xchan_hash": "19FzSVk7xBeC8iLV9xb3q6WtuIl2skiCKzcU-934RC7x8mK0HEsatuL4sQUWix599P3znYpoLao4gFZPsjxnbQ",
+            "name": "Utsukta Friend",
+            "address": "utsuktafriend@hz-ddev.ddev.site",
+            "url": "https://hz-ddev.ddev.site/channel/utsuktafriend",
+            "photo": "https://hz-ddev.ddev.site/photo/profile/m/54",
+            "network": "zot6",
+            "is_forum": false,
+            "connected": "2026-11-24 22:11:11",
+            "closeness": 80,
+            "role": "default",
+            "status": [],
+            "pending": false,
+            "profile_id": null,
+            "granted_perms": [],
+            "incl": "",
+            "excl": "",
+            "unreachable": false
+        }
+    ],
+    "meta": {
+        "total": 1,
+        "limit": 50,
+        "offset": 0,
+        "filter": "all",
+        "type": "",
+        "order": "name"
+    }
+}

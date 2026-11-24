@@ -106,7 +106,17 @@ impl Session {
 enum Cmd {
     SyncNow,
     Flush,
+    /// Sync now, and let held deletes run (SYNC-DESIGN B8).
+    ConfirmDeletes,
+    /// Refresh one thread's comments now (the TUI opened it).
+    FetchThread(String),
+    /// The TUI's chat view: refresh the account's rooms and poll `room` (if
+    /// any) while it stays open. `None`: chat closed.
+    ChatWatch(Option<(Account, Option<i64>)>),
 }
+
+/// Message poll interval while a chat room is open in the TUI.
+const CHAT_POLL: Duration = Duration::from_secs(5);
 
 pub fn run(data_dir: &Path) -> Result<()> {
     // Validate the config before anything else, so a typo fails before "running".
@@ -114,6 +124,7 @@ pub fn run(data_dir: &Path) -> Result<()> {
     let cfg = full.notifications;
     // Images are prefetched only when the TUI will show them.
     let media_dir = full.ui.images.then(|| crate::media::dir(data_dir));
+    let files_cfg = full.files;
     let Some(_lock) = try_lock(data_dir)? else {
         bail!(
             "another utsukta daemon (or a running `utsukta sync`) already uses {}",
@@ -141,14 +152,21 @@ pub fn run(data_dir: &Path) -> Result<()> {
         .enable_all()
         .build()?;
     let socket = crate::ipc::socket_path(data_dir);
-    let result = runtime.block_on(serve(store, &socket, cfg, media_dir));
+    let result = runtime.block_on(serve(store, &socket, cfg, media_dir, files_cfg, data_dir));
     let _ = std::fs::remove_file(&socket);
     info!("daemon stopped");
     result
 }
 
 #[cfg(not(unix))]
-async fn serve(_: Store, _: &Path, _: NotifyConfig, _: Option<std::path::PathBuf>) -> Result<()> {
+async fn serve(
+    _: Store,
+    _: &Path,
+    _: NotifyConfig,
+    _: Option<std::path::PathBuf>,
+    _: Vec<crate::config::FilesConfig>,
+    _: &Path,
+) -> Result<()> {
     bail!("the daemon is not supported on this platform yet")
 }
 
@@ -158,6 +176,8 @@ async fn serve(
     socket: &Path,
     cfg: NotifyConfig,
     media_dir: Option<std::path::PathBuf>,
+    files_cfg: Vec<crate::config::FilesConfig>,
+    data_dir: &Path,
 ) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     use tokio::signal::unix::{SignalKind, signal};
@@ -181,6 +201,12 @@ async fn serve(
     let (ntx, mut nrx) = mpsc::unbounded_channel::<NotifyMsg>();
     let watched = Arc::new(AtomicBool::new(false));
     let mut desktop_broken = false;
+    let mut confirm_deletes = false;
+    let mut fetch_thread: Option<String> = None;
+    // The chat view's account and open room; `chat_refresh`: rooms list wanted.
+    let mut chat: Option<(Account, Option<i64>)> = None;
+    let mut chat_refresh = false;
+    let mut next_chat = Instant::now();
     let mut sessions: Vec<Session> = Vec::new();
     let mut next_pull = Instant::now();
     let mut probe = PROBE_MIN;
@@ -194,12 +220,47 @@ async fn serve(
             .filter_map(|s| store.next_due(&s.acct).ok().flatten())
             .min()
             .map(|t| Instant::now() + Duration::from_secs(t.saturating_sub(now).max(0) as u64));
-        let wake = flush_at.map_or(next_pull, |f| f.min(next_pull));
+        let mut wake = flush_at.map_or(next_pull, |f| f.min(next_pull));
         watched.store(events.receiver_count() > 0, Ordering::Relaxed);
+        // The TUI quit without closing chat: stop polling and leave the room.
+        if events.receiver_count() == 0
+            && let Some((acct, Some(room))) = chat.take()
+            && let Some(s) = sessions.iter().find(|s| s.acct == acct)
+        {
+            let _ = s.client.chat_presence(&acct.channel, room, false).await;
+        }
+        if matches!(chat, Some((_, Some(_)))) || chat_refresh {
+            wake = wake.min(next_chat);
+        }
         tokio::select! {
             _ = tokio::time::sleep_until(wake.into()) => {}
             cmd = cmd_rx.recv() => match cmd {
                 Some(Cmd::SyncNow) => next_pull = Instant::now(),
+                Some(Cmd::ConfirmDeletes) => {
+                    confirm_deletes = true;
+                    next_pull = Instant::now();
+                }
+                Some(Cmd::FetchThread(uuid)) => fetch_thread = Some(uuid),
+                Some(Cmd::ChatWatch(w)) => {
+                    // Leaving a room (closed, or switched): tell the hub.
+                    if let Some((acct, Some(room))) = &chat
+                        && w.as_ref().is_none_or(|(a, r)| a != acct || *r != Some(*room))
+                        && let Some(s) = sessions.iter().find(|s| &s.acct == acct)
+                        && let Err(e) = s.client.chat_presence(&acct.channel, *room, false).await
+                    {
+                        warn!(account = %acct.channel, "chat leave: {e}");
+                    }
+                    let joined = match (&chat, &w) {
+                        (Some((a, r)), Some((b, s))) => a == b && r == s,
+                        _ => false,
+                    };
+                    chat_refresh = w.is_some() && !joined;
+                    chat = w;
+                    next_chat = Instant::now();
+                    if chat.is_none() {
+                        continue;
+                    }
+                }
                 Some(Cmd::Flush) | None => {}
             },
             Some((acct, res)) = nrx.recv() => {
@@ -218,6 +279,63 @@ async fn serve(
             _ = sigterm.recv() => return Ok(()),
         }
 
+        // Chat: the rooms list when the view opens, the open room's messages every few seconds.
+        if Instant::now() >= next_chat
+            && let Some((acct, room)) = chat.clone()
+            && (room.is_some() || chat_refresh)
+        {
+            next_chat = Instant::now() + CHAT_POLL;
+            if let Some(s) = sessions.iter().find(|s| s.acct == acct) {
+                let mut new = 0;
+                if chat_refresh {
+                    chat_refresh = false;
+                    match solidified_sync::pull_chat_rooms(&s.client, &mut store, &acct).await {
+                        Ok(_) => new += 1,
+                        Err(e) => warn!(account = %acct.channel, "chat rooms: {e}"),
+                    }
+                    if let Some(room) = room
+                        && let Err(e) = s.client.chat_presence(&acct.channel, room, true).await
+                    {
+                        warn!(account = %acct.channel, "chat join: {e}");
+                    }
+                }
+                if let Some(room) = room {
+                    match solidified_sync::pull_chat(&s.client, &mut store, &acct, room).await {
+                        Ok(n) => new += n,
+                        Err(e) => warn!(account = %acct.channel, "chat: {e}"),
+                    }
+                }
+                if new > 0 {
+                    let _ = events
+                        .send(json!({"v": 1, "event": "changed", "resource": "chat"}).to_string());
+                }
+            }
+            if Instant::now() < next_pull && flush_at.is_none_or(|f| Instant::now() < f) {
+                continue;
+            }
+        }
+
+        // A thread the TUI just opened: only that, then back to sleep.
+        if let Some(uuid) = fetch_thread.take() {
+            for s in &sessions {
+                let Ok(Some(top)) = store.item(&s.acct, &uuid) else {
+                    continue;
+                };
+                match solidified_sync::pull_thread(&s.client, &mut store, &s.acct, &uuid, &top.mid)
+                    .await
+                {
+                    Ok(_) => {
+                        let _ = events.send(
+                            json!({"v": 1, "event": "changed", "resource": "thread", "uuid": uuid})
+                                .to_string(),
+                        );
+                    }
+                    Err(e) => warn!(account = %s.acct.channel, "thread: {e}"),
+                }
+            }
+            continue;
+        }
+
         let pulling = Instant::now() >= next_pull;
         if pulling || sessions.is_empty() {
             sessions = load_sessions(&store, sessions, &http, &ntx, &watched).await?;
@@ -232,9 +350,20 @@ async fn serve(
                     .await
                     .map(|(f, p)| (f, p.changed))
             } else {
-                flush_outbox(&s.client, &mut store, &s.acct, now)
-                    .await
-                    .map(|f| (f, 0))
+                match flush_outbox(&s.client, &mut store, &s.acct, now).await {
+                    // Our chat message went out: show it with the hub's copy now.
+                    Ok(f) if f.chat_sent => {
+                        next_chat = Instant::now();
+                        Ok((f, 0))
+                    }
+                    // A connect/approve went out: refresh the list now, not in 6 h.
+                    Ok(f) if f.connections_changed => {
+                        solidified_sync::pull_connections(&s.client, &mut store, &s.acct)
+                            .await
+                            .map(|_| (f, 0))
+                    }
+                    r => r.map(|f| (f, 0)),
+                }
             };
             match r {
                 Ok((f, pulled)) => {
@@ -255,6 +384,33 @@ async fn serve(
                             .await
                             .fetched
                                 > 0;
+                        }
+                        // Synced folders (SYNC-DESIGN Part B). Re-resolved each cycle so
+                        // accounts logged in later get theirs; a bad entry is logged, not fatal.
+                        // ponytail: interval passes only, no file watcher; a big upload
+                        // delays this cycle's other work.
+                        match crate::files::configured(&files_cfg, &store, data_dir) {
+                            Ok(roots) => {
+                                for c in roots.iter().filter(|c| c.acct == s.acct) {
+                                    let r = crate::files::pass(
+                                        &store,
+                                        &s.client,
+                                        c,
+                                        confirm_deletes,
+                                        unix_now(),
+                                    )
+                                    .await;
+                                    if r.changed()
+                                        || r.aborted.is_some()
+                                        || r.held_deletes > 0
+                                        || r.errors > 0
+                                    {
+                                        info!(root = %crate::files::label(c), "files: {}", r.summary());
+                                    }
+                                    changed |= r.changed();
+                                }
+                            }
+                            Err(e) => warn!("[[files]] config: {e}"),
                         }
                     }
                     changed |= deliver(&mut store, &s.acct, &cfg, &mut desktop_broken).await?;
@@ -311,6 +467,8 @@ async fn serve(
             status["online"] = json!(!offline && !sessions.is_empty());
             status["error"] = json!(error);
             let _ = store.prune_sent(7);
+            // A confirmation covers exactly one pass; later deletes need their own.
+            confirm_deletes = false;
         }
         status["accounts"] = json!(sessions.len());
         status_tx.send_replace(status.clone());
@@ -350,6 +508,9 @@ async fn deliver(
                 OutboxKind::Comment => "reply",
                 OutboxKind::React => "like",
                 OutboxKind::NotifySeen | OutboxKind::NotifyAllSeen => "read marker",
+                OutboxKind::Connect => "connection request",
+                OutboxKind::Approve => "connection approval",
+                OutboxKind::Chat => "chat message",
             };
             alerts.push(Alert {
                 summary: format!("Couldn't send your {what}"),
@@ -464,6 +625,36 @@ async fn handle(
                 let _ = cmds.send(Cmd::Flush);
                 reply(true, Value::Null)
             }
+            "confirm_deletes" => {
+                let _ = cmds.send(Cmd::ConfirmDeletes);
+                reply(true, Value::Null)
+            }
+            "fetch_thread" => match req["uuid"].as_str() {
+                // Same shape rule as the API client: uuids only, never paths.
+                Some(u)
+                    if !u.is_empty()
+                        && u.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') =>
+                {
+                    let _ = cmds.send(Cmd::FetchThread(u.to_owned()));
+                    reply(true, Value::Null)
+                }
+                _ => reply(false, json!("fetch_thread needs a uuid")),
+            },
+            // {"hub","channel","room"?}: chat view open (room: inside one); {}: closed.
+            "chat_watch" => match (req["hub"].as_str(), req["channel"].as_str()) {
+                (Some(hub), Some(channel)) => {
+                    let acct = Account {
+                        hub: hub.into(),
+                        channel: channel.into(),
+                    };
+                    let _ = cmds.send(Cmd::ChatWatch(Some((acct, req["room"].as_i64()))));
+                    reply(true, Value::Null)
+                }
+                _ => {
+                    let _ = cmds.send(Cmd::ChatWatch(None));
+                    reply(true, Value::Null)
+                }
+            },
             "subscribe_events" => {
                 w.write_all(reply(true, Value::Null).as_bytes()).await?;
                 let mut rx = events.subscribe();

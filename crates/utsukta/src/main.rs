@@ -1,5 +1,6 @@
 mod config;
 mod daemon;
+mod files;
 mod ipc;
 mod media;
 mod notify;
@@ -59,8 +60,23 @@ enum Cmd {
     Daemon,
     /// Show daemon state and queued or failed actions
     Status,
+    /// Synced folders: status, or `files sync [--confirm-deletes]`
+    Files {
+        #[command(subcommand)]
+        action: Option<FilesCmd>,
+    },
     /// List the colour themes for `[ui] theme` in config.toml
     Themes,
+}
+
+#[derive(Subcommand)]
+enum FilesCmd {
+    /// Sync the folders now (asks the daemon if it is running)
+    Sync {
+        /// Also run deletes that were held by the mass-delete guard
+        #[arg(long)]
+        confirm_deletes: bool,
+    },
 }
 
 fn main() -> Result<()> {
@@ -70,12 +86,14 @@ fn main() -> Result<()> {
             let store = open_store()?;
             let accounts = store.accounts()?;
             let dir = ensure_data_dir()?;
+            let roots = files::configured(&cfg.files, &store, &dir)?;
             tui::run(
                 store,
                 accounts,
                 ipc::socket_path(&dir),
                 media::dir(&dir),
                 &cfg.ui,
+                roots,
             )
         }
         Cmd::Themes => {
@@ -104,6 +122,18 @@ fn main() -> Result<()> {
         } => post(text, title, account.as_deref()),
         Cmd::Daemon => daemon::run(&ensure_data_dir()?),
         Cmd::Status => status(),
+        Cmd::Files { action: None } => {
+            let cfg = config::load(config::path().as_deref())?;
+            let store = open_store()?;
+            files::print_status(
+                &store,
+                &files::configured(&cfg.files, &store, &ensure_data_dir()?)?,
+            );
+            Ok(())
+        }
+        Cmd::Files {
+            action: Some(FilesCmd::Sync { confirm_deletes }),
+        } => files_sync(confirm_deletes),
     }
 }
 
@@ -187,7 +217,7 @@ fn login(hub: Option<String>, user: Option<String>, password_stdin: bool) -> Res
     Ok(())
 }
 
-fn find_account(store: &Store, query: Option<&str>) -> Result<Account> {
+pub(crate) fn find_account(store: &Store, query: Option<&str>) -> Result<Account> {
     let all = store.accounts()?;
     let host = |a: &Account| a.hub.split("://").nth(1).unwrap_or(&a.hub).to_owned();
     let matches: Vec<_> = all
@@ -230,8 +260,10 @@ fn sync() -> Result<()> {
         println!("The daemon is running; asked it to sync now.");
         return Ok(());
     };
-    let images = config::load(config::path().as_deref())?.ui.images;
+    let cfg = config::load(config::path().as_deref())?;
+    let images = cfg.ui.images;
     let mut store = open_store()?;
+    let roots = files::configured(&cfg.files, &store, &dir)?;
     let accounts = store.accounts()?;
     if accounts.is_empty() {
         bail!("no accounts; run `utsukta login` first");
@@ -284,6 +316,71 @@ fn sync() -> Result<()> {
                 failed = true;
                 eprintln!("{name}: {e}");
             }
+        }
+        failed |= file_passes(&rt, &store, &s, &roots, false);
+        if let Some(cookie) = s.changed_session() {
+            secrets::save(&acct, Kind::Session, &cookie)?;
+        }
+    }
+    if failed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Runs the account's synced folders and prints each result. True if any stopped or failed.
+fn file_passes(
+    rt: &tokio::runtime::Runtime,
+    store: &Store,
+    s: &Session,
+    roots: &[files::Configured],
+    confirm: bool,
+) -> bool {
+    let mut failed = false;
+    for c in roots.iter().filter(|c| c.acct == s.acct) {
+        let r = rt.block_on(files::pass(store, &s.client, c, confirm, unix_now()));
+        println!("{}: {}", files::label(c), r.summary());
+        if r.held_deletes > 0 {
+            println!("  deletes held for safety; `utsukta files sync --confirm-deletes` runs them");
+        }
+        failed |= r.aborted.is_some() || r.errors > 0;
+    }
+    failed
+}
+
+fn files_sync(confirm: bool) -> Result<()> {
+    let dir = ensure_data_dir()?;
+    let Some(_lock) = try_lock(&dir)? else {
+        let op = if confirm {
+            "confirm_deletes"
+        } else {
+            "sync_now"
+        };
+        ipc::call(&ipc::socket_path(&dir), op)
+            .context("another utsukta process holds the data directory and isn't answering")?;
+        println!("The daemon is running; asked it to sync the folders now.");
+        return Ok(());
+    };
+    let cfg = config::load(config::path().as_deref())?;
+    let store = open_store()?;
+    let roots = files::configured(&cfg.files, &store, &dir)?;
+    if roots.is_empty() {
+        files::print_status(&store, &roots);
+        return Ok(());
+    }
+    let rt = runtime()?;
+    let http = http_client()?;
+    let mut failed = false;
+    let mut accounts: Vec<Account> = roots.iter().map(|c| c.acct.clone()).collect();
+    accounts.dedup();
+    for acct in accounts {
+        let Some(mut s) = Session::load(&acct, &http)? else {
+            println!("{}: logged out, skipped", acct.channel);
+            continue;
+        };
+        failed |= file_passes(&rt, &store, &s, &roots, confirm);
+        if let Some(cookie) = s.changed_session() {
+            secrets::save(&acct, Kind::Session, &cookie)?;
         }
     }
     if failed {

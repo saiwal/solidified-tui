@@ -1,0 +1,11 @@
+{
+    "data": [],
+    "meta": {
+        "total": 0,
+        "limit": 50,
+        "offset": 0,
+        "filter": "all",
+        "type": "",
+        "order": "name"
+    }
+}

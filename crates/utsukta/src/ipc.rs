@@ -1,7 +1,8 @@
 //! TUI/CLI ↔ daemon protocol (ARCHITECTURE §8): line-delimited JSON over a Unix
 //! socket, every message carrying `"v": 1`.
 //!
-//! Requests:  `{"v":1,"id":N,"op":"ping"|"status"|"sync_now"|"flush"|"subscribe_events"}`
+//! Requests:  `{"v":1,"id":N,"op":"ping"|"status"|"sync_now"|"flush"|"subscribe_events"}`;
+//! also `fetch_thread {uuid}`, `confirm_deletes`, `chat_watch {hub, channel, room?}` (`{}` closes chat).
 //! Responses: `{"v":1,"id":N,"ok":true,"data":…}` or `{"v":1,"id":N,"ok":false,"error":"…"}`
 //! Events (after `subscribe_events`): `{"v":1,"event":"changed"|"status",…}`
 //!
@@ -57,8 +58,12 @@ mod imp {
             })
         }
 
-        fn call(&mut self, op: &str) -> Result<Value> {
-            let mut line = json!({"v": VERSION, "id": 1, "op": op}).to_string();
+        fn call(&mut self, op: &str, args: Value) -> Result<Value> {
+            let mut req = json!({"v": VERSION, "id": 1, "op": op});
+            if let (Some(r), Value::Object(a)) = (req.as_object_mut(), args) {
+                r.extend(a);
+            }
+            let mut line = req.to_string();
             line.push('\n');
             self.writer.write_all(line.as_bytes())?;
             loop {
@@ -78,8 +83,8 @@ mod imp {
         }
     }
 
-    pub fn call(socket: &Path, op: &str) -> Result<Value> {
-        Conn::open(socket)?.call(op)
+    pub fn call(socket: &Path, op: &str, args: Value) -> Result<Value> {
+        Conn::open(socket)?.call(op, args)
     }
 
     /// Subscribes, then calls `on_event(Some(event))` for every event from a
@@ -89,7 +94,7 @@ mod imp {
         mut on_event: impl FnMut(Option<Value>) + Send + 'static,
     ) -> Result<()> {
         let mut conn = Conn::open(socket)?;
-        conn.call("subscribe_events")?;
+        conn.call("subscribe_events", Value::Null)?;
         conn.reader.get_ref().set_read_timeout(None)?;
         std::thread::spawn(move || {
             for line in conn.reader.lines() {
@@ -111,7 +116,7 @@ mod imp {
     use anyhow::{Result, bail};
     use serde_json::Value;
 
-    pub fn call(_: &Path, _: &str) -> Result<Value> {
+    pub fn call(_: &Path, _: &str, _: Value) -> Result<Value> {
         bail!("the daemon is not supported on this platform yet")
     }
 
@@ -122,7 +127,12 @@ mod imp {
 
 /// One request/response round trip.
 pub fn call(socket: &Path, op: &str) -> Result<Value> {
-    imp::call(socket, op)
+    imp::call(socket, op, Value::Null)
+}
+
+/// Like `call`, with extra request fields (e.g. `{"uuid": …}`).
+pub fn call_with(socket: &Path, op: &str, args: Value) -> Result<Value> {
+    imp::call(socket, op, args)
 }
 
 pub use imp::subscribe;

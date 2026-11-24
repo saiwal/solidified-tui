@@ -70,6 +70,10 @@ pub(super) fn chrome(f: &mut Frame, app: &App, area: Rect) -> Option<Rect> {
         Mode::Outbox { .. } => "OUTBOX",
         Mode::Notifications { .. } => "NOTIFICATIONS",
         Mode::Links { .. } => "LINKS",
+        Mode::Files { .. } => "FILES",
+        Mode::Thread { .. } => "THREAD",
+        Mode::Connections { .. } => "CONNECTIONS",
+        Mode::Chat { .. } | Mode::ChatRoom { .. } => "CHAT",
     };
     let who = app
         .acct()
@@ -107,7 +111,7 @@ pub(super) fn chrome(f: &mut Frame, app: &App, area: Rect) -> Option<Rect> {
     );
 
     // Pills: one per view, the active one in the accent colour.
-    let pills: [(&str, &str, bool); 7] = [
+    let pills: [(&str, &str, bool); 8] = [
         ("NETWORK", "", matches!(app.mode, Mode::Feed)),
         (
             "NOTIFY",
@@ -117,6 +121,7 @@ pub(super) fn chrome(f: &mut Frame, app: &App, area: Rect) -> Option<Rect> {
         ("OUTBOX", "O", matches!(app.mode, Mode::Outbox { .. })),
         ("COMPOSE", "C", matches!(app.mode, Mode::Compose { .. })),
         ("LINKS", "L", matches!(app.mode, Mode::Links { .. })),
+        ("FILES", "F", matches!(app.mode, Mode::Files { .. })),
         ("SYNC", "S", false),
         ("THEME", "T", false),
     ];

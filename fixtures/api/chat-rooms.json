@@ -1,0 +1,18 @@
+{
+    "data": {
+        "nick": "utsuktaspike",
+        "rooms": [
+            {
+                "id": 75,
+                "name": "Utsukta test room",
+                "expire": 120,
+                "in_room": 0,
+                "last_msg": null,
+                "last_other": null,
+                "is_owner": true
+            }
+        ],
+        "is_owner": true,
+        "chatrooms_installed": true
+    }
+}

@@ -1,0 +1,10 @@
+{
+    "data": {
+        "id": 75,
+        "name": "Utsukta test room",
+        "expire": 120,
+        "in_room": 0,
+        "is_owner": true,
+        "nick": "utsuktaspike"
+    }
+}

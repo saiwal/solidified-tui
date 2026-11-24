@@ -1,0 +1,37 @@
+{
+    "data": [
+        {
+            "id": 170,
+            "xchan_hash": "wibEAymZKq1B0lKAlE87pZgTU3Du05QhEmO8Aqp5S1EhLnFV1O7Rsl5eCIybDmiQxR1Y1zuyOTbDbLkp6TcXmw",
+            "name": "Utsukta Spike",
+            "address": "utsuktaspike@hz-ddev.ddev.site",
+            "url": "https://hz-ddev.ddev.site/channel/utsuktaspike",
+            "photo": "https://hz-ddev.ddev.site/photo/profile/m/53",
+            "network": "zot6",
+            "is_forum": false,
+            "connected": "2026-11-24 22:11:11",
+            "closeness": 80,
+            "role": "",
+            "status": [
+                "pending"
+            ],
+            "pending": true,
+            "profile_id": null,
+            "granted_perms": [
+                "post_comments",
+                "send_stream"
+            ],
+            "incl": "",
+            "excl": "",
+            "unreachable": false
+        }
+    ],
+    "meta": {
+        "total": 1,
+        "limit": 50,
+        "offset": 0,
+        "filter": "pending",
+        "type": "",
+        "order": "name"
+    }
+}

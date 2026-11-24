@@ -2,6 +2,7 @@
 //! (handoff §2.4). The daemon does the sending and tells us when data changed.
 
 mod draw;
+mod editor;
 mod lcars;
 
 use std::collections::HashMap;
@@ -19,13 +20,16 @@ use ratatui_image::protocol::Protocol;
 use serde_json::Value;
 use solidified_render::{ColorMode, Rendered, Theme, builtin_names};
 use solidified_store::{
-    Account, Action, ItemRow, NotificationRow, OutboxKind, OutboxRow, OutboxState, Store,
+    Account, Action, ChatMessageRow, ChatRoomRow, ConnectionRow, ItemRow, NotificationRow,
+    OutboxKind, OutboxRow, OutboxState, Sort, Store,
 };
 
 use crate::config::{FrameKind, UiConfig};
 use crate::ipc;
 
 /// ponytail: the feed loads one fixed window; paging on scroll comes with the real Feed view.
+/// Chat messages kept on screen.
+const CHAT_SHOWN: u32 = 500;
 const FEED_WINDOW: u32 = 500;
 /// The hub only ever returns its newest 50, so a few more covers history.
 const NOTIFICATIONS_SHOWN: u32 = 100;
@@ -62,7 +66,14 @@ enum Mode {
     /// `target`: parent uuid and author name for a reply; `None` for a new post.
     Compose {
         target: Option<(String, String)>,
-        text: String,
+        /// New posts only.
+        title: editor::Editor,
+        body: editor::Editor,
+        title_focus: bool,
+        /// Show the rendered BBCode next to the text (Ctrl+P).
+        preview: bool,
+        /// Edits since the draft was last saved (autosave, `AUTOSAVE_EVERY`).
+        unsaved: u32,
     },
     Outbox {
         rows: Vec<OutboxRow>,
@@ -76,6 +87,153 @@ enum Mode {
         links: Vec<String>,
         list: ListState,
     },
+    /// Synced folders: last results, held deletes, problem files.
+    Files {
+        scroll: u16,
+    },
+    /// Connections: filters, approve, connect (`n` opens `input`).
+    /// Our channel's chat rooms.
+    Chat {
+        rooms: Vec<ChatRoomRow>,
+        list: ListState,
+    },
+    /// One room: messages (cached + queued) and the line being typed.
+    ChatRoom {
+        room: ChatRoomRow,
+        msgs: Vec<ChatMessageRow>,
+        /// Our messages still in the outbox.
+        queued: Vec<OutboxRow>,
+        presence: String,
+        me: String,
+        input: editor::Editor,
+        /// Rows scrolled up from the bottom.
+        scroll: usize,
+    },
+    Connections {
+        rows: Vec<ConnectionRow>,
+        list: ListState,
+        filter: ConnFilter,
+        /// The "connect to" address being typed.
+        input: Option<editor::Editor>,
+    },
+    /// A post and its comments, nested by reply.
+    Thread {
+        /// The top post first (depth 0), then comments depth-first.
+        entries: Vec<(ItemRow, usize)>,
+        sel: usize,
+        scroll: u16,
+        /// Selection the scroll was last fitted to (re-fit only when it moves).
+        fitted: Option<usize>,
+    },
+}
+
+/// Orders a thread for display: depth-first by reply (`thr_parent` → `mid`),
+/// oldest first among siblings. Comments whose parent isn't cached hang off
+/// the top, so nothing is ever hidden.
+fn thread_entries(top: ItemRow, comments: Vec<ItemRow>) -> Vec<(ItemRow, usize)> {
+    let mids: std::collections::HashSet<String> = comments.iter().map(|c| c.mid.clone()).collect();
+    let mut by_parent: HashMap<String, Vec<ItemRow>> = HashMap::new();
+    let mut orphans = Vec::new();
+    for c in comments {
+        if c.thr_parent == top.mid || mids.contains(&c.thr_parent) {
+            by_parent.entry(c.thr_parent.clone()).or_default().push(c);
+        } else {
+            orphans.push(c);
+        }
+    }
+    let mut out = Vec::new();
+    // Explicit stack, so deep threads can't overflow the call stack; children
+    // are pushed in reverse so they pop oldest first.
+    let mut stack: Vec<(ItemRow, usize)> = orphans.into_iter().rev().map(|o| (o, 1)).collect();
+    stack.push((top, 0));
+    let mut seen = std::collections::HashSet::new();
+    while let Some((it, depth)) = stack.pop() {
+        if !seen.insert(it.uuid.clone()) {
+            continue;
+        }
+        if let Some(kids) = by_parent.remove(&it.mid) {
+            stack.extend(kids.into_iter().rev().map(|k| (k, depth + 1)));
+        }
+        out.push((it, depth));
+    }
+    // Unreachable from the top (a comment replying to itself, a reply cycle):
+    // still shown, under the top, oldest first.
+    let mut rest: Vec<ItemRow> = by_parent
+        .into_values()
+        .flatten()
+        .filter(|c| !seen.contains(&c.uuid))
+        .collect();
+    rest.sort_by(|a, b| a.created.cmp(&b.created).then_with(|| a.uuid.cmp(&b.uuid)));
+    out.extend(rest.into_iter().map(|c| (c, 1)));
+    out
+}
+
+/// The draft is saved every this many edits (and on every paste), so closing
+/// the terminal mid-compose loses at most a few keystrokes.
+const AUTOSAVE_EVERY: u32 = 5;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConnFilter {
+    All,
+    Pending,
+    Forums,
+}
+
+impl ConnFilter {
+    fn next(self) -> Self {
+        match self {
+            ConnFilter::All => ConnFilter::Pending,
+            ConnFilter::Pending => ConnFilter::Forums,
+            ConnFilter::Forums => ConnFilter::All,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            ConnFilter::All => "all",
+            ConnFilter::Pending => "pending requests",
+            ConnFilter::Forums => "forums",
+        }
+    }
+
+    fn keep(self, c: &ConnectionRow) -> bool {
+        match self {
+            ConnFilter::All => true,
+            ConnFilter::Pending => c.pending,
+            ConnFilter::Forums => c.is_forum,
+        }
+    }
+}
+
+/// Draft slot for a new post's title (bodies use "" for new posts, the parent uuid for replies).
+const TITLE_DRAFT: &str = "#title";
+
+/// Editing keys shared by the title and body fields.
+fn edit_key(ed: &mut editor::Editor, key: KeyEvent) {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    match key.code {
+        KeyCode::Char('w') if ctrl => ed.delete_word_back(),
+        KeyCode::Char('u') if ctrl => ed.delete_to_start(),
+        KeyCode::Char('k') if ctrl => ed.delete_to_end(),
+        KeyCode::Char(c) if !ctrl => ed.insert_char(c),
+        KeyCode::Enter => ed.insert_char('\n'),
+        KeyCode::Backspace if ctrl => ed.delete_word_back(),
+        KeyCode::Backspace => ed.backspace(),
+        KeyCode::Delete => ed.delete(),
+        KeyCode::Left if ctrl => ed.word_left(),
+        KeyCode::Right if ctrl => ed.word_right(),
+        KeyCode::Left => ed.left(),
+        KeyCode::Right => ed.right(),
+        KeyCode::Up => ed.vertical(-1),
+        KeyCode::Down => ed.vertical(1),
+        KeyCode::PageUp => ed.vertical(-10),
+        KeyCode::PageDown => ed.vertical(10),
+        KeyCode::Home if ctrl => ed.doc_start(),
+        KeyCode::End if ctrl => ed.doc_end(),
+        KeyCode::Home => ed.home(),
+        KeyCode::End => ed.end(),
+        _ => {}
+    }
 }
 
 /// Key of a rendered body: uuid, edited, width, reveal.
@@ -107,6 +265,8 @@ struct App {
     themes_dir: Option<PathBuf>,
     color: ColorMode,
     frame: FrameKind,
+    /// Feed order (`S` cycles; `[ui] sort` sets the default).
+    sort: Sort,
     /// The LCARS chrome was actually drawn (it falls back to plain on small terminals).
     lcars_drawn: bool,
     ticking: bool,
@@ -120,6 +280,12 @@ struct App {
     picker: Option<Picker>,
     media_dir: PathBuf,
     images: HashMap<(String, u16), Img>,
+    /// `[[files]]` roots, for the Files view.
+    roots: Vec<crate::files::Configured>,
+    /// The open thread's top uuid, to return to after replying from it.
+    thread_root: Option<String>,
+    /// Feed limited to one author's posts: (address, name). Esc clears it.
+    author_filter: Option<(String, String)>,
 }
 
 impl App {
@@ -131,7 +297,12 @@ impl App {
         let Some(a) = self.acct().cloned() else {
             return Ok(());
         };
-        self.rows = self.store.stream(&a, "network", FEED_WINDOW, 0)?;
+        self.rows = self
+            .store
+            .stream_sorted(&a, "network", self.sort, FEED_WINDOW, 0)?;
+        if let Some((addr, _)) = &self.author_filter {
+            self.rows.retain(|r| &r.author_addr == addr);
+        }
         let open = self.store.outbox_open(&a)?;
         self.failed = open
             .iter()
@@ -151,7 +322,230 @@ impl App {
                 *rows = self.store.notifications(&a, NOTIFICATIONS_SHOWN)?;
                 clamp(list, rows.len());
             }
+            Mode::Connections {
+                rows, list, filter, ..
+            } => {
+                *rows = self
+                    .store
+                    .connections(&a)?
+                    .into_iter()
+                    .filter(|c| filter.keep(c))
+                    .collect();
+                clamp(list, rows.len());
+            }
+            Mode::Chat { rooms, list } => {
+                *rooms = self.store.chat_rooms(&a)?;
+                clamp(list, rooms.len());
+            }
+            Mode::ChatRoom {
+                room,
+                msgs,
+                queued,
+                presence,
+                me,
+                ..
+            } => {
+                *msgs = self.store.chat_messages(&a, room.id, CHAT_SHOWN)?;
+                let target = room.id.to_string();
+                *queued = open
+                    .into_iter()
+                    .filter(|r| r.kind == OutboxKind::Chat && r.target == target)
+                    .collect();
+                (*presence, *me) = self.store.chat_presence(&a, room.id)?;
+            }
+            Mode::Thread { entries, sel, .. } => {
+                let top = entries[0].0.uuid.clone();
+                if let Some(t) = self.store.item(&a, &top)? {
+                    let comments = self.store.thread(&a, &t.mid)?;
+                    *entries = thread_entries(t, comments);
+                    *sel = (*sel).min(entries.len() - 1);
+                }
+            }
             _ => {}
+        }
+        Ok(())
+    }
+
+    /// Opens a post's thread and asks the daemon for its latest comments.
+    fn open_thread(&mut self, top: ItemRow) -> Result<()> {
+        let Some(a) = self.acct().cloned() else {
+            return Ok(());
+        };
+        let comments = if top.mid.is_empty() {
+            Vec::new()
+        } else {
+            self.store.thread(&a, &top.mid)?
+        };
+        self.thread_root = Some(top.uuid.clone());
+        let refresh = !top.uuid.starts_with("local:");
+        let uuid = top.uuid.clone();
+        self.mode = Mode::Thread {
+            entries: thread_entries(top, comments),
+            sel: 0,
+            scroll: 0,
+            fitted: None,
+        };
+        if refresh {
+            match self.daemon {
+                Daemon::Running { .. } => {
+                    let _ = ipc::call_with(
+                        &self.socket,
+                        "fetch_thread",
+                        serde_json::json!({ "uuid": uuid }),
+                    );
+                }
+                Daemon::NotRunning => {
+                    self.notice = Some("Cached comments; start the daemon for fresh ones.".into())
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Tells the daemon what chat shows: rooms list (`room` None), one room, or
+    /// nothing (`open` false). Without a daemon chat is read-only cache.
+    fn chat_watch(&mut self, open: bool, room: Option<i64>) {
+        let args = match (open, self.acct()) {
+            (true, Some(a)) => {
+                serde_json::json!({ "hub": a.hub, "channel": a.channel, "room": room })
+            }
+            _ => serde_json::json!({}),
+        };
+        // A daemon started after the TUI: pick it up here (as `s` does).
+        if open && matches!(self.daemon, Daemon::NotRunning) {
+            self.connect_daemon();
+        }
+        match self.daemon {
+            Daemon::Running { .. } => {
+                let _ = ipc::call_with(&self.socket, "chat_watch", args);
+            }
+            Daemon::NotRunning if open => {
+                self.notice = Some("Cached chat; start the daemon for new messages.".into())
+            }
+            Daemon::NotRunning => {}
+        }
+    }
+
+    fn open_chat(&mut self) -> Result<()> {
+        let Some(a) = self.acct().cloned() else {
+            return Ok(());
+        };
+        let rooms = self.store.chat_rooms(&a)?;
+        let mut list = ListState::default();
+        list.select((!rooms.is_empty()).then_some(0));
+        self.mode = Mode::Chat { rooms, list };
+        self.chat_watch(true, None);
+        Ok(())
+    }
+
+    fn open_room(&mut self, room: ChatRoomRow) -> Result<()> {
+        let id = room.id;
+        self.mode = Mode::ChatRoom {
+            room,
+            msgs: Vec::new(),
+            queued: Vec::new(),
+            presence: String::new(),
+            me: String::new(),
+            input: editor::Editor::new(""),
+            scroll: 0,
+        };
+        self.reload()?;
+        self.chat_watch(true, Some(id));
+        Ok(())
+    }
+
+    /// Opens the Connections view (keeping a half-typed address if any).
+    fn open_connections(
+        &mut self,
+        filter: ConnFilter,
+        input: Option<editor::Editor>,
+    ) -> Result<()> {
+        let Some(a) = self.acct().cloned() else {
+            return Ok(());
+        };
+        let rows: Vec<ConnectionRow> = self
+            .store
+            .connections(&a)?
+            .into_iter()
+            .filter(|c| filter.keep(c))
+            .collect();
+        let mut list = ListState::default();
+        list.select((!rows.is_empty()).then_some(0));
+        if self.store.connections_age(&a)?.is_none() {
+            self.notice = Some("No connection list cached yet: press s to sync.".into());
+        }
+        self.mode = Mode::Connections {
+            rows,
+            list,
+            filter,
+            input,
+        };
+        Ok(())
+    }
+
+    /// Opens the composer for a new post (`None`) or a reply, with any draft.
+    fn compose(&mut self, target: Option<(String, String)>) -> Result<()> {
+        let Some(a) = self.acct().cloned() else {
+            return Ok(());
+        };
+        let slot = target.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        let mut body = editor::Editor::new(&self.store.draft(&a, &slot)?.unwrap_or_default());
+        body.doc_end();
+        let title = match target {
+            None => {
+                editor::Editor::single_line(&self.store.draft(&a, TITLE_DRAFT)?.unwrap_or_default())
+            }
+            Some(_) => editor::Editor::single_line(""),
+        };
+        self.mode = Mode::Compose {
+            target,
+            title,
+            body,
+            title_focus: false,
+            preview: false,
+            unsaved: 0,
+        };
+        Ok(())
+    }
+
+    /// Saves the open composer's text as a draft (title too, for new posts).
+    fn save_compose_draft(&mut self) -> Result<()> {
+        let Some(a) = self.acct().cloned() else {
+            return Ok(());
+        };
+        if let Mode::Compose {
+            target,
+            title,
+            body,
+            unsaved,
+            ..
+        } = &mut self.mode
+        {
+            let slot = target.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+            self.store.save_draft(&a, &slot, &body.text())?;
+            if slot.is_empty() {
+                self.store.save_draft(&a, TITLE_DRAFT, &title.text())?;
+            }
+            *unsaved = 0;
+        }
+        Ok(())
+    }
+
+    /// Leaves an overlay: back to the open thread if there is one, else the feed.
+    fn back(&mut self) -> Result<()> {
+        let top = match (self.thread_root.clone(), self.acct().cloned()) {
+            (Some(u), Some(a)) => self.store.item(&a, &u)?,
+            _ => None,
+        };
+        match top {
+            Some(t) => {
+                let notice = self.notice.take();
+                self.open_thread(t)?;
+                if notice.is_some() {
+                    self.notice = notice;
+                }
+            }
+            None => self.mode = Mode::Feed,
         }
         Ok(())
     }
@@ -283,6 +677,7 @@ pub fn run(
     socket: PathBuf,
     media_dir: PathBuf,
     ui: &UiConfig,
+    roots: Vec<crate::files::Configured>,
 ) -> Result<()> {
     let color = ui.color.mode();
     let themes_dir = crate::config::themes_dir();
@@ -307,6 +702,7 @@ pub fn run(
         themes_dir,
         color,
         frame: ui.frame,
+        sort: ui.sort.sort(),
         lcars_drawn: false,
         ticking: false,
         shown: None,
@@ -317,6 +713,9 @@ pub fn run(
         picker: None,
         media_dir,
         images: HashMap::new(),
+        roots,
+        thread_root: None,
+        author_filter: None,
     };
     app.reload()?;
     app.connect_daemon();
@@ -325,6 +724,11 @@ pub fn run(
     }
 
     let mut terminal = ratatui::init();
+    // Pastes arrive as one event (no Enter per line), see `Event::Paste`.
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::EnableBracketedPaste
+    );
     // The image protocol query must run after entering the alternate screen and
     // before anything reads terminal input (ratatui-image's rule).
     if ui.images {
@@ -346,6 +750,10 @@ pub fn run(
     });
 
     let result = event_loop(&mut terminal, &mut app, &rx);
+    let _ = ratatui::crossterm::execute!(
+        std::io::stdout(),
+        ratatui::crossterm::event::DisableBracketedPaste
+    );
     ratatui::restore();
     result
 }
@@ -357,6 +765,21 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>)
             Msg::Input(Event::Key(key)) if key.kind == KeyEventKind::Press => {
                 if !on_key(app, key)? {
                     return Ok(());
+                }
+            }
+            Msg::Input(Event::Paste(text)) => {
+                if let Mode::Compose {
+                    title,
+                    body,
+                    title_focus,
+                    ..
+                } = &mut app.mode
+                {
+                    if *title_focus { title } else { body }.insert_str(&text);
+                }
+                // A paste is a lot of text at once: keep it safe straight away.
+                if matches!(app.mode, Mode::Compose { .. }) {
+                    app.save_compose_draft()?;
                 }
             }
             Msg::Input(_) | Msg::Tick => {} // resize, clock: just redraw
@@ -393,53 +816,72 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
         return Ok(false);
     }
     match &mut app.mode {
-        Mode::Compose { target, text } => match key.code {
+        Mode::Compose {
+            target,
+            title,
+            body,
+            title_focus,
+            preview,
+            unsaved,
+        } => match key.code {
             KeyCode::Char('s') if ctrl => {
-                if text.trim().is_empty() {
+                if body.is_blank() {
                     app.notice = Some("Nothing to send.".into());
                     return Ok(true);
                 }
-                let body = std::mem::take(text);
+                let text = body.text();
                 let (action, draft) = match target.take() {
                     Some((parent, _)) => (
                         Action::Comment {
                             parent: parent.clone(),
-                            body,
+                            body: text,
                         },
                         parent,
                     ),
                     None => (
                         Action::Post {
-                            title: String::new(),
-                            body,
+                            title: title.text().trim().to_owned(),
+                            body: text,
                         },
                         String::new(),
                     ),
                 };
-                app.mode = Mode::Feed;
                 if let Some(a) = app.acct().cloned() {
                     app.store.save_draft(&a, &draft, "")?;
+                    if draft.is_empty() {
+                        app.store.save_draft(&a, TITLE_DRAFT, "")?;
+                    }
                 }
                 app.notice = None;
+                app.mode = Mode::Feed;
                 app.enqueue(action)?;
+                app.back()?;
             }
             KeyCode::Esc => {
+                // Never lose typed text: body and title go to drafts.
                 let draft = target.as_ref().map(|t| t.0.clone()).unwrap_or_default();
-                let body = std::mem::take(text);
-                app.mode = Mode::Feed;
+                let (text, title_text) = (body.text(), title.text());
                 if let Some(a) = app.acct().cloned() {
-                    app.store.save_draft(&a, &draft, &body)?;
-                    if !body.trim().is_empty() {
+                    app.store.save_draft(&a, &draft, &text)?;
+                    if draft.is_empty() {
+                        app.store.save_draft(&a, TITLE_DRAFT, &title_text)?;
+                    }
+                    if !text.trim().is_empty() || !title_text.trim().is_empty() {
                         app.notice = Some("Draft saved.".into());
                     }
                 }
+                app.back()?;
             }
-            KeyCode::Enter => text.push('\n'),
-            KeyCode::Backspace => {
-                text.pop();
+            KeyCode::Char('p') if ctrl => *preview = !*preview,
+            KeyCode::Tab | KeyCode::BackTab if target.is_none() => *title_focus = !*title_focus,
+            KeyCode::Enter if *title_focus => *title_focus = false,
+            _ => {
+                edit_key(if *title_focus { title } else { body }, key);
+                *unsaved += 1;
+                if *unsaved >= AUTOSAVE_EVERY {
+                    app.save_compose_draft()?;
+                }
             }
-            KeyCode::Char(c) if !ctrl => text.push(c),
-            _ => {}
         },
         Mode::Outbox { rows, list } => {
             let sel = list.selected().and_then(|i| rows.get(i)).cloned();
@@ -456,10 +898,11 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                     if let (Some(r), Some(a)) = (sel, app.acct().cloned()) {
                         app.notice = Some(if !app.store.discard(&a, r.id)? {
                             "Can't discard: it may already be on the hub.".into()
-                        } else if r.kind == OutboxKind::React {
-                            "Discarded.".into()
-                        } else {
+                        } else if matches!(r.kind, OutboxKind::Post | OutboxKind::Comment) {
+                            // Only typed text goes to drafts (Store::discard).
                             "Discarded; the text is kept in your drafts.".into()
+                        } else {
+                            "Discarded.".into()
                         });
                         app.reload()?;
                     }
@@ -493,6 +936,166 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                 c => list_keys(list, c),
             }
         }
+        Mode::Chat { rooms, list } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('C') => {
+                app.mode = Mode::Feed;
+                app.chat_watch(false, None);
+            }
+            KeyCode::Enter => {
+                if let Some(r) = list.selected().and_then(|i| rooms.get(i)).cloned() {
+                    app.open_room(r)?;
+                }
+            }
+            c => list_keys(list, c),
+        },
+        Mode::ChatRoom {
+            room,
+            input,
+            scroll,
+            ..
+        } => match key.code {
+            KeyCode::Esc => app.open_chat()?,
+            KeyCode::PageUp => *scroll += 10,
+            KeyCode::PageDown => *scroll = scroll.saturating_sub(10),
+            KeyCode::Enter if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                if !input.is_blank() {
+                    let action = Action::Chat {
+                        room: room.id,
+                        body: input.text(),
+                    };
+                    *input = editor::Editor::new("");
+                    *scroll = 0;
+                    app.enqueue(action)?;
+                }
+            }
+            _ => edit_key(input, key),
+        },
+        Mode::Connections {
+            rows,
+            list,
+            filter,
+            input,
+        } => {
+            if let Some(ed) = input {
+                match key.code {
+                    KeyCode::Esc => *input = None,
+                    KeyCode::Enter => {
+                        let address = ed.text().trim().to_owned();
+                        if address.is_empty() {
+                            *input = None;
+                        } else {
+                            let f = *filter;
+                            app.enqueue(Action::Connect {
+                                address: address.clone(),
+                            })?;
+                            app.open_connections(f, None)?;
+                            app.notice = Some(format!("Connection request to {address} queued."));
+                        }
+                    }
+                    _ => edit_key(ed, key),
+                }
+                return Ok(true);
+            }
+            let sel = list.selected().and_then(|i| rows.get(i)).cloned();
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('P') | KeyCode::Char('q') => app.mode = Mode::Feed,
+                KeyCode::Char('f') => {
+                    let next = filter.next();
+                    app.open_connections(next, None)?;
+                }
+                KeyCode::Char('n') => *input = Some(editor::Editor::single_line("")),
+                KeyCode::Char('a') => match sel {
+                    Some(c) if c.pending => {
+                        let f = *filter;
+                        app.enqueue(Action::Approve { id: c.id })?;
+                        app.open_connections(f, None)?;
+                        app.notice = Some(format!("Approving {}.", c.name));
+                    }
+                    Some(c) => app.notice = Some(format!("{} isn't waiting for approval.", c.name)),
+                    None => {}
+                },
+                KeyCode::Enter => {
+                    if let Some(c) = sel {
+                        app.author_filter = Some((c.address.clone(), c.name.clone()));
+                        app.mode = Mode::Feed;
+                        app.list.select(Some(0));
+                        app.reload()?;
+                        if app.rows.is_empty() {
+                            app.notice = Some(format!("No cached posts by {}.", c.name));
+                        }
+                    }
+                }
+                c => list_keys(list, c),
+            }
+        }
+        Mode::Thread {
+            entries,
+            sel,
+            scroll,
+            ..
+        } => {
+            let picked = entries.get(*sel).map(|e| e.0.clone());
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    app.thread_root = None;
+                    app.mode = Mode::Feed;
+                }
+                KeyCode::Char('j') | KeyCode::Down => *sel = (*sel + 1).min(entries.len() - 1),
+                KeyCode::Char('k') | KeyCode::Up => *sel = sel.saturating_sub(1),
+                KeyCode::Char('g') | KeyCode::Home => *sel = 0,
+                KeyCode::Char('G') | KeyCode::End => *sel = entries.len() - 1,
+                KeyCode::Char('J') | KeyCode::Char(' ') | KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(3)
+                }
+                KeyCode::Char('K') | KeyCode::PageUp => *scroll = scroll.saturating_sub(3),
+                KeyCode::Char('v') => app.reveal = !app.reveal,
+                KeyCode::Char('L') => {
+                    let mut list = ListState::default();
+                    list.select((!app.links.is_empty()).then_some(0));
+                    app.mode = Mode::Links {
+                        links: app.links.clone(),
+                        list,
+                    };
+                }
+                KeyCode::Char(c @ '1'..='9') => app.open_link(c as usize - '0' as usize),
+                KeyCode::Char('r') => {
+                    if let Some(it) = picked {
+                        app.compose(Some((it.uuid, it.author_name)))?;
+                    }
+                }
+                KeyCode::Char('l') => {
+                    if let Some(it) = picked {
+                        if it.uuid.starts_with("local:") {
+                            app.notice =
+                                Some("Not posted yet; like it once it's on the hub.".into());
+                        } else {
+                            app.enqueue(Action::React {
+                                target: it.uuid,
+                                like: !it.viewer_liked,
+                            })?;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Mode::Files { scroll } => match key.code {
+            KeyCode::Esc | KeyCode::Char('F') | KeyCode::Char('q') => app.mode = Mode::Feed,
+            KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
+            KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
+            KeyCode::Char('D') => {
+                app.notice = Some(match app.daemon {
+                    Daemon::Running { .. } => match ipc::call(&app.socket, "confirm_deletes") {
+                        Ok(_) => "Held deletes confirmed; the daemon runs them now.".into(),
+                        Err(e) => format!("{e}"),
+                    },
+                    Daemon::NotRunning => {
+                        "No daemon: run `utsukta files sync --confirm-deletes`.".into()
+                    }
+                });
+            }
+            _ => {}
+        },
         Mode::Links { list, .. } => match key.code {
             KeyCode::Esc | KeyCode::Char('L') | KeyCode::Char('q') => app.mode = Mode::Feed,
             KeyCode::Enter => {
@@ -513,6 +1116,10 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                 }
             };
             match key.code {
+                KeyCode::Esc if app.author_filter.is_some() => {
+                    app.author_filter = None;
+                    app.reload()?;
+                }
                 KeyCode::Char('q') | KeyCode::Esc => return Ok(false),
                 KeyCode::Char('j') | KeyCode::Down => move_by(app, 1),
                 KeyCode::Char('k') | KeyCode::Up => move_by(app, -1),
@@ -562,20 +1169,10 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                     app.list.select(Some(0));
                     app.reload()?;
                 }
-                KeyCode::Char('c') => {
-                    if let Some(a) = app.acct().cloned() {
-                        app.mode = Mode::Compose {
-                            target: None,
-                            text: app.store.draft(&a, "")?.unwrap_or_default(),
-                        };
-                    }
-                }
+                KeyCode::Char('c') => app.compose(None)?,
                 KeyCode::Char('r') => {
-                    if let (Some(it), Some(a)) = (app.selected().cloned(), app.acct().cloned()) {
-                        app.mode = Mode::Compose {
-                            text: app.store.draft(&a, &it.uuid)?.unwrap_or_default(),
-                            target: Some((it.uuid, it.author_name)),
-                        };
+                    if let Some(it) = app.selected().cloned() {
+                        app.compose(Some((it.uuid, it.author_name)))?;
                     }
                 }
                 KeyCode::Char('l') => {
@@ -613,6 +1210,24 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                         app.mode = Mode::Outbox { rows, list };
                     }
                 }
+                KeyCode::Char('F') => app.mode = Mode::Files { scroll: 0 },
+                KeyCode::Char('S') => {
+                    app.sort = app.sort.next();
+                    app.list.select(Some(0));
+                    app.reload()?;
+                    app.notice = Some(format!(
+                        "Sorted by {} ([ui] sort = \"{}\" in config.toml to keep it)",
+                        app.sort.label(),
+                        app.sort.name()
+                    ));
+                }
+                KeyCode::Char('P') => app.open_connections(ConnFilter::All, None)?,
+                KeyCode::Char('C') => app.open_chat()?,
+                KeyCode::Enter => {
+                    if let Some(it) = app.selected().cloned() {
+                        app.open_thread(it)?;
+                    }
+                }
                 KeyCode::Char('n') => {
                     if let Some(a) = app.acct().cloned() {
                         let rows = app.store.notifications(&a, NOTIFICATIONS_SHOWN)?;
@@ -626,4 +1241,55 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn c(uuid: &str, thr: &str, created: &str) -> ItemRow {
+        ItemRow {
+            uuid: uuid.into(),
+            mid: format!("m-{uuid}"),
+            parent_mid: "m-top".into(),
+            thr_parent: format!("m-{thr}"),
+            created: created.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn threads_nest_by_reply_oldest_first() {
+        let top = ItemRow {
+            uuid: "top".into(),
+            mid: "m-top".into(),
+            ..Default::default()
+        };
+        let comments = vec![
+            c("a", "top", "1"),
+            c("b", "top", "2"),
+            c("a1", "a", "3"),
+            c("a1x", "a1", "4"),
+            c("lost", "gone", "5"), // parent not cached
+            c("self", "self", "6"), // malformed: replies to itself
+        ];
+        let got: Vec<(String, usize)> = thread_entries(top, comments)
+            .into_iter()
+            .map(|(i, d)| (i.uuid, d))
+            .collect();
+        let want = [
+            ("top", 0),
+            ("a", 1),
+            ("a1", 2),
+            ("a1x", 3),
+            ("b", 1),
+            ("lost", 1),
+            ("self", 1),
+        ];
+        assert_eq!(
+            got,
+            want.map(|(u, d)| (u.to_owned(), d)),
+            "nothing lost, no loops"
+        );
+    }
 }

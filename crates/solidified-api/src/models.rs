@@ -98,3 +98,94 @@ pub struct Notification {
     #[serde(default)]
     pub b64mid: String,
 }
+
+/// A row of `GET /spa/connections` (`Handlers/Connections.php` formatRow).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Connection {
+    /// `abook_id`: the id the connection endpoints take.
+    pub id: i64,
+    #[serde(default)]
+    pub xchan_hash: String,
+    #[serde(default)]
+    pub name: String,
+    /// `nick@host`.
+    #[serde(default)]
+    pub address: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub photo: String,
+    #[serde(default)]
+    pub network: String,
+    #[serde(default)]
+    pub is_forum: bool,
+    /// Hub-local time the connection was made.
+    #[serde(default)]
+    pub connected: String,
+    #[serde(default)]
+    pub role: String,
+    /// They asked to connect and are waiting for our approval.
+    #[serde(default)]
+    pub pending: bool,
+    /// Flags such as `pending`, `blocked`, `ignored`, `hidden`, `archived`.
+    #[serde(default)]
+    pub status: Vec<String>,
+    #[serde(default)]
+    pub unreachable: bool,
+}
+
+/// A chat room of a channel (`GET /spa/chat/:nick`, `Handlers/Chat.php`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChatRoom {
+    pub id: i64,
+    #[serde(default)]
+    pub name: String,
+    /// Minutes until the hub deletes a message (0: never).
+    #[serde(default)]
+    pub expire: i64,
+    /// How many people are present.
+    #[serde(default)]
+    pub in_room: i64,
+    #[serde(default)]
+    pub is_owner: bool,
+}
+
+/// One chat message. `body` is BBCode.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChatMessage {
+    pub id: i64,
+    #[serde(default)]
+    pub body: String,
+    /// Hub-local time, 1-second resolution.
+    #[serde(default)]
+    pub created: String,
+    #[serde(default)]
+    pub author_name: String,
+    #[serde(default)]
+    pub author_url: String,
+    #[serde(default)]
+    pub author_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChatPresence {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub status: String,
+}
+
+/// `POST /spa/chat/:nick/:room/messages`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ChatPage {
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub presence: Vec<ChatPresence>,
+    /// Our own xchan hash: identifies our messages (lost-response lookups).
+    #[serde(default)]
+    pub viewer_hash: String,
+    #[serde(default)]
+    pub room_name: String,
+}

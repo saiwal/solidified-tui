@@ -105,3 +105,37 @@ async fn short_page_ends_the_pull() {
     let r = pull_network(&client, &mut store, &acct).await.unwrap();
     assert_eq!((r.pages, r.fetched, r.changed), (1, 1, 1));
 }
+
+#[tokio::test]
+async fn changed_threads_get_their_comments() {
+    let server = MockServer::start().await;
+    let (client, acct) = setup(&server);
+    let mut store = Store::open_in_memory().unwrap();
+    // The captured /comments response; its root is "First fixture post".
+    let p = format!(
+        "{}/../../fixtures/api/item-comments.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let comments: Value = serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap();
+    let root_mid = comments["mid"].as_str().unwrap().to_owned();
+    let root_uuid = root_mid.rsplit('/').next().unwrap().to_owned();
+    let mut root = item(&root_uuid, "2026-01-01 00:00:00");
+    root["mid"] = json!(root_mid);
+    root["parent_mid"] = json!(root_mid);
+    root["comment_count"] = json!(comments["comments"].as_array().unwrap().len());
+    serve(&server, &[vec![root]]).await;
+    Mock::given(method("GET"))
+        .and(path(format!("/spa/item/{root_uuid}/comments")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(&comments))
+        .expect(1) // the second pull sees no change and doesn't refetch
+        .mount(&server)
+        .await;
+
+    let r = pull_network(&client, &mut store, &acct).await.unwrap();
+    assert_eq!(r.threads, 1);
+    let thread = store.thread(&acct, &root_mid).unwrap();
+    assert_eq!(thread.len(), comments["comments"].as_array().unwrap().len());
+    assert!(thread.iter().all(|c| c.parent_mid == root_mid));
+    let r = pull_network(&client, &mut store, &acct).await.unwrap();
+    assert_eq!(r.threads, 0);
+}

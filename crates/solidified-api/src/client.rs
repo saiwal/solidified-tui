@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 use crate::auth::{AuthProvider, Hub};
 use crate::error::{ApiError, classify};
-use crate::models::{Item, Notification, Page, PageMeta, Viewer};
+use crate::models::{ChatPage, ChatRoom, Connection, Item, Notification, Page, PageMeta, Viewer};
 
 /// The HTTP client every process should share: rustls, bounded timeouts.
 pub fn http_client() -> Result<reqwest::Client, ApiError> {
@@ -110,6 +110,26 @@ impl<A: AuthProvider> Client<A> {
                 r => return r,
             }
         }
+    }
+
+    /// The shared HTTP client, for protocols this crate doesn't model (WebDAV).
+    pub fn http(&self) -> &reqwest::Client {
+        &self.http
+    }
+
+    /// Session headers for a raw request to this hub (no CSRF: not a /spa write).
+    pub async fn session_headers(&self) -> Result<reqwest::header::HeaderMap, ApiError> {
+        self.auth.headers(false).await
+    }
+
+    /// Lets the auth provider see a raw response's headers (cookie updates).
+    pub fn observe(&self, headers: &reqwest::header::HeaderMap) {
+        self.auth.observe(headers);
+    }
+
+    /// Re-establishes the session after a raw request got a 401.
+    pub async fn reauth(&self) -> Result<(), ApiError> {
+        self.auth.refresh().await
     }
 
     /// `GET /spa/nav` → the logged-in viewer (`uid == 0` when not logged in).
@@ -222,6 +242,111 @@ impl<A: AuthProvider> Client<A> {
         Ok(ctype)
     }
 
+    /// `GET /spa/connections?filter=all`: every connection, all pages.
+    pub async fn connections(&self) -> Result<Vec<Connection>, ApiError> {
+        const PAGE: usize = 200; // the handler's maximum
+        let mut out: Vec<Connection> = Vec::new();
+        loop {
+            let path = format!(
+                "/spa/connections?filter=all&limit={PAGE}&start={}",
+                out.len()
+            );
+            let v = self.request(Method::GET, &path, None).await?;
+            let page: Vec<Connection> = field(v, "/data")?;
+            let n = page.len();
+            out.extend(page);
+            if n < PAGE {
+                return Ok(out);
+            }
+        }
+    }
+
+    /// `POST /spa/connections/connect {url}` (address or URL) → the new or
+    /// existing connection's id: a repeat returns the same one (verified), so
+    /// it's safe to retry.
+    pub async fn connect(&self, address: &str) -> Result<i64, ApiError> {
+        let v = self
+            .request(
+                Method::POST,
+                "/spa/connections/connect",
+                Some(&json!({ "url": address })),
+            )
+            .await?;
+        field(v, "/data/abook_id")
+    }
+
+    /// `POST /spa/connections/:id/approve`. Already approved (409 "not pending")
+    /// counts as done.
+    pub async fn approve_connection(&self, id: i64) -> Result<(), ApiError> {
+        match self
+            .request(
+                Method::POST,
+                &format!("/spa/connections/{id}/approve"),
+                Some(&json!({})),
+            )
+            .await
+        {
+            Ok(_) | Err(ApiError::Rejected { status: 409, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `GET /spa/chat/:nick`: a channel's rooms. A channel without the
+    /// Chatrooms app answers 403 "Chatrooms app not installed".
+    pub async fn chat_rooms(&self, nick: &str) -> Result<Vec<ChatRoom>, ApiError> {
+        let v = self
+            .request(Method::GET, &format!("/spa/chat/{}", nick_seg(nick)?), None)
+            .await?;
+        field(v, "/data/rooms")
+    }
+
+    /// `POST /spa/chat/:nick/:room/messages {since?, limit}`: the newest
+    /// messages, or those strictly after `since` (1-second resolution: callers
+    /// pass a second earlier and dedupe by id). A read, no CSRF needed.
+    pub async fn chat_messages(
+        &self,
+        nick: &str,
+        room: i64,
+        since: Option<&str>,
+    ) -> Result<ChatPage, ApiError> {
+        let mut body = json!({ "limit": 100 });
+        if let Some(s) = since {
+            body["since"] = json!(s);
+        }
+        let path = format!("/spa/chat/{}/{room}/messages", nick_seg(nick)?);
+        let v = self.request(Method::POST, &path, Some(&body)).await?;
+        field(v, "/data")
+    }
+
+    /// `POST /spa/chat/:nick/:room/send {body}`. Not idempotent: the outbox
+    /// looks for it before any resend.
+    pub async fn chat_send(
+        &self,
+        nick: &str,
+        room: i64,
+        body: &str,
+        key: &str,
+    ) -> Result<(), ApiError> {
+        let path = format!("/spa/chat/{}/{room}/send", nick_seg(nick)?);
+        self.request_with_key(
+            Method::POST,
+            &path,
+            Some(&json!({ "body": body })),
+            Some(key),
+        )
+        .await
+        .map(drop)
+    }
+
+    /// `POST /spa/chat/:nick/:room/join|leave`: presence ("online" while in).
+    pub async fn chat_presence(&self, nick: &str, room: i64, join: bool) -> Result<(), ApiError> {
+        let action = if join { "join" } else { "leave" };
+        let path = format!("/spa/chat/{}/{room}/{action}", nick_seg(nick)?);
+        self.request(Method::POST, &path, Some(&json!({})))
+            .await
+            .map(drop)
+    }
+
     /// `POST /spa/item`: a new top-level BBCode post on the account's own wall.
     pub async fn create_post(&self, title: &str, body: &str, key: &str) -> Result<Item, ApiError> {
         let req = json!({"title": title, "body": body, "mimetype": "text/bbcode"});
@@ -271,6 +396,18 @@ impl LikeResult {
     pub fn liked(&self) -> bool {
         self.state == "added"
     }
+}
+
+/// A channel nick as one path segment.
+fn nick_seg(nick: &str) -> Result<&str, ApiError> {
+    if nick.is_empty()
+        || !nick
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return Err(ApiError::Invalid(format!("not a channel nick: {nick:?}")));
+    }
+    Ok(nick)
 }
 
 /// Items are addressed by uuid, which `resolveItem` (`Handlers/Item.php:1942`)
@@ -333,6 +470,27 @@ mod tests {
         assert_eq!(ns.iter().filter(|n| !n.seen).count(), 2);
         assert_eq!(ns[0].message, "commented on your post");
         assert!(!ns[0].b64mid.is_empty());
+        let cs: Vec<Connection> = field(fixture("connections.json"), "/data").unwrap();
+        assert_eq!(cs[0].address, "utsuktafriend@hz-ddev.ddev.site");
+        assert!(!cs[0].pending && !cs[0].is_forum);
+        let pending: Vec<Connection> = field(fixture("connections-pending.json"), "/data").unwrap();
+        assert!(pending[0].pending && pending[0].status == ["pending"]);
+        let id: i64 = field(fixture("connections-connect.json"), "/data/abook_id").unwrap();
+        assert_eq!(id, cs[0].id);
+        let rooms: Vec<ChatRoom> = field(fixture("chat-rooms.json"), "/data/rooms").unwrap();
+        assert_eq!(
+            (rooms[0].name.as_str(), rooms[0].expire),
+            ("Utsukta test room", 120)
+        );
+        let page: ChatPage = field(fixture("chat-messages.json"), "/data").unwrap();
+        assert_eq!(page.messages.len(), 2);
+        assert_eq!(
+            page.messages[0].author_hash, page.viewer_hash,
+            "first one is ours"
+        );
+        assert_eq!(page.presence.len(), 2);
+        let since: ChatPage = field(fixture("chat-messages-since.json"), "/data").unwrap();
+        assert_eq!(since.messages.len(), 1, "strictly after the given time");
         let l: LikeResult = serde_json::from_value(fixture("item-like.json")).unwrap();
         assert!(l.liked() && l.like_count == 1);
     }

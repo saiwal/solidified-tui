@@ -74,6 +74,7 @@ Route table: `Handlers/Item.php:39-63`.
 
 ### Chat
 Routes: `Handlers/Chat.php:5-15`. Key ones: `GET /spa/chat/:nick` (rooms), `GET /spa/chat/:nick/:room` (detail + presence), `POST …/messages` `{since?, limit≤100}` (**POST, no CSRF**, `Chat.php:480`), `POST …/send`, `POST …/join|leave`. Message body is BBCode (`Chat.php:623-634`). Federated rooms: `Handlers/ChatFed.php`.
+Verified on ddev (fixtures `chat-*.json`): the room list is 403 "Chatrooms app not installed" until the channel installs the app (`Chat.php:81`); a room has `{id, name, expire (min), in_room, is_owner}`; `messages` returns `{messages[{id, body, created (UTC), author_name, author_hash, …}], presence[], viewer_hash, room_name, …}`; `send` returns only `{success, created}` (no id), so a lost send is resolved by looking for our `viewer_hash` + same text after `lookup_since`. `send` also re-enters presence (`Chat.php:652`); `messages` does not.
 
 ### Connections, profile, channels
 - `GET /spa/connections` (filters `type`, `filter`, `limit`, `address`, `id`), `…/:id/perms|groups|profile`, `POST …/connect|:id/approve|:id`, `DELETE …/:id` — `Handlers/Connections.php:13-270`.
@@ -116,7 +117,7 @@ Pagination (`Response::paginate`, `Response.php:20-30`): `meta = {offset, limit,
 - Bearer tokens are verified only in `api_login()` (`core/include/api_auth.php:14-60`), which is called only by core's `/api/*` router (`core/include/api.php:99-101`). Nothing in `/spa/*` or `Auth.php` reads `Authorization`. **An OAuth2 token does not authenticate `/spa/*`.**
 - Clients are registered per channel through core's OAuth2 app UI (`core/Zotlabs/Module/Oauth2.php`), not dynamically.
 
-**Dev provider (decision):** do what the SPA and Android client do — `GET /spa/login` → `POST /spa/login` with `remember: true` → keep the session cookie (in keyring) → fetch `/spa/csrf` and resend on 403 "Invalid CSRF token". Username + password also go in the keyring so the daemon can re-login when the session expires. This is the `AuthProvider` dev implementation; OAuth2 is blocked on a server change (→ SERVER-GAPS).
+**Dev provider (decision):** do what the SPA and Android client do — `GET /spa/login` → `POST /spa/login` with `remember: true` → keep the session cookie (in keyring) → fetch `/spa/csrf` and resend on 403 "Invalid CSRF token". Username + password also go in the keyring so the daemon can re-login when the session expires. This is the `AuthProvider` dev implementation; OAuth2 can't authenticate `/spa/*` directly, but a token can be exchanged for a session through a core `/api` call (verified; see SERVER-GAPS G1 for the plan, deferred).
 
 Note: login stores one session per cookie; the TUI and daemon must share one cookie jar (or each log in), and CSRF token is per session.
 
@@ -222,7 +223,8 @@ Run: `scripts/dav-spike/spike.sh`, `spike2.sh` (need `HZ_USER`/`HZ_PASS`; write 
 - No `getetag`, no `getctag` (404 in propstat), no `oc:checksums` (`fixtures/dav/propfind-root-depth0.xml`).
 - A folder's `getlastmodified` = newest `edited` among its direct children (`core/Zotlabs/Storage/Directory.php:613-625`). A write deep in the tree also bumped the parent's value (observed one level up, `run2.log`). Deleting the newest child makes it go **backwards**; deleting an older child leaves it **unchanged**. So it cannot prove a subtree unchanged; it's only a hint.
 - Channel root has no `getlastmodified` at all when empty.
-- `Depth: infinity` PROPFIND is allowed (207): one request lists the whole tree. Use it for full scans instead of a recursive Depth-1 walk.
+- **Corrected in step 6:** `Depth: infinity` answers 207 but is **silently treated as `Depth: 1`** (the spike only checked the status). SabreDAV's `enablePropfindDepthInfinity` defaults to false (`core/vendor/sabre/dav/lib/DAV/Server.php:169,978`) and Hubzilla only enables it with the admin setting `system.propfind_depth_infinity` (`core/Zotlabs/Module/Dav.php:113`). A client can't tell which it got, so full listings walk the tree with one Depth-1 request per folder.
+- **MOVE across folders ignores the new name** (found in step 6, verified live). `Directory::moveInto` (`core/Zotlabs/Storage/Directory.php:500-511`) calls `attach_move()` without the target name: the file keeps its old name in the new folder, and a clash becomes `name(1).ext` instead of 412, even with `Overwrite: F`. A rename **within** a folder goes through Sabre's `setName` and behaves (412 on an existing name). The client only renames within a folder (`Dav::rename` refuses the rest).
 - `quota-used-bytes` / `quota-available-bytes` report the **host disk**, not the channel quota (728 GB used on a fresh channel). Use `/spa/files/:nick/quota` instead.
 
 **Methods:** `OPTIONS` advertises `DAV: 1, 3, extended-mkcol, 2` and `GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, COPY, MOVE, LOCK, UNLOCK, REPORT`. Observed: MKCOL 201 / 405 if it exists / 409 if the parent is missing (no recursive MKCOL); PUT new 201, overwrite 204; chunked PUT without Content-Length OK; 3 MB round trip byte-identical; zero-byte PUT OK; `Range` GET → 206 with `Content-Range`; MOVE 201, `Overwrite: F` onto an existing target → 412; COPY 201; DELETE 204, again 404; DELETE on a folder removes it recursively.
@@ -232,6 +234,7 @@ Run: `scripts/dav-spike/spike.sh`, `spike2.sh` (need `HZ_USER`/`HZ_PASS`; write 
 - NFC and NFD forms of the same name are stored as **two distinct files** (`propfind-spike-depth1.xml`). The client must normalize to NFC before upload and compare in NFC.
 - `CON.txt` accepted (the server doesn't care about Windows reserved names; the client must when downloading to Windows).
 - Dotfiles (`.hidden`) → 403 from **nginx** (`hz-ddev/.ddev/nginx_full/nginx-site.conf:78-79`, `location ~ /\. { deny all; }`), before PHP is reached. It depends on the deployment, but common: treat 403 on a dot-name as "unsyncable", report it, don't retry.
+- **`.md`, `.tpl`, `.tgz`, `.log`, `.out` files → 403 from nginx too** (found in step 6): `location ~* \.(tpl|md|tgz|log|out)$ { deny all; }` (`hz-ddev/.ddev/nginx_full/nginx-site.conf:53-54`) matches `/dav/…` upload URLs as well. I believe Hubzilla's sample nginx config has the same rule, so many hubs will refuse these files over DAV; not verified against a production config. The client marks any 403 path `unsyncable` (retried after a day) and carries on; see SERVER-GAPS G12.
 - hrefs come back percent-encoded in lowercase hex (`%c3%9c`); decode before comparing.
 
 **Auth:** Basic with nick + account password works. **The `/spa/login` session cookie alone also works** for PROPFIND and GET (207/200), as `BasicAuth::check()` suggested. `/cloud/<nick>/` serves the same tree (207 when authenticated); anonymous `/cloud` PROPFIND on a private folder returned 200 (an HTML page, not a listing).

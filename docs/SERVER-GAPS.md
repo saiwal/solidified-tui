@@ -21,6 +21,8 @@ Priority: **P1** blocks a target design goal; **P2** costs correctness or effici
 
 **Client meanwhile:** `SessionAuth` provider: `GET/POST /spa/login` with `remember: true`, session cookie + credentials stored in the keyring, re-login on 401, CSRF token re-fetched on 403 "Invalid CSRF token".
 
+**Workaround found (verified on ddev, not built; deferred by the user):** an OAuth2 access token sent to any authenticated core `/api` endpoint (e.g. `GET /api/z/1.0/verify`) makes `api_login()` log the PHP session in and return a `PHPSESSID` (`core/include/api_auth.php:14-60`); that cookie works on `/spa/*` (uid set), the bearer alone doesn't. The session then lives 3 days past its last use, extended on every request (`core/Zotlabs/Web/SessionHandler.php:55-63`), so a running daemon keeps it alive. Costs: tokens last 3600 s with no refresh grant, so after >3 days offline the user approves again in the browser; no dynamic client registration (the user creates an app in the "OAuth2 Apps" app, `core/Zotlabs/Module/Oauth2.php`); the redirect URI must match exactly (bshaffer `require_exact_redirect_uri`), so the loopback port must be fixed. Plan when picked up: `utsukta login --oauth` (authorization code via browser + loopback), token → session once, store only the session cookie. A test client `utsukta-test` for the spike channel exists in the ddev DB.
+
 ---
 
 ## G2. Idempotency keys on writes — P1
@@ -103,6 +105,16 @@ Two more found in step 4: rows carry **no type** (`ntype` isn't returned), so a 
 
 ---
 
+## G12. Web server rules block files over DAV — P2 (deployment)
+
+**Today:** ddev's nginx config denies `.md`, `.tpl`, `.tgz`, `.log`, `.out` and dotfiles by URL suffix (`hz-ddev/.ddev/nginx_full/nginx-site.conf:53-54,78-79`). The rules protect the web root, but they also match `/dav/<nick>/…`, so `README.md` or `server.log` can't be uploaded or downloaded (verified live in step 6).
+
+**Proposal (deployment docs / hubzilla-docker):** exempt the DAV and cloud paths, e.g. add `location ^~ /dav/ { try_files $uri /index.php?q=$uri&$args; }` (and the same for `/cloud/`) before the deny rules, so those requests always go to PHP, where Hubzilla's own permission checks apply.
+
+**Client meanwhile:** 403 → `unsyncable` with the server's reason, retried after a day, listed by `utsukta files` and the Files view; the rest of the pass continues.
+
+---
+
 ## G9. DAV auth — P3
 
 **Today:** DAV accepts HTTP Basic with the account password, HTTP Signatures, or an existing session (`core/Zotlabs/Module/Dav.php:30-90`, `core/Zotlabs/Storage/BasicAuth.php:99-127,185`). No app passwords; guest `atoken`s are xchan-scoped, not channel-scoped.
@@ -122,7 +134,17 @@ Two more found in step 4: rows carry **no type** (`ntype` isn't returned), so a 
 2. Collection `getetag` / `getctag` that changes on any add, edit, rename or delete in the subtree (store a `rev` on the folder row and bump it up the ancestor chain on writes and deletes).
 3. Normalize names to NFC on create.
 
-**Client meanwhile:** detect remote changes by `(getlastmodified, getcontentlength)` from full `Depth: infinity` listings; before overwriting a remote file, PROPFIND it and compare those two values with the base state (a race window of one round trip remains, documented in SYNC-DESIGN); after a ranged resume, verify size and re-download if the metadata changed mid-transfer. Never use `If-Range` for resume validation.
+**Client meanwhile:** detect remote changes by `(getlastmodified, getcontentlength)` from full listings (a Depth-1 walk: `infinity` is off by default, see API-ASSUMPTIONS §10a); before overwriting a remote file, PROPFIND it and compare those two values with the base state (a race window of one round trip remains, documented in SYNC-DESIGN); after a ranged resume, verify size and re-download if the metadata changed mid-transfer. Never use `If-Range` for resume validation.
+
+---
+
+## G11. DAV MOVE across folders — P3
+
+**Today:** a cross-folder MOVE ignores the destination name and auto-renames clashes to `name(1).ext` instead of answering 412 (`core/Zotlabs/Storage/Directory.php:500-511` calls `attach_move()` without `$newname`, although `attach_move()` accepts one, `include/attach.php:2509`).
+
+**Proposal (core):** pass `$targetName` through to `attach_move()`, and return 412 when the target exists and `Overwrite: F` was sent. Optionally enable `propfind_depth_infinity` by default, which would let clients list a tree in one request.
+
+**Client meanwhile:** never moves files between folders over DAV; server-side moves are detected from listings and applied locally (SYNC-DESIGN B3), and local moves are synced as delete + upload.
 
 ---
 

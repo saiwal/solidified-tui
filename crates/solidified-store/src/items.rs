@@ -2,6 +2,46 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::{Account, Error, Store};
 
+/// Feed order. All local: works offline, over everything cached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Sort {
+    /// Threads with the newest post or reply first (the hub's "commented").
+    #[default]
+    Activity,
+    /// Newest posts first, ignoring replies (the hub's "created").
+    Newest,
+    Replies,
+    Likes,
+}
+
+impl Sort {
+    pub const ALL: [Sort; 4] = [Sort::Activity, Sort::Newest, Sort::Replies, Sort::Likes];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Activity => "latest activity",
+            Sort::Newest => "newest posts",
+            Sort::Replies => "most replies",
+            Sort::Likes => "most liked",
+        }
+    }
+
+    /// Config/CLI name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Sort::Activity => "activity",
+            Sort::Newest => "newest",
+            Sort::Replies => "replies",
+            Sort::Likes => "likes",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|s| *s == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+}
+
 /// A cached post or comment.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ItemRow {
@@ -154,10 +194,29 @@ impl Store {
         limit: u32,
         offset: u32,
     ) -> Result<Vec<ItemRow>, Error> {
+        self.stream_sorted(acct, stream, Sort::Activity, limit, offset)
+    }
+
+    /// Items of a stream in the given order. Ties fall back to newest
+    /// activity, so the order is stable between reloads.
+    pub fn stream_sorted(
+        &self,
+        acct: &Account,
+        stream: &str,
+        sort: Sort,
+        limit: u32,
+        offset: u32,
+    ) -> Result<Vec<ItemRow>, Error> {
+        let order = match sort {
+            Sort::Activity => "i.commented DESC, i.created DESC",
+            Sort::Newest => "i.created DESC, i.commented DESC",
+            Sort::Replies => "i.comment_count DESC, i.commented DESC",
+            Sort::Likes => "i.like_count DESC, i.commented DESC",
+        };
         let mut st = self.conn.prepare(&format!(
             "SELECT {COLUMNS} FROM streams s JOIN items i USING (hub, channel, uuid)
              WHERE s.hub = ?1 AND s.channel = ?2 AND s.stream = ?3 AND i.local_state != 'deleted'
-             ORDER BY i.commented DESC, i.created DESC
+             ORDER BY {order}, i.uuid
              LIMIT ?4 OFFSET ?5"
         ))?;
         st.query_map(
@@ -165,6 +224,72 @@ impl Store {
             from_row,
         )?
         .collect()
+    }
+
+    /// Like `upsert_stream`, returning the uuids that were new or changed
+    /// (the pull uses them to fetch the changed threads' comments).
+    pub fn upsert_stream_changed(
+        &mut self,
+        acct: &Account,
+        stream: &str,
+        items: &[ItemRow],
+    ) -> Result<Vec<String>, Error> {
+        let mut changed = Vec::new();
+        for it in items {
+            if self.upsert_stream(acct, stream, std::slice::from_ref(it))? > 0 {
+                changed.push(it.uuid.clone());
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The comments of a thread, oldest first: items whose `parent_mid` is the
+    /// thread top, the top itself excluded. Queued replies included.
+    pub fn thread(&self, acct: &Account, root_mid: &str) -> Result<Vec<ItemRow>, Error> {
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM items
+             WHERE hub = ?1 AND channel = ?2 AND parent_mid = ?3 AND mid != ?3
+               AND local_state != 'deleted'
+             ORDER BY created, uuid"
+        ))?;
+        st.query_map(params![acct.hub, acct.channel, root_mid], from_row)?
+            .collect()
+    }
+
+    /// Stores a thread's complete comment list (a full `/comments` fetch).
+    /// Synced comments missing from it were deleted on the hub and are hidden;
+    /// queued (local) replies are left alone. Returns how many were new or changed.
+    pub fn replace_thread(
+        &mut self,
+        acct: &Account,
+        root_mid: &str,
+        comments: &[ItemRow],
+    ) -> Result<usize, Error> {
+        let tx = self.conn.transaction()?;
+        let mut changed = 0;
+        for c in comments {
+            changed += usize::from(upsert(&tx, acct, c)?);
+        }
+        let keep: Vec<&str> = comments.iter().map(|c| c.uuid.as_str()).collect();
+        let mut st = tx.prepare(
+            "SELECT uuid FROM items WHERE hub = ?1 AND channel = ?2 AND parent_mid = ?3
+               AND mid != ?3 AND local_state = 'synced'",
+        )?;
+        let gone: Vec<String> = st
+            .query_map(params![acct.hub, acct.channel, root_mid], |r| r.get(0))?
+            .collect::<Result<Vec<String>, _>>()?
+            .into_iter()
+            .filter(|u| !keep.contains(&u.as_str()))
+            .collect();
+        drop(st);
+        for u in &gone {
+            tx.execute(
+                "UPDATE items SET local_state = 'deleted' WHERE hub = ?1 AND channel = ?2 AND uuid = ?3",
+                params![acct.hub, acct.channel, u],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed + gone.len())
     }
 
     pub fn item(&self, acct: &Account, uuid: &str) -> Result<Option<ItemRow>, Error> {
@@ -204,6 +329,51 @@ pub(crate) mod tests {
         }
     }
 
+    fn comment(uuid: &str, root: &str, thr: &str, created: &str) -> ItemRow {
+        ItemRow {
+            mid: format!("https://hub.example/item/{uuid}"),
+            parent_mid: format!("https://hub.example/item/{root}"),
+            thr_parent: format!("https://hub.example/item/{thr}"),
+            created: created.into(),
+            ..item(uuid, created, 0)
+        }
+    }
+
+    #[test]
+    fn threads_replace_and_hide_deleted_comments() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = acct();
+        let root = ItemRow {
+            parent_mid: "https://hub.example/item/p".into(),
+            ..item("p", "2026-01-01 00:00:00", 2)
+        };
+        s.upsert_stream(&a, "network", &[root]).unwrap();
+        let root_mid = "https://hub.example/item/p";
+        let c1 = comment("c1", "p", "p", "2026-01-01 01:00:00");
+        let c2 = comment("c2", "p", "c1", "2026-01-01 02:00:00");
+        assert_eq!(
+            s.replace_thread(&a, root_mid, &[c1.clone(), c2.clone()])
+                .unwrap(),
+            2
+        );
+        let t: Vec<_> = s
+            .thread(&a, root_mid)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.uuid)
+            .collect();
+        assert_eq!(t, ["c1", "c2"], "root excluded, oldest first");
+        // c2 deleted on the hub: hidden after the next full fetch.
+        assert_eq!(s.replace_thread(&a, root_mid, &[c1]).unwrap(), 1);
+        let t: Vec<_> = s
+            .thread(&a, root_mid)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.uuid)
+            .collect();
+        assert_eq!(t, ["c1"]);
+    }
+
     #[test]
     fn upsert_counts_changes_and_orders_by_activity() {
         let mut s = Store::open_in_memory().unwrap();
@@ -223,6 +393,28 @@ pub(crate) mod tests {
             ["a", "b"]
         );
         assert_eq!(rows[0].comment_count, 1);
+
+        // Other orders over the same rows.
+        fn ids(s: &Store, a: &Account, sort: Sort) -> Vec<String> {
+            s.stream_sorted(a, "network", sort, 10, 0)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.uuid)
+                .collect()
+        }
+        assert_eq!(ids(&s, &a, Sort::Replies), ["a", "b"], "a has 1 reply");
+        let mut liked = item("c", "2026-01-01 08:00:00", 0);
+        liked.like_count = 9;
+        liked.created = "2026-01-03 00:00:00".into();
+        s.upsert_stream(&a, "network", &[liked]).unwrap();
+        assert_eq!(ids(&s, &a, Sort::Likes)[0], "c");
+        assert_eq!(
+            ids(&s, &a, Sort::Newest)[0],
+            "c",
+            "newest post, though least recent activity"
+        );
+        assert_eq!(ids(&s, &a, Sort::Activity), ["a", "b", "c"]);
+        assert_eq!(Sort::Likes.next(), Sort::Activity);
 
         let other = Account {
             channel: "bob".into(),

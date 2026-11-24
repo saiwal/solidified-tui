@@ -21,6 +21,10 @@ pub struct FlushReport {
     pub failed: usize,
     /// The hub rejected our credentials; the remaining rows were left for later.
     pub auth_failed: bool,
+    /// A connect/approve went out: the connection list is stale.
+    pub connections_changed: bool,
+    /// A chat message went out: the room has news.
+    pub chat_sent: bool,
 }
 
 /// Sends every due outbox row of `acct`. `now` is unix seconds.
@@ -44,6 +48,9 @@ pub async fn flush_outbox<A: AuthProvider>(
             match send(client, store, acct, &row).await {
                 Ok(()) => {
                     report.sent += 1;
+                    report.connections_changed |=
+                        matches!(row.kind, OutboxKind::Connect | OutboxKind::Approve);
+                    report.chat_sent |= row.kind == OutboxKind::Chat;
                     progressed = true;
                 }
                 Err(SyncError::Api(e)) => {
@@ -137,6 +144,42 @@ async fn send<A: AuthProvider>(
         }
         OutboxKind::NotifyAllSeen => {
             client.mark_all_notifications_seen().await?;
+            store.finish_simple(row.id)?;
+        }
+        OutboxKind::Connect => {
+            client.connect(&row.target).await?;
+            store.finish_simple(row.id)?;
+        }
+        OutboxKind::Approve => {
+            let id: i64 = row
+                .target
+                .parse()
+                .map_err(|_| ApiError::Invalid(format!("bad connection id {:?}", row.target)))?;
+            client.approve_connection(id).await?;
+            store.finish_simple(row.id)?;
+        }
+        OutboxKind::Chat => {
+            let room: i64 = row
+                .target
+                .parse()
+                .map_err(|_| ApiError::Invalid(format!("bad chat room {:?}", row.target)))?;
+            let landed = match row.state {
+                OutboxState::Unknown => {
+                    let page = client
+                        .chat_messages(&acct.channel, room, Some(&row.lookup_since))
+                        .await?;
+                    page.messages.iter().any(|m| {
+                        m.author_hash == page.viewer_hash
+                            && fingerprint(&m.body) == fingerprint(&row.body)
+                    })
+                }
+                _ => false,
+            };
+            if !landed {
+                client
+                    .chat_send(&acct.channel, room, &row.body, key)
+                    .await?;
+            }
             store.finish_simple(row.id)?;
         }
     }

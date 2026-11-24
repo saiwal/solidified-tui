@@ -14,6 +14,12 @@
 //! frame = "plain"            # or "lcars": Stardate-style elbows, bars and pills
 //! color = "auto"             # auto | truecolor | 256 | none   (NO_COLOR always wins)
 //! images = true              # inline images (the daemon caches them; Kitty/Sixel/iTerm2/halfblocks)
+//! sort = "activity"          # feed order: activity | newest | replies | likes (S cycles)
+//!
+//! [[files]]                  # one table per synced folder (WebDAV, SYNC-DESIGN Part B)
+//! local = "~/Hubzilla"       # created on the first sync if missing
+//! remote = ""                # folder in the channel's cloud; "" = all of it
+//! account = "alice"          # channel or channel@host; optional with one account
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -27,6 +33,34 @@ use serde::Deserialize;
 pub struct Config {
     pub notifications: NotifyConfig,
     pub ui: UiConfig,
+    pub files: Vec<FilesConfig>,
+}
+
+/// One synced folder.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FilesConfig {
+    pub local: String,
+    #[serde(default)]
+    pub remote: String,
+    #[serde(default)]
+    pub account: Option<String>,
+}
+
+impl FilesConfig {
+    /// `local` with a leading `~` expanded.
+    pub fn local_path(&self) -> PathBuf {
+        match self
+            .local
+            .strip_prefix("~/")
+            .or((self.local == "~").then_some(""))
+        {
+            Some(rest) => directories::BaseDirs::new()
+                .map(|b| b.home_dir().join(rest))
+                .unwrap_or_else(|| PathBuf::from(&self.local)),
+            None => PathBuf::from(&self.local),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -36,6 +70,7 @@ pub struct UiConfig {
     pub frame: FrameKind,
     pub color: ColorSetting,
     pub images: bool,
+    pub sort: SortSetting,
 }
 
 impl Default for UiConfig {
@@ -45,6 +80,7 @@ impl Default for UiConfig {
             frame: FrameKind::Plain,
             color: ColorSetting::Auto,
             images: true,
+            sort: SortSetting::Activity,
         }
     }
 }
@@ -81,6 +117,29 @@ impl ColorSetting {
             ColorSetting::TrueColor => ColorMode::TrueColor,
             ColorSetting::Ansi256 => ColorMode::Ansi256,
             ColorSetting::None => ColorMode::None,
+        }
+    }
+}
+
+/// `[ui] sort`; a typo fails loudly with the valid names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortSetting {
+    #[default]
+    Activity,
+    Newest,
+    Replies,
+    Likes,
+}
+
+impl SortSetting {
+    pub fn sort(self) -> solidified_store::Sort {
+        use solidified_store::Sort;
+        match self {
+            SortSetting::Activity => Sort::Activity,
+            SortSetting::Newest => Sort::Newest,
+            SortSetting::Replies => Sort::Replies,
+            SortSetting::Likes => Sort::Likes,
         }
     }
 }
@@ -168,6 +227,30 @@ pub fn load(path: Option<&Path>) -> Result<Config> {
             path.display()
         );
     }
+    let mut seen = std::collections::HashSet::new();
+    for f in &cfg.files {
+        let p = f.local_path();
+        if f.local.trim().is_empty() || !p.is_absolute() {
+            bail!(
+                "invalid {}: [[files]] local must be an absolute path or start with ~/ (got {:?})",
+                path.display(),
+                f.local
+            );
+        }
+        // Nested or duplicate roots would sync the same files twice.
+        for other in &seen {
+            let o: &PathBuf = other;
+            if p.starts_with(o) || o.starts_with(&p) {
+                bail!(
+                    "invalid {}: [[files]] folders {} and {} overlap",
+                    path.display(),
+                    o.display(),
+                    p.display()
+                );
+            }
+        }
+        seen.insert(p);
+    }
     Ok(cfg)
 }
 
@@ -230,6 +313,10 @@ mod tests {
             "[notifications]\nquiet_hours = \"late\"\n",
             "[notifications]\nmax_individual = 0\n",
             "[ui]\nframe = \"fancy\"\n",
+            "[ui]\nsort = \"hot\"\n",
+            "[[files]]\nlocal = \"relative/dir\"\n",
+            "[[files]]\nlocal = \"/a/b\"\n[[files]]\nlocal = \"/a/b/c\"\n",
+            "[[files]]\nlocal = \"/a\"\nlocl = \"x\"\n",
             "[ui]\ncolor = \"16\"\n",
         ] {
             std::fs::write(&p, bad).unwrap();

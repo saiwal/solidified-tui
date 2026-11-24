@@ -16,7 +16,7 @@ No delta API exists (API-ASSUMPTIONS §6), so every resource uses a bounded re-f
 |---|---|---|---|---|
 | network | `GET /spa/network?order=commented&start=N` | stop at the first page where every thread is unchanged, max 3 pages | thread root `uuid`; changed if `edited`, `commented` or `comment_count` differs | 60 s / 10 min |
 | hq | `GET /spa/hq-messages` same scheme | same | same | 60 s / 10 min |
-| comments | `GET /spa/item/:mid/comments` | only for threads flagged changed above, and for threads the user opens | comment `uuid` + `edited` | on demand |
+| comments | `GET /spa/item/:uuid/comments` | threads changed in this pull (≤ 10 per pull, `THREADS_PER_PULL`), and the thread the user opens (IPC `fetch_thread`); a full fetch hides comments missing from it (deleted on the hub) | comment `uuid` + `edited` | on demand |
 | notifications | `GET /spa/notifications` | the whole 50-row window | `notify_id` | from the transport (A4) |
 | chat | `POST /spa/chat/:nick/:room/messages {since: cursor − 1 s}` | ≤100 rows, repeat while full | `id` | 10 s only for rooms the user has open or marked *watched*; others not polled |
 | connections | `GET /spa/connections?limit=200`, paged | full | `abook_id` | 6 h, and after any connection write |
@@ -120,7 +120,7 @@ The row is the **base** of the three-way comparison. It is written only after an
 
 ## B2. Scanning
 
-**Remote.** One `PROPFIND Depth: infinity` per included top-level folder (or the root), requesting `getetag, getlastmodified, getcontentlength, resourcetype, getcontenttype`. If the server refuses infinity (403/412/413 on another deployment), fall back to a breadth-first Depth-1 walk. Folder `getlastmodified` is not trusted to skip subtrees (deletes don't bump it), so every scan is a full listing. Hrefs are percent-decoded, stripped of the root prefix and NFC-normalized.
+**Remote.** A full listing per included top-level folder (or the root): a breadth-first walk of `PROPFIND Depth: 1` requests, one per folder, since Hubzilla silently downgrades `Depth: infinity` to 1 (API-ASSUMPTIONS §10a). Requesting `getetag, getlastmodified, getcontentlength, resourcetype, getcontenttype`. Folder `getlastmodified` is not trusted to skip subtrees (deletes don't bump it), so every scan is a full listing. Hrefs are percent-decoded, stripped of the root prefix and NFC-normalized.
 
 Frequency: every 5 min idle, every 60 s while the TUI Files view is open, immediately after a local change has been uploaded (to catch server-side renames of what we wrote) and on `sync_now`.
 
@@ -212,7 +212,12 @@ Remote keeps the original path. The local version is renamed to `name (conflict 
 ## B11. Not in v1
 
 - **On-demand mode:** `state = placeholder` rows hold remote metadata with no local file; opening/pinning hydrates via the normal download path. The schema allows it; no UI or OS placeholder integration yet.
-- Local rename detection (B3).
+- Local rename detection (B3). Also **remote** rename detection by `remote_id`: not built; a rename on the hub syncs as trash-old + download-new (no data lost, one extra transfer).
+- Local file watcher (`notify`): passes run on the daemon's pull timer (60 s with a TUI open, 10 min idle) and on `s`/`utsukta files sync`; no hourly/fsevent split yet.
+- Download resume across passes (B6 step 2): a failed download restarts next pass; `Dav::get_to` already supports ranges.
+- `.utsuktaignore`: only the built-in ignores (B5) apply.
+- Desktop alerts for conflicts and held deletes (A4.5): shown in `utsukta files` and the TUI Files view, not as notifications yet.
+- Bandwidth throttle and parallel transfers (B6): transfers are sequential.
 - Server-assisted change detection (G10): when a hub advertises content ETags and collection ctags, `R` switches to ETag comparison, the preflight becomes `If-Match`, and unchanged subtrees can be skipped by ctag.
 
 ---

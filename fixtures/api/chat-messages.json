@@ -1,0 +1,51 @@
+{
+    "data": {
+        "messages": [
+            {
+                "id": 236,
+                "body": "Hello from [b]spike[/b]",
+                "created": "2026-11-24 22:27:38",
+                "author_name": "Utsukta Spike",
+                "author_avatar": "https://hz-ddev.ddev.site/photo/profile/m/53",
+                "author_url": "https://hz-ddev.ddev.site/channel/utsuktaspike",
+                "author_hash": "wibEAymZKq1B0lKAlE87pZgTU3Du05QhEmO8Aqp5S1EhLnFV1O7Rsl5eCIybDmiQxR1Y1zuyOTbDbLkp6TcXmw"
+            },
+            {
+                "id": 237,
+                "body": "Hi spike, friend here",
+                "created": "2026-11-24 22:27:40",
+                "author_name": "Utsukta Friend",
+                "author_avatar": "https://hz-ddev.ddev.site/photo/profile/m/54",
+                "author_url": "https://hz-ddev.ddev.site/channel/utsuktafriend",
+                "author_hash": "19FzSVk7xBeC8iLV9xb3q6WtuIl2skiCKzcU-934RC7x8mK0HEsatuL4sQUWix599P3znYpoLao4gFZPsjxnbQ"
+            }
+        ],
+        "presence": [
+            {
+                "hash": "wibEAymZKq1B0lKAlE87pZgTU3Du05QhEmO8Aqp5S1EhLnFV1O7Rsl5eCIybDmiQxR1Y1zuyOTbDbLkp6TcXmw",
+                "name": "Utsukta Spike",
+                "avatar": "https://hz-ddev.ddev.site/photo/profile/m/53",
+                "url": "https://hz-ddev.ddev.site/channel/utsuktaspike",
+                "status": "online"
+            },
+            {
+                "hash": "19FzSVk7xBeC8iLV9xb3q6WtuIl2skiCKzcU-934RC7x8mK0HEsatuL4sQUWix599P3znYpoLao4gFZPsjxnbQ",
+                "name": "Utsukta Friend",
+                "avatar": "https://hz-ddev.ddev.site/photo/profile/m/54",
+                "url": "https://hz-ddev.ddev.site/channel/utsuktafriend",
+                "status": "online"
+            }
+        ],
+        "viewer_hash": "wibEAymZKq1B0lKAlE87pZgTU3Du05QhEmO8Aqp5S1EhLnFV1O7Rsl5eCIybDmiQxR1Y1zuyOTbDbLkp6TcXmw",
+        "room_name": "Utsukta test room",
+        "bookmark_url": null,
+        "room_expire": 120,
+        "is_room_owner": true,
+        "room_acl": {
+            "allow_cid": [],
+            "allow_gid": [],
+            "deny_cid": [],
+            "deny_gid": []
+        }
+    }
+}

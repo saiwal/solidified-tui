@@ -2,6 +2,9 @@
 //!
 //! Knows nothing about the HTTP API: callers map API models to the row types here.
 
+mod chat;
+mod connections;
+mod files;
 mod items;
 mod notifications;
 mod outbox;
@@ -11,7 +14,10 @@ use std::time::Duration;
 
 use rusqlite::{Connection, params};
 
-pub use items::ItemRow;
+pub use chat::{ChatMessageRow, ChatRoomRow};
+pub use connections::ConnectionRow;
+pub use files::{FileState, RootStatus};
+pub use items::{ItemRow, Sort};
 pub use notifications::{NotificationRow, notify_key, outbox_failed_key};
 pub use outbox::{Action, OutboxKind, OutboxRow, OutboxState};
 pub use rusqlite::Error;
@@ -109,6 +115,81 @@ const MIGRATIONS: &[&str] = &[
         key TEXT NOT NULL,
         at TEXT NOT NULL DEFAULT (datetime('now')),
         PRIMARY KEY (hub, channel, key)
+    );",
+    // 4: file sync (SYNC-DESIGN B1). `root` identifies a configured sync root.
+    "CREATE TABLE file_state (
+        root TEXT NOT NULL,
+        key TEXT NOT NULL,
+        path TEXT NOT NULL,
+        remote_path TEXT NOT NULL,
+        is_dir INTEGER NOT NULL,
+        remote_id TEXT NOT NULL DEFAULT '',
+        remote_size INTEGER NOT NULL DEFAULT 0,
+        remote_mtime INTEGER NOT NULL DEFAULT 0,
+        local_size INTEGER NOT NULL DEFAULT 0,
+        local_mtime INTEGER NOT NULL DEFAULT 0,
+        local_hash TEXT NOT NULL DEFAULT '',
+        state TEXT NOT NULL DEFAULT 'synced',
+        error TEXT NOT NULL DEFAULT '',
+        retry_at INTEGER NOT NULL DEFAULT 0,
+        has_base INTEGER NOT NULL DEFAULT 1,
+        last_synced TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (root, key)
+    );
+    CREATE TABLE file_roots (
+        root TEXT PRIMARY KEY,
+        at INTEGER NOT NULL,
+        summary TEXT NOT NULL,
+        held_deletes INTEGER NOT NULL,
+        error TEXT NOT NULL
+    );",
+    // 5: connections cache, and the per-resource sync cursors (SYNC-DESIGN A1).
+    "CREATE TABLE connections (
+        hub TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        address TEXT NOT NULL,
+        url TEXT NOT NULL,
+        photo TEXT NOT NULL,
+        network TEXT NOT NULL,
+        is_forum INTEGER NOT NULL,
+        connected TEXT NOT NULL,
+        role TEXT NOT NULL,
+        pending INTEGER NOT NULL,
+        status TEXT NOT NULL,
+        unreachable INTEGER NOT NULL,
+        PRIMARY KEY (hub, channel, id)
+    );
+    CREATE TABLE cursors (
+        hub TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        resource TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY (hub, channel, resource)
+    );",
+    // 6: chat (rooms of our own channel).
+    "CREATE TABLE chat_rooms (
+        hub TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        id INTEGER NOT NULL,
+        name TEXT NOT NULL,
+        expire INTEGER NOT NULL,
+        in_room INTEGER NOT NULL,
+        presence TEXT NOT NULL DEFAULT '',
+        me TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (hub, channel, id)
+    );
+    CREATE TABLE chat_messages (
+        hub TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        room INTEGER NOT NULL,
+        id INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        created TEXT NOT NULL,
+        author_name TEXT NOT NULL,
+        author_hash TEXT NOT NULL,
+        PRIMARY KEY (hub, channel, room, id)
     );",
 ];
 
