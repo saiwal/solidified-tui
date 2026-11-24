@@ -311,9 +311,12 @@ impl<'a> Ctx<'a> {
 
     fn link(&mut self, href: &str) -> Option<usize> {
         let href = href.trim();
-        let openable = ["http://", "https://", "mailto:"]
-            .iter()
-            .any(|p| href.len() > p.len() && href[..p.len()].eq_ignore_ascii_case(p));
+        let openable = ["http://", "https://", "mailto:"].iter().any(|p| {
+            href.len() > p.len()
+                && href
+                    .get(..p.len())
+                    .is_some_and(|h| h.eq_ignore_ascii_case(p))
+        });
         if !openable {
             return None;
         }
@@ -847,7 +850,9 @@ pub fn decode_entities(s: &str) -> String {
     while let Some(i) = rest.find('&') {
         out.push_str(&rest[..i]);
         let tail = &rest[i..];
-        let end = tail[..tail.len().min(12)].find(';');
+        // Byte search: `;` is ASCII, so the index is a char boundary even when
+        // the 12-byte window ends inside a multi-byte char.
+        let end = tail.bytes().take(12).position(|b| b == b';');
         let decoded = end.and_then(|e| {
             let ent = &tail[1..e];
             let c = match ent {
@@ -1134,5 +1139,17 @@ mod tests {
             assert!(!out.lines.is_empty());
             assert!(out.lines.iter().all(|l| l.width() <= 40));
         }
+    }
+
+    #[test]
+    fn multibyte_text_never_splits_a_char() {
+        // A link whose target is prose with an umlaut at byte 6 (a real post).
+        let link = "[url=UBA-Präsident Dirk Messner: „Durch]x[/url]";
+        assert_eq!(text(&r(link, 40)), ["x"]);
+        // `&` followed by multi-byte text across the entity window.
+        for body in ["&ääääääääää", "a &aaaaaaaaaaä; b", "&#228;&auml"] {
+            r(body, 40);
+        }
+        assert_eq!(text(&r("&#228;b", 40)), ["äb"]);
     }
 }
