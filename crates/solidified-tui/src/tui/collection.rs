@@ -1,0 +1,501 @@
+//! The articles and cards pages (the web's `articles` / `cards` modules): the
+//! channel's own long-form items from `GET /spa/{articles|cards}/:nick` (hub
+//! docs `articles` / `cards`, fetched by the daemon while the page shows),
+//! with queued changes shown from the outbox until they're sent. New and
+//! edited ones are written in the post composer (`articles:` / `cards:` draft
+//! slots, with a title).
+
+use anyhow::Result;
+use ratatui::Frame;
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Modifier;
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{ListState, Paragraph, Wrap};
+use serde_json::{Value, json};
+use solidified_render::{Options, plain_text, render};
+use solidified_store::OutboxKind;
+
+use super::windows::{MenuAct, Popup};
+use super::{App, Mode};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Coll {
+    Articles,
+    Cards,
+}
+
+impl Coll {
+    /// The API's and the web's name (`/spa/articles`, module `articles`).
+    pub fn plural(self) -> &'static str {
+        match self {
+            Coll::Articles => "articles",
+            Coll::Cards => "cards",
+        }
+    }
+
+    pub fn one(self) -> &'static str {
+        match self {
+            Coll::Articles => "article",
+            Coll::Cards => "card",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Coll::Articles => "Articles",
+            Coll::Cards => "Cards",
+        }
+    }
+
+    /// The response key of an item's group (a series of articles, a deck of cards).
+    fn group(self) -> &'static str {
+        match self {
+            Coll::Articles => "series",
+            Coll::Cards => "deck",
+        }
+    }
+
+    /// Composer draft slot: `articles:` new, `articles:<uuid>` an edit.
+    fn slot(self, uuid: &str) -> String {
+        format!("{}:{uuid}", self.plural())
+    }
+}
+
+/// The page a composer slot writes, and the item (`""` for a new one).
+pub fn of_slot(slot: &str) -> Option<(Coll, &str)> {
+    [Coll::Articles, Coll::Cards].into_iter().find_map(|c| {
+        slot.strip_prefix(c.plural())
+            .and_then(|r| r.strip_prefix(':'))
+            .map(|u| (c, u))
+    })
+}
+
+/// An item shown, and its pending state ("" when synced).
+#[derive(Debug, Clone)]
+pub struct Page {
+    pub v: Value,
+    pub note: &'static str,
+}
+
+impl Page {
+    fn s(&self, k: &str) -> &str {
+        self.v[k].as_str().unwrap_or("")
+    }
+
+    fn uuid(&self) -> &str {
+        self.s("uuid")
+    }
+
+    fn strs(&self, k: &str) -> Vec<&str> {
+        self.v[k]
+            .as_array()
+            .map(|c| c.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default()
+    }
+
+    /// The title, else the first line of text.
+    fn heading(&self) -> String {
+        let t = self.s("title").trim();
+        if !t.is_empty() {
+            return t.to_owned();
+        }
+        plain_text(self.s("body"))
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_owned()
+    }
+
+    fn matches(&self, q: &str) -> bool {
+        let q = q.to_lowercase();
+        self.s("title").to_lowercase().contains(&q)
+            || self.s("body").to_lowercase().contains(&q)
+            || self
+                .strs("categories")
+                .iter()
+                .chain(self.strs("tags").iter())
+                .any(|n| n.to_lowercase() == q)
+    }
+
+    /// Only BBCode is edited here (the composer writes BBCode).
+    fn editable(&self) -> bool {
+        !self.uuid().is_empty()
+            && self.note != "deleting"
+            && matches!(self.s("mimetype"), "" | "text/bbcode")
+    }
+}
+
+/// Cached items overlaid with queued changes (new ones first), limited to the
+/// search / tag / category picked in a widget.
+pub fn pages(app: &App, c: Coll) -> Vec<Page> {
+    let Some(a) = app.acct() else {
+        return Vec::new();
+    };
+    let doc: Value = app
+        .store
+        .doc(a, &format!("w:{}", c.plural()))
+        .ok()
+        .flatten()
+        .and_then(|(v, _)| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    let mut out: Vec<Page> = doc
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .map(|v| Page {
+            v: v.clone(),
+            note: "",
+        })
+        .collect();
+    let mut new = Vec::new();
+    for r in app.store.outbox_open(a).unwrap_or_default() {
+        let p: Value = serde_json::from_str(&r.body).unwrap_or_default();
+        match r.kind {
+            OutboxKind::CollCreate if r.target == c.plural() => new.push(Page {
+                v: p,
+                note: "queued",
+            }),
+            OutboxKind::CollEdit => {
+                for n in out.iter_mut().filter(|n| n.uuid() == r.target) {
+                    for k in ["title", "summary", "body"] {
+                        n.v[k] = p[k].clone();
+                    }
+                    n.note = "changing";
+                }
+            }
+            OutboxKind::CollDelete => {
+                for n in out.iter_mut().filter(|n| n.uuid() == r.target) {
+                    n.note = "deleting";
+                }
+            }
+            _ => {}
+        }
+    }
+    new.reverse();
+    new.extend(out);
+    if let Some(q) = &app.search {
+        new.retain(|n| n.matches(q));
+    }
+    new
+}
+
+/// The request body of a new one, as the web's composers send it
+/// (`ArticleComposer.tsx`, `CardComposer.tsx`): the audience the web
+/// preselects (`useDefaultAclMode`: public only when the hub says so, else
+/// connections), and for articles the hub's language (required).
+pub fn create_body(app: &App, c: Coll, title: &str, body: &str) -> String {
+    let nav: Value = app
+        .acct()
+        .and_then(|a| app.store.doc(a, "nav").ok().flatten())
+        .and_then(|(v, _)| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    let public = nav["viewer"]["default_scope"] == "public";
+    let mut b = json!({
+        "title": title,
+        "summary": "",
+        "body": body,
+        "mimetype": "text/bbcode",
+        "contact_allow": [], "group_allow": [], "contact_deny": [], "group_deny": [],
+        "public_policy": if public { "" } else { "contacts" },
+    });
+    match c {
+        Coll::Articles => {
+            let lang = nav["language"].as_str().filter(|l| !l.is_empty());
+            b["lang"] = lang.unwrap_or("en").into();
+        }
+        Coll::Cards => b["template"] = "freeform".into(),
+    }
+    b.to_string()
+}
+
+/// The queued body of an edit: the new title and text, the summary kept, and
+/// which page it is (the daemon refreshes only that one after sending).
+pub fn edit_body(app: &App, c: Coll, uuid: &str, title: &str, body: &str) -> String {
+    let summary = pages(app, c)
+        .into_iter()
+        .find(|p| p.uuid() == uuid)
+        .map(|p| p.s("summary").to_owned())
+        .unwrap_or_default();
+    json!({"title": title, "summary": summary, "body": body, "plural": c.plural()}).to_string()
+}
+
+impl App {
+    /// Opens the composer on a new item, or on an edit of `p` (its text
+    /// unless a draft of that edit was kept).
+    fn compose_page(&mut self, c: Coll, p: Option<&Page>) -> Result<()> {
+        let slot = c.slot(p.map_or("", |p| p.uuid()));
+        if let (Some(p), Some(a)) = (p, self.acct().cloned())
+            && self.store.draft(&a, &slot)?.is_none_or(|d| d.is_empty())
+        {
+            self.store.save_draft(&a, &slot, p.s("body"))?;
+            self.store
+                .save_draft(&a, &format!("{slot}{}", super::TITLE_DRAFT), p.s("title"))?;
+        }
+        self.compose(Some((slot, String::new())))
+    }
+
+    /// Keys of the articles / cards page.
+    pub(super) fn collection_key(&mut self, key: KeyEvent) -> Result<bool> {
+        let Mode::Collection { coll, sel, scroll } = self.mode else {
+            return Ok(true);
+        };
+        let all = pages(self, coll);
+        let last = all.len().saturating_sub(1);
+        let cur = all.get(sel.min(last)).cloned();
+        let (mut sel, mut scroll) = (sel, scroll);
+        match key.code {
+            KeyCode::Char('q') => return Ok(false),
+            KeyCode::Esc if self.search.is_some() => {
+                self.search = None;
+                sel = 0;
+            }
+            KeyCode::Esc => {
+                self.mode = Mode::Feed;
+                return Ok(true);
+            }
+            KeyCode::Char('j') | KeyCode::Down => sel = (sel + 1).min(last),
+            KeyCode::Char('k') | KeyCode::Up => sel = sel.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => sel = 0,
+            KeyCode::Char('G') | KeyCode::End => sel = last,
+            KeyCode::Char('J') | KeyCode::PageDown => scroll = scroll.saturating_add(10),
+            KeyCode::Char('K') | KeyCode::PageUp => scroll = scroll.saturating_sub(10),
+            KeyCode::Char('n') | KeyCode::Char('c') => self.compose_page(coll, None)?,
+            KeyCode::Enter | KeyCode::Char('e') => match &cur {
+                Some(p) if p.editable() => self.compose_page(coll, Some(p))?,
+                Some(p) if p.uuid().is_empty() => {
+                    self.notice = Some("Not sent yet: edit it once it's on the hub.".into())
+                }
+                Some(p) if p.note == "deleting" => {}
+                Some(p) => {
+                    self.notice = Some(format!(
+                        "Written as {} on the web: edit it there.",
+                        p.s("mimetype")
+                    ))
+                }
+                None => {}
+            },
+            KeyCode::Char('d') => {
+                if let Some(p) = cur.filter(|p| !p.uuid().is_empty() && p.note != "deleting") {
+                    self.popup = Some(delete_confirm(coll, &p));
+                }
+            }
+            KeyCode::Char('s') => self.sync_now(),
+            _ => {}
+        }
+        if let Mode::Collection {
+            sel: s, scroll: sc, ..
+        } = &mut self.mode
+        {
+            if *s != sel {
+                scroll = 0;
+            }
+            *s = sel;
+            *sc = scroll;
+        }
+        Ok(true)
+    }
+}
+
+/// "Delete this article?" (the web asks too).
+fn delete_confirm(c: Coll, p: &Page) -> Popup {
+    let mut list = ListState::default();
+    list.select(Some(0));
+    let first: String = p.heading().chars().take(40).collect();
+    Popup::Menu {
+        title: format!("Delete the {} \u{201c}{first}\u{201d}?", c.one()),
+        items: vec![
+            ('n', "Keep it".into(), MenuAct::Nothing),
+            (
+                'y',
+                "Delete it".into(),
+                MenuAct::ConfirmDeletePage(c.plural().into(), p.uuid().to_owned()),
+            ),
+        ],
+        list,
+    }
+}
+
+/// The page: the list beside the selected item.
+pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
+    let t = app.theme.clone();
+    let Mode::Collection { coll, sel, scroll } = app.mode else {
+        return;
+    };
+    let all = pages(app, coll);
+    let sel = sel.min(all.len().saturating_sub(1));
+    let title = match &app.search {
+        Some(q) => format!("{} · \u{201c}{q}\u{201d} (Esc shows all)", coll.label()),
+        None => format!("{} · newest first", coll.label()),
+    };
+    let focused = app.focus == super::Focus::Main;
+    let b = super::draw::block(app, &title, focused).style(t.base);
+    let inner = b.inner(area);
+    f.render_widget(b, area);
+    if all.is_empty() {
+        let fetched = app
+            .acct()
+            .and_then(|a| {
+                app.store
+                    .doc(a, &format!("w:{}", coll.plural()))
+                    .ok()
+                    .flatten()
+            })
+            .is_some();
+        let msg = match (fetched, &app.search) {
+            (_, Some(_)) => "Nothing matches. Esc shows all.".to_owned(),
+            (false, _) => "Not fetched yet (the daemon fetches it while this page shows).".into(),
+            (true, _) => format!("No {} yet. n writes one.", coll.plural()),
+        };
+        f.render_widget(
+            Paragraph::new(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(msg, t.muted),
+            ])),
+            inner,
+        );
+        return;
+    }
+    // The list on the grid (no avatars: they're all yours), the item beside
+    // it behind a rule, at the measure.
+    let [list_area, sep, read_area] = Layout::horizontal([
+        Constraint::Percentage(38),
+        Constraint::Length(3),
+        Constraint::Fill(1),
+    ])
+    .areas(inner);
+    let w = list_area.width.saturating_sub(super::post::GUTTER + 1) as usize;
+    let now = chrono::Utc::now().naive_utc();
+    let rows: Vec<super::draw::GridRow> = all
+        .iter()
+        .map(|p| {
+            let head: String = p.heading().chars().take(w).collect();
+            super::draw::GridRow::new(vec![
+                Line::from(Span::styled(head, t.base.add_modifier(Modifier::BOLD))),
+                Line::from(meta(&t, coll, p, now)),
+            ])
+        })
+        .collect();
+    let mut list = ListState::default();
+    list.select(focused.then_some(sel));
+    super::draw::grid_list(f, app, list_area, rows, &mut list, true);
+    let rule: Vec<Line> = (0..sep.height)
+        .map(|_| Line::from(Span::styled(" │ ", t.rule)))
+        .collect();
+    f.render_widget(Paragraph::new(rule), sep);
+
+    let p = &all[sel];
+    let width = read_area.width.min(super::post::MEASURE);
+    let mut lines = Vec::new();
+    if !p.s("title").trim().is_empty() {
+        lines.push(Line::from(Span::styled(
+            p.s("title").trim().to_owned(),
+            t.body.heading,
+        )));
+    }
+    lines.push(Line::from(meta(&t, coll, p, now)));
+    if !p.s("summary").trim().is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            p.s("summary").trim().to_owned(),
+            t.muted.add_modifier(Modifier::ITALIC),
+        )));
+    }
+    lines.push(Line::raw(""));
+    let mime = match p.s("mimetype") {
+        "" => "text/bbcode",
+        m => m,
+    };
+    lines.extend(
+        render(
+            p.s("body"),
+            mime,
+            &Options {
+                width: width.max(10),
+                reveal: true,
+                styles: &t.body,
+                colors: app.color != solidified_render::ColorMode::None,
+            },
+        )
+        .lines,
+    );
+    let counts: Vec<String> = [("♥", "like_count"), ("💬", "comment_count")]
+        .iter()
+        .filter_map(|(g, k)| {
+            let n = p.v[k].as_i64().unwrap_or(0);
+            (n > 0).then(|| format!("{g} {n}"))
+        })
+        .collect();
+    if !counts.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(counts.join("  "), t.muted)));
+    }
+    f.render_widget(
+        Paragraph::new(lines)
+            .style(t.base)
+            .wrap(Wrap { trim: false })
+            .scroll((scroll, 0)),
+        Rect { width, ..read_area },
+    );
+}
+
+/// `when · 🔒 · Series #2 · categories  state`, defaults left out.
+fn meta(
+    t: &solidified_render::Theme,
+    c: Coll,
+    p: &Page,
+    now: chrono::NaiveDateTime,
+) -> Vec<Span<'static>> {
+    let mut parts = vec![super::post::when(p.s("created"), now)];
+    if p.v["item_private"].as_i64().unwrap_or(0) > 0 {
+        parts.push("🔒".into());
+    }
+    let g = &p.v[c.group()];
+    if let Some(name) = g["name"].as_str() {
+        parts.push(match g["order"].as_i64() {
+            Some(o) if o > 0 => format!("{name} #{o}"),
+            _ => name.to_owned(),
+        });
+    }
+    let cats = p.strs("categories");
+    if !cats.is_empty() {
+        parts.push(cats.join(", "));
+    }
+    parts.retain(|p| !p.is_empty());
+    let mut spans = Vec::new();
+    for (i, s) in parts.into_iter().take(3).enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", t.rule));
+        }
+        spans.push(Span::styled(s, t.muted));
+    }
+    if !p.note.is_empty() {
+        let gap = if spans.is_empty() { "" } else { "  " };
+        spans.push(Span::styled(
+            format!("{gap}{}", p.note),
+            t.warning.add_modifier(Modifier::ITALIC),
+        ));
+    }
+    spans
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slots_and_matching() {
+        assert_eq!(of_slot("articles:"), Some((Coll::Articles, "")));
+        assert_eq!(of_slot("cards:abc"), Some((Coll::Cards, "abc")));
+        assert_eq!(of_slot("note:abc"), None);
+        assert_eq!(of_slot("articlesx:abc"), None);
+        let p = Page {
+            v: json!({"uuid": "u", "title": "Hello", "body": "x", "tags": ["Rust"], "mimetype": "text/markdown"}),
+            note: "",
+        };
+        assert!(p.matches("hell") && p.matches("rust") && !p.matches("rus"));
+        assert!(!p.editable());
+    }
+}

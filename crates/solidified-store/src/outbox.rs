@@ -82,6 +82,20 @@ pub enum Action {
     NoteDelete {
         uuid: String,
     },
+    /// A new article or card (`uuid` None; `page` is the create request body
+    /// as JSON, `plural` "articles" | "cards"), or an edit of one (`page` is
+    /// `{title, summary, body, plural}`). Queued with `target` = plural
+    /// (create) or uuid (edit).
+    CollSave {
+        plural: String,
+        uuid: Option<String>,
+        page: String,
+    },
+    /// Queued with the plural as its body.
+    CollDelete {
+        plural: String,
+        uuid: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -103,6 +117,9 @@ pub enum OutboxKind {
     NoteCreate,
     NoteEdit,
     NoteDelete,
+    CollCreate,
+    CollEdit,
+    CollDelete,
 }
 
 impl OutboxKind {
@@ -125,6 +142,9 @@ impl OutboxKind {
             OutboxKind::NoteCreate => "note_create",
             OutboxKind::NoteEdit => "note_edit",
             OutboxKind::NoteDelete => "note_delete",
+            OutboxKind::CollCreate => "coll_create",
+            OutboxKind::CollEdit => "coll_edit",
+            OutboxKind::CollDelete => "coll_delete",
         }
     }
 
@@ -146,6 +166,9 @@ impl OutboxKind {
             "note_create" => OutboxKind::NoteCreate,
             "note_edit" => OutboxKind::NoteEdit,
             "note_delete" => OutboxKind::NoteDelete,
+            "coll_create" => OutboxKind::CollCreate,
+            "coll_edit" => OutboxKind::CollEdit,
+            "coll_delete" => OutboxKind::CollDelete,
             _ => OutboxKind::React,
         }
     }
@@ -160,6 +183,7 @@ impl OutboxKind {
                 | OutboxKind::EventCreate
                 | OutboxKind::TaskCreate
                 | OutboxKind::NoteCreate
+                | OutboxKind::CollCreate
         )
     }
 }
@@ -582,25 +606,41 @@ impl Store {
                 uuid: Some(uuid),
                 body,
             } => replace_or_insert(&tx, acct, OutboxKind::NoteEdit, uuid, body, None)?,
-            Action::NoteDelete { uuid } => {
+            Action::CollSave {
+                plural,
+                uuid: None,
+                page,
+            } => insert(
+                &tx,
+                acct,
+                &new_key(),
+                OutboxKind::CollCreate,
+                plural,
+                "",
+                page,
+                None,
+                None,
+                "",
+            )?,
+            Action::CollSave {
+                uuid: Some(uuid),
+                page,
+                ..
+            } => replace_or_insert(&tx, acct, OutboxKind::CollEdit, uuid, page, None)?,
+            Action::NoteDelete { uuid } | Action::CollDelete { uuid, .. } => {
+                let (edit, kind, body) = match action {
+                    Action::CollDelete { plural, .. } => {
+                        ("coll_edit", OutboxKind::CollDelete, plural.as_str())
+                    }
+                    _ => ("note_edit", OutboxKind::NoteDelete, ""),
+                };
                 // Edits still queued for it are moot now.
                 tx.execute(
-                    "DELETE FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = 'note_edit'
+                    "DELETE FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = ?4
                        AND target = ?3 AND state IN ('pending', 'retry_wait', 'failed')",
-                    params![acct.hub, acct.channel, uuid],
+                    params![acct.hub, acct.channel, uuid, edit],
                 )?;
-                insert(
-                    &tx,
-                    acct,
-                    &new_key(),
-                    OutboxKind::NoteDelete,
-                    uuid,
-                    "",
-                    "",
-                    None,
-                    None,
-                    "",
-                )?
+                insert(&tx, acct, &new_key(), kind, uuid, "", body, None, None, "")?
             }
         };
         tx.commit()?;
@@ -814,7 +854,7 @@ impl Store {
     pub fn drafts(&self, acct: &Account) -> Result<Vec<(String, String)>, Error> {
         let mut st = self.conn.prepare(
             "SELECT target, body FROM drafts WHERE hub = ?1 AND channel = ?2
-             AND target NOT LIKE '#%' ORDER BY updated_at DESC, target",
+             AND target NOT LIKE '%#title' ORDER BY updated_at DESC, target",
         )?;
         st.query_map(params![acct.hub, acct.channel], |r| {
             Ok((r.get(0)?, r.get(1)?))
@@ -1102,7 +1142,10 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
         | OutboxKind::TaskCreate
         | OutboxKind::NoteCreate
         | OutboxKind::NoteEdit
-        | OutboxKind::NoteDelete => {}
+        | OutboxKind::NoteDelete
+        | OutboxKind::CollCreate
+        | OutboxKind::CollEdit
+        | OutboxKind::CollDelete => {}
     }
     tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
     Ok(true)
@@ -1150,6 +1193,51 @@ mod tests {
         assert_eq!(kinds, [OutboxKind::NoteCreate, OutboxKind::NoteDelete]);
         assert!(!OutboxKind::NoteCreate.is_idempotent());
         assert!(OutboxKind::NoteEdit.is_idempotent());
+    }
+
+    #[test]
+    fn page_edits_coalesce_and_a_delete_drops_only_its_own() {
+        let mut s = store_with_post();
+        let a = acct();
+        let save = |uuid: Option<&str>, b: &str| Action::CollSave {
+            plural: "articles".into(),
+            uuid: uuid.map(Into::into),
+            page: b.into(),
+        };
+        let e = s.enqueue(&a, &save(Some("u1"), "a")).unwrap();
+        assert_eq!(s.enqueue(&a, &save(Some("u1"), "b")).unwrap(), e);
+        s.enqueue(&a, &save(None, "new")).unwrap();
+        // A note's edit with the same uuid isn't the page's.
+        s.enqueue(
+            &a,
+            &Action::NoteSave {
+                uuid: Some("u1".into()),
+                body: "n".into(),
+            },
+        )
+        .unwrap();
+        s.enqueue(
+            &a,
+            &Action::CollDelete {
+                plural: "articles".into(),
+                uuid: "u1".into(),
+            },
+        )
+        .unwrap();
+        let open = s.outbox_open(&a).unwrap();
+        let kinds: Vec<_> = open.iter().map(|r| r.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                OutboxKind::CollCreate,
+                OutboxKind::NoteEdit,
+                OutboxKind::CollDelete
+            ]
+        );
+        assert_eq!(open[0].target, "articles");
+        assert_eq!(open[2].body, "articles");
+        assert!(!OutboxKind::CollCreate.is_idempotent());
+        assert_eq!(OutboxKind::parse("coll_edit"), OutboxKind::CollEdit);
     }
 
     #[test]

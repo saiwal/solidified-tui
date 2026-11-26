@@ -302,6 +302,14 @@ pub fn widget_doc_path(name: &str, nick: &str) -> Option<String> {
         "note_tags" | "note_categories" | "note_archive" => {
             format!("/spa/stream-widgets/{}?type=notes", &name[5..])
         }
+        // The articles / cards pages (`Concerns/ItemCollection.php` getList;
+        // `pull_widget_doc` walks the pages) and their widgets.
+        "articles" | "cards" => format!("/spa/{name}/{nick}"),
+        "article_tags" | "article_categories" | "article_archive" | "card_tags"
+        | "card_categories" | "card_archive" => {
+            let (kind, w) = name.split_once('_')?;
+            format!("/spa/stream-widgets/{w}?type={kind}s&channel_nick={nick}")
+        }
         // One month of the calendar view: `cal:YYYY-MM`.
         m if m.starts_with("cal:") => {
             let (y, mo) = m[4..].split_once('-')?;
@@ -437,9 +445,40 @@ pub async fn pull_widget_doc<A: AuthProvider>(
         None => widget_doc_path(name, &acct.channel),
     }
     .ok_or_else(|| ApiError::Invalid(format!("unknown widget document {name:?}")))?;
-    let data = client.get_data(&path).await?;
+    let data = if matches!(name, "articles" | "cards") {
+        collection_pages(client, &path).await?
+    } else {
+        client.get_data(&path).await?
+    };
     store.put_doc(acct, &format!("w:{name}"), &data.to_string())?;
     Ok(())
+}
+
+/// Most articles / cards kept in a list doc: the hub pages them by the
+/// channel's `itemspage` (10 by default, 30 at most).
+const COLLECTION_MAX: usize = 100;
+
+/// All pages of an article / card list, newest first, up to `COLLECTION_MAX`.
+async fn collection_pages<A: AuthProvider>(
+    client: &Client<A>,
+    path: &str,
+) -> Result<serde_json::Value, SyncError> {
+    let mut all: Vec<serde_json::Value> = Vec::new();
+    let mut page_len = None;
+    while all.len() < COLLECTION_MAX {
+        let page = client
+            .get_data(&format!("{path}?start={}", all.len()))
+            .await?;
+        let page = page.as_array().cloned().unwrap_or_default();
+        let n = page.len();
+        all.extend(page);
+        // An empty or short page is the last one.
+        if n == 0 || page_len.is_some_and(|l| n < l) {
+            break;
+        }
+        page_len.get_or_insert(n);
+    }
+    Ok(serde_json::Value::Array(all))
 }
 
 fn json_or_null(s: &str) -> serde_json::Value {
@@ -584,6 +623,14 @@ mod tests {
             "/spa/cal/me?start=2026-12-01&end=2027-01-01"
         );
         assert_eq!(widget_doc_path("cal:2026-13", "me"), None);
+        assert_eq!(
+            widget_doc_path("card_tags", "me").unwrap(),
+            "/spa/stream-widgets/tags?type=cards&channel_nick=me"
+        );
+        assert_eq!(
+            widget_doc_path("articles", "me").unwrap(),
+            "/spa/articles/me"
+        );
         assert_eq!(widget_doc_path("cal:2026-1/x", "me"), None);
     }
 }

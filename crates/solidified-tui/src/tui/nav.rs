@@ -20,6 +20,8 @@ pub enum Module {
     /// Our own channel's wall (`/channel/:nick`).
     Channel,
     Notepad,
+    Articles,
+    Cards,
 }
 
 impl Module {
@@ -36,6 +38,8 @@ impl Module {
             Module::Calendar => "Calendar",
             Module::Channel => "Channel",
             Module::Notepad => "Notepad",
+            Module::Articles => "Articles",
+            Module::Cards => "Cards",
         }
     }
 
@@ -54,6 +58,8 @@ impl Module {
             Module::Calendar => "cal",
             Module::Channel => "channel",
             Module::Notepad => "notepad",
+            Module::Articles => "articles",
+            Module::Cards => "cards",
         }
     }
 
@@ -71,6 +77,8 @@ impl Module {
             "cal" => Module::Calendar,
             "channel" => Module::Channel,
             "notepad" => Module::Notepad,
+            "articles" => Module::Articles,
+            "cards" => Module::Cards,
             "cdav" if path.trim_start_matches('/').starts_with("cdav/calendar") => Module::Calendar,
             _ => return None,
         })

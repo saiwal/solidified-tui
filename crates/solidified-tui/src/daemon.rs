@@ -571,6 +571,9 @@ async fn deliver(
                 OutboxKind::NoteCreate => "new note",
                 OutboxKind::NoteEdit => "note change",
                 OutboxKind::NoteDelete => "note deletion",
+                OutboxKind::CollCreate => "new article or card",
+                OutboxKind::CollEdit => "article or card change",
+                OutboxKind::CollDelete => "article or card deletion",
             };
             alerts.push(Alert {
                 summary: format!("Couldn't send your {what}"),

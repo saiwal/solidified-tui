@@ -272,12 +272,49 @@ async fn send<A: AuthProvider>(
             notes_sent(store, acct, row.id)?;
         }
         OutboxKind::NoteEdit => {
-            client.item_edit(&row.target, &row.body).await?;
+            client.item_edit(&row.target, &row.body, "", "").await?;
             notes_sent(store, acct, row.id)?;
         }
         OutboxKind::NoteDelete => {
             client.item_delete(&row.target).await?;
             notes_sent(store, acct, row.id)?;
+        }
+        OutboxKind::CollCreate => {
+            let page: serde_json::Value = serde_json::from_str(&row.body)
+                .map_err(|e| ApiError::Invalid(format!("queued page: {e}")))?;
+            // After a lost response, look for one with the same title and text.
+            let landed = match row.state {
+                OutboxState::Unknown => client
+                    .get_data(&format!("/spa/{}/{}", row.target, acct.channel))
+                    .await?
+                    .as_array()
+                    .is_some_and(|l| {
+                        l.iter().any(|p| {
+                            p["title"] == page["title"]
+                                && fingerprint(p["body"].as_str().unwrap_or(""))
+                                    == fingerprint(page["body"].as_str().unwrap_or(""))
+                        })
+                    }),
+                _ => false,
+            };
+            if !landed {
+                client
+                    .collection_create(&row.target, &acct.channel, &page)
+                    .await?;
+            }
+            collection_sent(store, acct, row.id, &row.target)?;
+        }
+        OutboxKind::CollEdit => {
+            let p: serde_json::Value = serde_json::from_str(&row.body).unwrap_or_default();
+            let s = |k: &str| p[k].as_str().unwrap_or("").to_owned();
+            client
+                .item_edit(&row.target, &s("body"), &s("title"), &s("summary"))
+                .await?;
+            collection_sent(store, acct, row.id, &s("plural"))?;
+        }
+        OutboxKind::CollDelete => {
+            client.item_delete(&row.target).await?;
+            collection_sent(store, acct, row.id, &row.body)?;
         }
         OutboxKind::WidgetSlot => {
             // Applied to the hub's current layout, so edits made on the web
@@ -313,6 +350,26 @@ fn calendar_sent(store: &mut Store, acct: &Account, id: i64) -> Result<(), SyncE
 fn notes_sent(store: &mut Store, acct: &Account, id: i64) -> Result<(), SyncError> {
     store.finish_simple(id)?;
     store.forget_docs(acct, "w:note")?;
+    Ok(())
+}
+
+/// An article or card write went out: that page's cached list and widgets
+/// (`w:articles`, `w:article_tags`…) are stale.
+fn collection_sent(
+    store: &mut Store,
+    acct: &Account,
+    id: i64,
+    plural: &str,
+) -> Result<(), SyncError> {
+    store.finish_simple(id)?;
+    match plural {
+        "articles" => store.forget_docs(acct, "w:article")?,
+        "cards" => store.forget_docs(acct, "w:card")?,
+        _ => {
+            store.forget_docs(acct, "w:article")?;
+            store.forget_docs(acct, "w:card")?;
+        }
+    }
     Ok(())
 }
 

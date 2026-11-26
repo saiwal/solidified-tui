@@ -487,7 +487,7 @@ pub(super) fn key_hint(app: &App) -> String {
             ),
             WinKind::Compose { target, .. } => format!(
                 " Ctrl+S send  Esc close (keeps a draft){}  Ctrl+P preview  Ctrl+T modal/dock/page  Ctrl+↓ minimise",
-                if target.is_none() {
+                if super::windows::titled(target) {
                     "  Tab title/body"
                 } else {
                     ""
@@ -556,6 +556,10 @@ fn main_hint(app: &App) -> String {
         }
         Mode::Notepad { .. } => {
             " j/k note  n new  Enter/e edit  d delete  s sync  Esc back (or show all)  q quit".into()
+        }
+        Mode::Collection { .. } => {
+            " j/k select  J/K scroll  n new  Enter/e edit  d delete  s sync  Esc back (or show all)  q quit"
+                .into()
         }
         Mode::Chat { .. } => " Enter open room  j/k move  Esc back".into(),
         Mode::ChatRoom { .. } => " Enter send  PgUp/PgDn scroll  Esc rooms".into(),
@@ -1358,6 +1362,11 @@ fn draw_compose(f: &mut Frame, app: &mut App, area: Rect, wi: usize, focused: bo
     let heading = match target {
         Some((slot, _)) if super::notepad::of_slot(slot) == Some("") => "New note (BBCode)".into(),
         Some((slot, _)) if super::notepad::of_slot(slot).is_some() => "Edit note (BBCode)".into(),
+        Some((slot, _)) if super::collection::of_slot(slot).is_some() => {
+            let (c, uuid) = super::collection::of_slot(slot).expect("guarded");
+            let verb = if uuid.is_empty() { "New" } else { "Edit" };
+            format!("{verb} {} (BBCode)", c.one())
+        }
         Some((_, who)) => format!("Reply to {who}"),
         None => "New post (BBCode)".into(),
     };
@@ -1377,7 +1386,7 @@ fn draw_compose(f: &mut Frame, app: &mut App, area: Rect, wi: usize, focused: bo
     };
 
     let mut rest = inner;
-    if target.is_none() {
+    if super::windows::titled(target) {
         let [trow, sep, b] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
@@ -1799,6 +1808,16 @@ fn outbox_what(r: &solidified_store::OutboxRow) -> String {
         }
         OutboxKind::NoteCreate | OutboxKind::NoteEdit => format!("note: {}", plain_text(&r.body)),
         OutboxKind::NoteDelete => "delete a note".into(),
+        OutboxKind::CollCreate | OutboxKind::CollEdit => {
+            let p: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+            let what = match r.target.as_str() {
+                "articles" => "new article",
+                "cards" => "new card",
+                _ => "edit",
+            };
+            format!("{what}: {}", p["title"].as_str().unwrap_or(""))
+        }
+        OutboxKind::CollDelete => "delete an article or card".into(),
     }
 }
 
@@ -1921,6 +1940,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App, main: Rect) {
         Mode::Feed | Mode::Hq => {}
         Mode::Calendar(_) => super::calendar::draw(f, app, main),
         Mode::Notepad { .. } => super::notepad::draw(f, app, main),
+        Mode::Collection { .. } => super::collection::draw(f, app, main),
         Mode::Connections { .. } => draw_connections(f, app, main),
         Mode::Chat { .. } => draw_chat_rooms(f, app, main),
         Mode::ChatRoom { .. } => draw_chat_room(f, app, main),

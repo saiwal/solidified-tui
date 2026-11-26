@@ -259,6 +259,9 @@ pub fn kind(id: &str) -> Kind {
         "notepad.tags" => Kind::Tags,
         "notepad.categories" => Kind::Categories,
         "notepad.archive" => Kind::Archive,
+        "articles.tags" | "cards.tags" => Kind::Tags,
+        "articles.categories" | "cards.categories" => Kind::Categories,
+        "articles.archive" => Kind::Archive,
         // The wall in any of the web's layouts: the page's own feed here.
         id if id.starts_with("channel.feed") => Kind::Content,
         "blocks.links" => Kind::Links,
@@ -349,6 +352,9 @@ pub fn doc_name(p: &Placed) -> Option<String> {
         }
         // The notepad's own tags, notebooks and archive (`?type=notes`).
         k if p.def.id.starts_with("notepad.") => doc(k).map(|d| format!("note_{d}")),
+        // The articles' / cards' own (`?type=articles|cards`).
+        k if p.def.id.starts_with("articles.") => doc(k).map(|d| format!("article_{d}")),
+        k if p.def.id.starts_with("cards.") => doc(k).map(|d| format!("card_{d}")),
         k => doc(k).map(str::to_owned),
     }
 }

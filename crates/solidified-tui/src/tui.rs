@@ -2,6 +2,7 @@
 //! (handoff §2.4). The daemon does the sending and tells us when data changed.
 
 mod calendar;
+mod collection;
 mod draw;
 mod editor;
 mod nav;
@@ -161,6 +162,12 @@ enum Mode {
     /// Selected note (index into `notepad::notes`).
     Notepad {
         sel: usize,
+    },
+    /// The articles or cards page: selected item, reader scroll.
+    Collection {
+        coll: collection::Coll,
+        sel: usize,
+        scroll: u16,
     },
 }
 
@@ -538,6 +545,7 @@ impl App {
         let month = match &self.mode {
             Mode::Calendar(c) => Some(c.doc()),
             Mode::Notepad { .. } => Some("notes".into()),
+            Mode::Collection { coll, .. } => Some(coll.plural().into()),
             _ => None,
         };
         let mut docs = Vec::new();
@@ -798,6 +806,13 @@ impl App {
                 self.mode = Mode::Notepad { sel: 0 };
                 self.focus = Focus::Main;
             }
+            Act::Search(q) if matches!(self.mode, Mode::Collection { .. }) => {
+                self.search = Some(q);
+                if let Mode::Collection { sel, scroll, .. } = &mut self.mode {
+                    (*sel, *scroll) = (0, 0);
+                }
+                self.focus = Focus::Main;
+            }
             Act::Search(q) => {
                 if !matches!(self.mode, Mode::Feed) {
                     self.open_module(Module::Network)?;
@@ -874,6 +889,11 @@ impl App {
             Mode::Hq => Module::Hq,
             Mode::Calendar(_) => Module::Calendar,
             Mode::Notepad { .. } => Module::Notepad,
+            Mode::Collection {
+                coll: collection::Coll::Articles,
+                ..
+            } => Module::Articles,
+            Mode::Collection { .. } => Module::Cards,
             Mode::Notifications { .. } => Module::Notifications,
             Mode::Outbox { .. } => Module::Outbox,
             Mode::Chat { .. } | Mode::ChatRoom { .. } => Module::Chat,
@@ -940,6 +960,21 @@ impl App {
                 if !matches!(self.mode, Mode::Notepad { .. }) {
                     self.search = None;
                     self.mode = Mode::Notepad { sel: 0 };
+                }
+            }
+            Module::Articles | Module::Cards => {
+                let coll = if m == Module::Articles {
+                    collection::Coll::Articles
+                } else {
+                    collection::Coll::Cards
+                };
+                if !matches!(self.mode, Mode::Collection { coll: c, .. } if c == coll) {
+                    self.search = None;
+                    self.mode = Mode::Collection {
+                        coll,
+                        sel: 0,
+                        scroll: 0,
+                    };
                 }
             }
         }
@@ -1477,6 +1512,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
         }
         Mode::Calendar(_) => return app.calendar_key(key),
         Mode::Notepad { .. } => return app.notepad_key(key),
+        Mode::Collection { .. } => return app.collection_key(key),
         Mode::Feed => {
             app.notice = None;
             if let Some(ed) = &mut app.search_input {

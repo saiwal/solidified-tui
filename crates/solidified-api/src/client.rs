@@ -469,13 +469,39 @@ impl<A: AuthProvider> Client<A> {
             .map(drop)
     }
 
-    /// `POST /spa/item/:uuid/edit` with a new body (`Handlers/Item.php`
-    /// editItem). Leaving out `category` keeps the item's categories, as the
-    /// web's note editor relies on. Idempotent.
-    pub async fn item_edit(&self, uuid: &str, body: &str) -> Result<(), ApiError> {
-        let b = json!({"body": body, "title": "", "summary": "", "mimetype": "text/bbcode"});
+    /// `POST /spa/item/:uuid/edit` with a new body, title and summary
+    /// (`Handlers/Item.php` editItem, which serves notes, articles and cards
+    /// alike). It keeps the item's ACL, categories (`category` left out),
+    /// slug, series/deck and language. Idempotent.
+    pub async fn item_edit(
+        &self,
+        uuid: &str,
+        body: &str,
+        title: &str,
+        summary: &str,
+    ) -> Result<(), ApiError> {
+        let b =
+            json!({"body": body, "title": title, "summary": summary, "mimetype": "text/bbcode"});
         let path = format!("/spa/item/{}/edit", item_id(uuid)?);
         self.request(Method::POST, &path, Some(&b)).await.map(drop)
+    }
+
+    /// `POST /spa/{articles|cards}/:nick` without `post_id`: a new article or
+    /// card (`Handlers/Articles.php`, `Cards.php` post). `page` is the request
+    /// body as the web's composers build it. Not idempotent.
+    pub async fn collection_create(
+        &self,
+        plural: &str,
+        nick: &str,
+        page: &Value,
+    ) -> Result<(), ApiError> {
+        if !matches!(plural, "articles" | "cards") {
+            return Err(ApiError::Invalid(format!("not a collection: {plural:?}")));
+        }
+        let path = format!("/spa/{plural}/{}", nick_seg(nick)?);
+        self.request(Method::POST, &path, Some(page))
+            .await
+            .map(drop)
     }
 
     /// `POST /spa/item/:uuid/delete`. Already gone counts as done (the hub

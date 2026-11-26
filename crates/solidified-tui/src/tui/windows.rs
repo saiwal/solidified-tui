@@ -103,6 +103,17 @@ impl Win {
                 ..
             } if super::notepad::of_slot(slot).is_some() => "Note".into(),
             WinKind::Compose {
+                target: Some((slot, _)),
+                ..
+            } if super::collection::of_slot(slot).is_some() => {
+                let (c, uuid) = super::collection::of_slot(slot).expect("guarded");
+                format!(
+                    "{} {}",
+                    if uuid.is_empty() { "New" } else { "Edit" },
+                    c.one()
+                )
+            }
+            WinKind::Compose {
                 target: Some((_, who)),
                 ..
             } => format!("Reply to {who}"),
@@ -156,6 +167,8 @@ pub enum MenuAct {
     DeleteEvent(i64, String),
     ConfirmDeleteEvent(i64),
     ConfirmDeleteNote(String),
+    /// Plural ("articles" | "cards"), uuid.
+    ConfirmDeletePage(String, String),
 }
 
 /// The ⋯ menu of a post or comment (the web's "more actions" plus the action bar).
@@ -316,11 +329,11 @@ impl App {
         }
         let mut body = editor::Editor::new(&self.store.draft(&a, &slot)?.unwrap_or_default());
         body.doc_end();
-        let title = match target {
-            None => {
-                editor::Editor::single_line(&self.store.draft(&a, TITLE_DRAFT)?.unwrap_or_default())
-            }
-            Some(_) => editor::Editor::single_line(""),
+        let title = if titled(&target) {
+            let key = format!("{slot}{TITLE_DRAFT}");
+            editor::Editor::single_line(&self.store.draft(&a, &key)?.unwrap_or_default())
+        } else {
+            editor::Editor::single_line("")
         };
         self.push_win(
             WinKind::Compose {
@@ -355,8 +368,9 @@ impl App {
         {
             let slot = target.as_ref().map(|t| t.0.clone()).unwrap_or_default();
             self.store.save_draft(&a, &slot, &body.text())?;
-            if slot.is_empty() {
-                self.store.save_draft(&a, TITLE_DRAFT, &title.text())?;
+            if titled(target) {
+                self.store
+                    .save_draft(&a, &format!("{slot}{TITLE_DRAFT}"), &title.text())?;
             }
             *unsaved = 0;
         }
@@ -518,6 +532,23 @@ impl App {
                         },
                         slot,
                     ),
+                    Some((slot, _)) if super::collection::of_slot(&slot).is_some() => {
+                        let (c, uuid) = super::collection::of_slot(&slot).expect("guarded");
+                        let t = title.text().trim().to_owned();
+                        let page = if uuid.is_empty() {
+                            super::collection::create_body(self, c, &t, &text)
+                        } else {
+                            super::collection::edit_body(self, c, uuid, &t, &text)
+                        };
+                        (
+                            Action::CollSave {
+                                plural: c.plural().into(),
+                                uuid: (!uuid.is_empty()).then(|| uuid.to_owned()),
+                                page,
+                            },
+                            slot,
+                        )
+                    }
                     Some((parent, _)) => (
                         Action::Comment {
                             parent: parent.clone(),
@@ -535,9 +566,8 @@ impl App {
                 };
                 if let Some(a) = self.acct().cloned() {
                     self.store.save_draft(&a, &draft, "")?;
-                    if draft.is_empty() {
-                        self.store.save_draft(&a, TITLE_DRAFT, "")?;
-                    }
+                    self.store
+                        .save_draft(&a, &format!("{draft}{TITLE_DRAFT}"), "")?;
                 }
                 self.notice = None;
                 self.close_win(i);
@@ -553,7 +583,7 @@ impl App {
                 self.close_win(i);
             }
             KeyCode::Char('p') if ctrl => *preview = !*preview,
-            KeyCode::Tab | KeyCode::BackTab if target.is_none() => *title_focus = !*title_focus,
+            KeyCode::Tab | KeyCode::BackTab if titled(target) => *title_focus = !*title_focus,
             KeyCode::Enter if *title_focus => *title_focus = false,
             _ => {
                 edit_key(if *title_focus { title } else { body }, key);
@@ -762,9 +792,19 @@ impl App {
             }
             MenuAct::ConfirmDeleteEvent(id) => self.delete_event(id)?,
             MenuAct::ConfirmDeleteNote(uuid) => self.delete_note(uuid)?,
+            MenuAct::ConfirmDeletePage(plural, uuid) => {
+                self.enqueue(Action::CollDelete { plural, uuid })?
+            }
         }
         Ok(())
     }
+}
+
+/// Composers with a title field: new posts, articles and cards.
+pub fn titled(target: &Option<(String, String)>) -> bool {
+    target
+        .as_ref()
+        .is_none_or(|t| super::collection::of_slot(&t.0).is_some())
 }
 
 #[cfg(test)]
