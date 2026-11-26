@@ -1,0 +1,269 @@
+//! The left nav column, mirroring the web's (`spa-core/src/lib/useNav.ts`,
+//! owner view): pinned apps as Favorites, then the installed featured apps
+//! grouped by category (`layout/app-categories.ts`). Entries the TUI has a view
+//! for open it; the rest open on the web.
+
+use serde_json::Value;
+
+/// The views the TUI has.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Module {
+    Network,
+    Direct,
+    Notifications,
+    Chat,
+    Connections,
+    Files,
+    Outbox,
+    Hq,
+    Calendar,
+    /// Our own channel's wall (`/channel/:nick`).
+    Channel,
+    Notepad,
+}
+
+impl Module {
+    pub fn label(self) -> &'static str {
+        match self {
+            Module::Network => "Network",
+            Module::Direct => "Messenger",
+            Module::Notifications => "Notifications",
+            Module::Chat => "Chat",
+            Module::Connections => "Connections",
+            Module::Files => "Files",
+            Module::Outbox => "Outbox",
+            Module::Hq => "HQ",
+            Module::Calendar => "Calendar",
+            Module::Channel => "Channel",
+            Module::Notepad => "Notepad",
+        }
+    }
+
+    /// The web module id, which keys its widget layout. Connections is the
+    /// web's /connections page, served by the directory module.
+    pub fn web_id(self) -> &'static str {
+        match self {
+            Module::Network => "network",
+            Module::Direct => "messenger",
+            Module::Notifications => "notify",
+            Module::Chat => "chat",
+            Module::Connections => "directory",
+            Module::Files => "cloud",
+            Module::Outbox => "outbox",
+            Module::Hq => "hq",
+            Module::Calendar => "cal",
+            Module::Channel => "channel",
+            Module::Notepad => "notepad",
+        }
+    }
+
+    /// Which view a hub path opens (first path segment).
+    fn for_path(path: &str) -> Option<Module> {
+        Some(match root(path) {
+            "network" => Module::Network,
+            "messenger" | "inbox" => Module::Direct,
+            "notifications" | "notify" => Module::Notifications,
+            "chat" => Module::Chat,
+            "connections" => Module::Connections,
+            "cloud" => Module::Files,
+            "outbox" => Module::Outbox,
+            "hq" => Module::Hq,
+            "cal" => Module::Calendar,
+            "channel" => Module::Channel,
+            "notepad" => Module::Notepad,
+            "cdav" if path.trim_start_matches('/').starts_with("cdav/calendar") => Module::Calendar,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Target {
+    Module(Module),
+    Web(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub label: String,
+    pub target: Target,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub title: &'static str,
+    pub entries: Vec<Entry>,
+}
+
+fn root(path: &str) -> &str {
+    path.trim_start_matches('/')
+        .split(['/', '?'])
+        .next()
+        .unwrap_or("")
+}
+
+/// `https://hub/cdav/calendar, https://hub/settings/calendar` → `/cdav/calendar`.
+fn app_path(url: &str) -> String {
+    let first = url.split(',').next().unwrap_or("").trim();
+    match first.find("://") {
+        Some(i) => first[i + 3..]
+            .find('/')
+            .map_or("/".into(), |j| first[i + 3 + j..].to_owned()),
+        None => first.to_owned(),
+    }
+}
+
+/// `app-categories.ts` BY_MODULE, keyed by path.
+fn category(path: &str) -> usize {
+    const SOCIAL: usize = 0;
+    const PRODUCTIVITY: usize = 1;
+    const ENTERTAINMENT: usize = 2;
+    const SYSTEM: usize = 3;
+    if path.starts_with("/cdav/addressbook") {
+        return SOCIAL;
+    }
+    match root(path) {
+        "channel" | "network" | "pubstream" | "directory" | "viewconnections" | "connections"
+        | "messenger" | "chat" | "hq" | "inbox" | "notify" | "notifications" | "openstreetmap" => {
+            SOCIAL
+        }
+        "articles" | "cards" | "cal" | "cdav" | "cloud" | "bookmarks" | "webpages" | "wiki"
+        | "notepad" | "graph" | "cart" | "blocks" | "photos" => PRODUCTIVITY,
+        "games" | "jellyfin" => ENTERTAINMENT,
+        _ => SYSTEM,
+    }
+}
+
+const TITLES: [&str; 4] = ["Social", "Productivity", "Entertainment", "System"];
+
+/// TUI views always listed, even when the hub nav has no app for them
+/// (Messenger, Notifications and Notepad are SPA-only modules on the web too:
+/// `useNav.ts` lists those with `hidden: false` for the owner).
+const ALWAYS: [(Module, &str); 7] = [
+    (Module::Network, "/network"),
+    (Module::Notepad, "/notepad"),
+    (Module::Channel, "/channel"),
+    (Module::Direct, "/messenger"),
+    (Module::Notifications, "/notifications"),
+    (Module::Chat, "/chat"),
+    (Module::Outbox, "/outbox"),
+];
+
+fn entry(label: &str, path: &str, url: &str) -> Entry {
+    Entry {
+        label: label.to_owned(),
+        target: match Module::for_path(path) {
+            Some(m) => Target::Module(m),
+            None => Target::Web(url.to_owned()),
+        },
+    }
+}
+
+/// Builds the nav from the cached `/spa/nav` document (`None`: never synced).
+pub fn build(doc: Option<&Value>, hub: &str) -> Vec<Group> {
+    let apps = |k: &str| -> Vec<Value> {
+        doc.and_then(|d| d[k].as_array())
+            .cloned()
+            .unwrap_or_default()
+    };
+    let installed_apps = apps("installed_apps");
+    let installed: Vec<&str> = installed_apps.iter().filter_map(Value::as_str).collect();
+    let mut seen: Vec<String> = Vec::new();
+    let mut favorites = Vec::new();
+    for a in &apps("pinned") {
+        let url = a["url"].as_str().unwrap_or("");
+        let path = app_path(url);
+        let label = a["label"].as_str().unwrap_or(&path).to_owned();
+        favorites.push(entry(&label, &path, url.split(',').next().unwrap_or("")));
+        seen.push(path);
+    }
+    for p in apps("pinned_paths").iter().filter_map(Value::as_str) {
+        let label = Module::for_path(p).map_or(p.to_owned(), |m| m.label().to_owned());
+        favorites.push(entry(&label, p, &format!("{hub}{p}")));
+        seen.push(p.to_owned());
+    }
+
+    let mut groups: Vec<Vec<Entry>> = vec![Vec::new(); TITLES.len()];
+    for a in &apps("featured") {
+        let url = a["url"].as_str().unwrap_or("");
+        if !installed.is_empty() && !installed.contains(&url) {
+            continue;
+        }
+        let path = app_path(url);
+        if seen.contains(&path) {
+            continue;
+        }
+        let label = a["label"].as_str().unwrap_or(&path);
+        groups[category(&path)].push(entry(label, &path, url.split(',').next().unwrap_or("")));
+        seen.push(path);
+    }
+    for (m, path) in ALWAYS {
+        let listed = |e: &Entry| e.target == Target::Module(m);
+        if !favorites.iter().any(listed) && !groups.iter().flatten().any(listed) {
+            groups[category(path)].push(entry(m.label(), path, ""));
+        }
+    }
+
+    let mut out = Vec::new();
+    if !favorites.is_empty() {
+        out.push(Group {
+            title: "Favorites",
+            entries: favorites,
+        });
+    }
+    for (title, mut entries) in TITLES.into_iter().zip(groups) {
+        entries.sort_by_key(|e| e.label.to_lowercase());
+        if !entries.is_empty() {
+            out.push(Group { title, entries });
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(g: &Group) -> Vec<&str> {
+        g.entries.iter().map(|e| e.label.as_str()).collect()
+    }
+
+    #[test]
+    fn mirrors_the_hub_nav() {
+        let raw = include_str!("../../../../fixtures/api/nav.json");
+        let doc: Value = serde_json::from_str(raw).unwrap();
+        let nav = build(Some(&doc["data"]), "https://hz-ddev.ddev.site");
+        let titles: Vec<_> = nav.iter().map(|g| g.title).collect();
+        assert_eq!(titles, ["Favorites", "Social", "Productivity", "System"]);
+        assert_eq!(labels(&nav[0]), ["HQ"]);
+        assert_eq!(nav[0].entries[0].target, Target::Module(Module::Hq));
+        assert_eq!(
+            labels(&nav[1]),
+            [
+                "Channel",
+                "Chat",
+                "Connections",
+                "Directory",
+                "Messenger",
+                "Network",
+                "Notifications"
+            ]
+        );
+        assert_eq!(nav[1].entries[0].target, Target::Module(Module::Channel));
+        let files = nav[2].entries.iter().find(|e| e.label == "Files").unwrap();
+        assert_eq!(files.target, Target::Module(Module::Files));
+        assert_eq!(labels(&nav[3]), ["Help", "Outbox"]);
+        assert_eq!(nav[3].entries[1].target, Target::Module(Module::Outbox));
+    }
+
+    #[test]
+    fn unsynced_nav_still_lists_the_tui_views() {
+        let nav = build(None, "https://hub");
+        let n: usize = nav.iter().map(|g| g.entries.len()).sum();
+        assert_eq!(n, ALWAYS.len());
+        assert_eq!(
+            app_path("https://h/cloud/x, https://h/settings"),
+            "/cloud/x"
+        );
+    }
+}

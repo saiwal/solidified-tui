@@ -106,7 +106,7 @@ async fn full_sync_scenarios_against_a_real_hub() {
     );
     dav.delete(REMOTE, true).await.unwrap();
 
-    let tmp = std::env::temp_dir().join(format!("utsukta-live-sync-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("solidified-tui-live-sync-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     let local = tmp.join("local");
     std::fs::create_dir_all(local.join("sub")).unwrap();

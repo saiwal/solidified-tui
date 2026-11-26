@@ -2,7 +2,7 @@
 
 Covers content sync (pull + outbox) and file sync (WebDAV). Process model and tables: `ARCHITECTURE.md`. Server facts: `API-ASSUMPTIONS.md` (§ refs below). Workarounds exist because of `SERVER-GAPS.md` G2, G3, G10; each section says what changes when those land.
 
-All sync code runs in the daemon (or in-process for `utsukta sync` / TUI "sync now" when the daemon is down). Only one sync engine runs per account at a time: the daemon lock (ARCHITECTURE §1) also serializes the in-process fallback.
+All sync code runs in the daemon (or in-process for `solidified-tui sync` / TUI "sync now" when the daemon is down). Only one sync engine runs per account at a time: the daemon lock (ARCHITECTURE §1) also serializes the in-process fallback.
 
 ---
 
@@ -85,7 +85,7 @@ Transport (ARCHITECTURE §6) decides *when*; this decides *what*.
 1. Poll `/spa/notifications` (30 s while a TUI is subscribed, 2 min otherwise, backoff to 5 min on errors) and act only when the `(notify_id, seen)` list changed. Also fetched in every pull cycle, so `sync_now` refreshes it. **Not** `/sse_bs`: its GET clears the browser's pending toasts (API-ASSUMPTIONS §8).
 2. Upsert rows by `notify_id`. For each unseen row whose key is not in `notified`, queue a desktop alert and insert into `notified` in the same transaction, so restarts never re-alert.
 3. Coalesce: more than 3 new alerts in one pass → one summary alert ("7 new notifications").
-4. Apply the switches (`hub`, `outbox_failures`; the hub sends no finer type, SERVER-GAPS G5), `desktop`, and quiet hours (local time, may wrap midnight) before showing; suppressed alerts still go into `notified`. Config: `config.toml` `[notifications]`, documented in `crates/utsukta/src/config.rs`.
+4. Apply the switches (`hub`, `outbox_failures`; the hub sends no finer type, SERVER-GAPS G5), `desktop`, and quiet hours (local time, may wrap midnight) before showing; suppressed alerts still go into `notified`. Config: `config.toml` `[notifications]`, documented in `crates/solidified-tui/src/config.rs`.
 5. Sources outside the hub feed the same path with synthetic keys: `conflict:<path>:<date>`, `outbox_failed:<id>`, `delete_guard:<pass id>`.
 6. `when` is hub-local time (API-ASSUMPTIONS §9); stored as given and shown as relative time.
 
@@ -169,12 +169,12 @@ Rows in `conflict`, `error` (until `retry_at`) and `unsyncable` (until the local
 - **Local case collision:** two local paths with the same `key` → the first (by byte order) syncs, the others are `unsyncable` ("differs only by case from …") and reported. Same for a remote listing that somehow returns two names with one key (pre-existing NFD/NFC duplicates): the one matching the base wins, the other is reported and left alone.
 - **Downloading to Windows/macOS:** names that are invalid on the local OS (Windows reserved names like `CON.txt`, which the server accepts, characters `<>:"|?*`, trailing dot/space, components over 255 bytes, full paths over the platform limit) are `unsyncable` locally and reported. No silent renaming, because a renamed file would round-trip back as a new upload.
 - **Dotfiles:** uploads may get a 403 from the web server (ddev's nginx denies `/\.`). A 403 on a dot-name → `unsyncable` until the local file changes, reported once.
-- **Ignored, never synced:** `.utsukta-part-*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `~$*`, `*.tmp`, `*.swp`, `.utsuktaignore` patterns (gitignore syntax, read from the root and subfolders). Symlinks are skipped and reported once.
+- **Ignored, never synced:** `.solidified-part-*`, `.DS_Store`, `Thumbs.db`, `desktop.ini`, `~$*`, `*.tmp`, `*.swp`, `.solidifiedignore` patterns (gitignore syntax, read from the root and subfolders). Symlinks are skipped and reported once.
 
 ## B6. Transfers
 
 **Download** (#3, #4, #6, #11, #12):
-1. `GET` into `<dir>/.utsukta-part-<remote_id>` in the destination directory; record `partial`.
+1. `GET` into `<dir>/.solidified-part-<remote_id>` in the destination directory; record `partial`.
 2. Resume: if `partial` exists, PROPFIND Depth 0 first; same `(size, mtime, id)` as recorded → `Range: bytes=<part len>-`; otherwise delete the part file and restart. **Never `If-Range`** — the ETag doesn't change with content.
 3. Check the received length equals `getcontentlength`; fsync; for #4/#12 hash and compare before deciding; then rename over the target (on Windows: `ReplaceFileW` semantics via `std::fs::rename`). If the target changed locally while downloading (stat differs from the plan), abort and re-plan that key.
 4. Base = the new local stat + hash, and the remote values seen in step 2/the listing.
@@ -196,7 +196,7 @@ Remote keeps the original path. The local version is renamed to `name (conflict 
 
 - **Local deletes (#7)** move the file into `<data_dir>/trash/<hub>/<channel>/<YYYY-MM-DD>/<relative path>` (rename if same filesystem, else copy + fsync + remove). Kept for 30 days (config), then pruned by the daemon.
 - **Remote deletes (#5)** use `DELETE`, which is permanent on Hubzilla. The data is already gone locally by the user's own action, so this matches intent; the guard covers accidents.
-- **Guard:** after planning, count #5 + #7 actions (files and dirs). If `count > 50` or (`count > 20 %` of tracked rows and `count > 5`), the pass runs all other actions and **holds** the deletes: an event and notification `delete_guard:<pass>` with the count and a sample of paths. Held deletes run only after confirmation (`utsukta files confirm-deletes <root>` or the Files view), and are re-planned at that time, not replayed.
+- **Guard:** after planning, count #5 + #7 actions (files and dirs). If `count > 50` or (`count > 20 %` of tracked rows and `count > 5`), the pass runs all other actions and **holds** the deletes: an event and notification `delete_guard:<pass>` with the count and a sample of paths. Held deletes run only after confirmation (`solidified-tui files confirm-deletes <root>` or the Files view), and are re-planned at that time, not replayed.
 - Thresholds are per root and configurable.
 
 ## B9. Failures
@@ -213,10 +213,10 @@ Remote keeps the original path. The local version is renamed to `name (conflict 
 
 - **On-demand mode:** `state = placeholder` rows hold remote metadata with no local file; opening/pinning hydrates via the normal download path. The schema allows it; no UI or OS placeholder integration yet.
 - Local rename detection (B3). Also **remote** rename detection by `remote_id`: not built; a rename on the hub syncs as trash-old + download-new (no data lost, one extra transfer).
-- Local file watcher (`notify`): passes run on the daemon's pull timer (60 s with a TUI open, 10 min idle) and on `s`/`utsukta files sync`; no hourly/fsevent split yet.
+- Local file watcher (`notify`): passes run on the daemon's pull timer (60 s with a TUI open, 10 min idle) and on `s`/`solidified-tui files sync`; no hourly/fsevent split yet.
 - Download resume across passes (B6 step 2): a failed download restarts next pass; `Dav::get_to` already supports ranges.
-- `.utsuktaignore`: only the built-in ignores (B5) apply.
-- Desktop alerts for conflicts and held deletes (A4.5): shown in `utsukta files` and the TUI Files view, not as notifications yet.
+- `.solidifiedignore`: only the built-in ignores (B5) apply.
+- Desktop alerts for conflicts and held deletes (A4.5): shown in `solidified-tui files` and the TUI Files view, not as notifications yet.
 - Bandwidth throttle and parallel transfers (B6): transfers are sequential.
 - Server-assisted change detection (G10): when a hub advertises content ETags and collection ctags, `R` switches to ETag comparison, the preflight becomes `If-Match`, and unchanged subtrees can be skipped by ctag.
 

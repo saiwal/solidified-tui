@@ -2,7 +2,8 @@
 //! socket, every message carrying `"v": 1`.
 //!
 //! Requests:  `{"v":1,"id":N,"op":"ping"|"status"|"sync_now"|"flush"|"subscribe_events"}`;
-//! also `fetch_thread {uuid}`, `confirm_deletes`, `chat_watch {hub, channel, room?}` (`{}` closes chat).
+//! also `fetch_thread {uuid}`, `confirm_deletes`, `chat_watch {hub, channel, room?}` (`{}` closes chat),
+//! `fetch_docs {hub, channel, docs: [names]}` (widget data, see `solidified_sync::widget_doc_path`).
 //! Responses: `{"v":1,"id":N,"ok":true,"data":…}` or `{"v":1,"id":N,"ok":false,"error":"…"}`
 //! Events (after `subscribe_events`): `{"v":1,"event":"changed"|"status",…}`
 //!
@@ -25,7 +26,7 @@ pub fn socket_path(data_dir: &Path) -> PathBuf {
         Some(rt) => {
             let mut h = DefaultHasher::new();
             data_dir.hash(&mut h);
-            PathBuf::from(rt).join(format!("utsukta-{:016x}.sock", h.finish()))
+            PathBuf::from(rt).join(format!("solidified-tui-{:016x}.sock", h.finish()))
         }
         None => data_dir.join("daemon.sock"),
     }

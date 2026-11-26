@@ -17,11 +17,11 @@ Priority: **P1** blocks a target design goal; **P2** costs correctness or effici
 2. Skip `Csrf::validate()` when the request was bearer-authenticated. CSRF protects ambient cookies; a bearer header is not ambient.
 3. Core (`OAuth2Server.php`): add `OAuth2\GrantType\RefreshToken`; set `enforce_pkce` / accept `code_challenge` (supported by bshaffer ≥1.11) so a public client without a secret can use the loopback flow.
 4. Scopes: at least `read`, `write`, `files`. Check them in the `Auth::require*` helpers.
-5. Device code (RFC 8628): bshaffer has no grant for it. Lower priority — loopback + PKCE covers desktops; device code only matters on headless machines, which can also run `utsukta login` with password auth.
+5. Device code (RFC 8628): bshaffer has no grant for it. Lower priority — loopback + PKCE covers desktops; device code only matters on headless machines, which can also run `solidified-tui login` with password auth.
 
 **Client meanwhile:** `SessionAuth` provider: `GET/POST /spa/login` with `remember: true`, session cookie + credentials stored in the keyring, re-login on 401, CSRF token re-fetched on 403 "Invalid CSRF token".
 
-**Workaround found (verified on ddev, not built; deferred by the user):** an OAuth2 access token sent to any authenticated core `/api` endpoint (e.g. `GET /api/z/1.0/verify`) makes `api_login()` log the PHP session in and return a `PHPSESSID` (`core/include/api_auth.php:14-60`); that cookie works on `/spa/*` (uid set), the bearer alone doesn't. The session then lives 3 days past its last use, extended on every request (`core/Zotlabs/Web/SessionHandler.php:55-63`), so a running daemon keeps it alive. Costs: tokens last 3600 s with no refresh grant, so after >3 days offline the user approves again in the browser; no dynamic client registration (the user creates an app in the "OAuth2 Apps" app, `core/Zotlabs/Module/Oauth2.php`); the redirect URI must match exactly (bshaffer `require_exact_redirect_uri`), so the loopback port must be fixed. Plan when picked up: `utsukta login --oauth` (authorization code via browser + loopback), token → session once, store only the session cookie. A test client `utsukta-test` for the spike channel exists in the ddev DB.
+**Workaround found (verified on ddev, not built; deferred by the user):** an OAuth2 access token sent to any authenticated core `/api` endpoint (e.g. `GET /api/z/1.0/verify`) makes `api_login()` log the PHP session in and return a `PHPSESSID` (`core/include/api_auth.php:14-60`); that cookie works on `/spa/*` (uid set), the bearer alone doesn't. The session then lives 3 days past its last use, extended on every request (`core/Zotlabs/Web/SessionHandler.php:55-63`), so a running daemon keeps it alive. Costs: tokens last 3600 s with no refresh grant, so after >3 days offline the user approves again in the browser; no dynamic client registration (the user creates an app in the "OAuth2 Apps" app, `core/Zotlabs/Module/Oauth2.php`); the redirect URI must match exactly (bshaffer `require_exact_redirect_uri`), so the loopback port must be fixed. Plan when picked up: `solidified-tui login --oauth` (authorization code via browser + loopback), token → session once, store only the session cookie. A test client `utsukta-test` for the spike channel exists in the ddev DB.
 
 ---
 
@@ -54,7 +54,7 @@ Priority: **P1** blocks a target design goal; **P2** costs correctness or effici
 
 **Today:** `/spa/manifest` is the PWA manifest, no version (`Handlers/Manifest.php`). `/spa/siteinfo` returns core's version, nullable by admin config (`Siteinfo.php:77`). spa-core's package version (`0.0.1`) is not exposed.
 
-**Proposal:** `GET /spa/version` (no auth, no DB): `{"api": <int>, "spa_core": "<semver>", "features": ["changed_since", "idempotency", "bearer", …], "min_client": {"utsukta": "<semver>"}}`. Bump `api` on any breaking response change. The feature list lets clients gate on capability instead of version arithmetic.
+**Proposal:** `GET /spa/version` (no auth, no DB): `{"api": <int>, "spa_core": "<semver>", "features": ["changed_since", "idempotency", "bearer", …], "min_client": {"solidified-tui": "<semver>"}}`. Bump `api` on any breaking response change. The feature list lets clients gate on capability instead of version arithmetic.
 
 **Client meanwhile:** detect features by probing (404/405 = missing) and cache the result per hub for a day.
 
@@ -111,7 +111,7 @@ Two more found in step 4: rows carry **no type** (`ntype` isn't returned), so a 
 
 **Proposal (deployment docs / hubzilla-docker):** exempt the DAV and cloud paths, e.g. add `location ^~ /dav/ { try_files $uri /index.php?q=$uri&$args; }` (and the same for `/cloud/`) before the deny rules, so those requests always go to PHP, where Hubzilla's own permission checks apply.
 
-**Client meanwhile:** 403 → `unsyncable` with the server's reason, retried after a day, listed by `utsukta files` and the Files view; the rest of the pass continues.
+**Client meanwhile:** 403 → `unsyncable` with the server's reason, retried after a day, listed by `solidified-tui files` and the Files view; the rest of the pass continues.
 
 ---
 

@@ -887,7 +887,7 @@ pub fn decode_entities(s: &str) -> String {
 }
 
 /// Rough HTML → text for `text/html` bodies: block tags become line breaks.
-fn html_to_text(html: &str) -> String {
+pub fn html_to_text(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(i) = rest.find('<') {

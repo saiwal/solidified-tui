@@ -29,7 +29,7 @@ async fn every_method_against_a_real_hub() {
         &nick,
     );
 
-    let tmp = std::env::temp_dir().join(format!("utsukta-dav-live-{}", std::process::id()));
+    let tmp = std::env::temp_dir().join(format!("solidified-tui-dav-live-{}", std::process::id()));
     std::fs::create_dir_all(&tmp).unwrap();
     let src = tmp.join("src.bin");
     let data: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();

@@ -46,6 +46,42 @@ pub enum Action {
         room: i64,
         body: String,
     },
+    /// Set one slot of the shared widget layout: `target` is `module/slot`,
+    /// `entries` the slot's JSON array, or `null` for the registry defaults.
+    /// `layout` is the whole local layout with this applied ("" = none), kept
+    /// as the optimistic copy in `hub_docs`.
+    WidgetSlot {
+        target: String,
+        entries: String,
+        layout: String,
+    },
+    /// Create (`id` None) or replace a channel-calendar event; `event` is the
+    /// API body as JSON. Shown from the outbox until the next fetch.
+    EventSave {
+        id: Option<i64>,
+        event: String,
+    },
+    EventDelete {
+        id: i64,
+    },
+    /// A task done (or not); `task` is its ref as JSON (`{source, id}`…).
+    TaskDone {
+        task: String,
+        done: bool,
+    },
+    /// A new task; `task` is the API body as JSON (`{summary, due?}`).
+    TaskCreate {
+        task: String,
+    },
+    /// A new notepad note (`uuid` None) or a note's new body. Shown from the
+    /// outbox until the next fetch.
+    NoteSave {
+        uuid: Option<String>,
+        body: String,
+    },
+    NoteDelete {
+        uuid: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +94,15 @@ pub enum OutboxKind {
     Connect,
     Approve,
     Chat,
+    WidgetSlot,
+    EventCreate,
+    EventEdit,
+    EventDelete,
+    TaskDone,
+    TaskCreate,
+    NoteCreate,
+    NoteEdit,
+    NoteDelete,
 }
 
 impl OutboxKind {
@@ -71,6 +116,15 @@ impl OutboxKind {
             OutboxKind::Connect => "connect",
             OutboxKind::Approve => "approve",
             OutboxKind::Chat => "chat",
+            OutboxKind::WidgetSlot => "widget_slot",
+            OutboxKind::EventCreate => "event_create",
+            OutboxKind::EventEdit => "event_edit",
+            OutboxKind::EventDelete => "event_delete",
+            OutboxKind::TaskDone => "task_done",
+            OutboxKind::TaskCreate => "task_create",
+            OutboxKind::NoteCreate => "note_create",
+            OutboxKind::NoteEdit => "note_edit",
+            OutboxKind::NoteDelete => "note_delete",
         }
     }
 
@@ -83,6 +137,15 @@ impl OutboxKind {
             "connect" => OutboxKind::Connect,
             "approve" => OutboxKind::Approve,
             "chat" => OutboxKind::Chat,
+            "widget_slot" => OutboxKind::WidgetSlot,
+            "event_create" => OutboxKind::EventCreate,
+            "event_edit" => OutboxKind::EventEdit,
+            "event_delete" => OutboxKind::EventDelete,
+            "task_done" => OutboxKind::TaskDone,
+            "task_create" => OutboxKind::TaskCreate,
+            "note_create" => OutboxKind::NoteCreate,
+            "note_edit" => OutboxKind::NoteEdit,
+            "note_delete" => OutboxKind::NoteDelete,
             _ => OutboxKind::React,
         }
     }
@@ -91,7 +154,12 @@ impl OutboxKind {
     pub fn is_idempotent(self) -> bool {
         !matches!(
             self,
-            OutboxKind::Post | OutboxKind::Comment | OutboxKind::Chat
+            OutboxKind::Post
+                | OutboxKind::Comment
+                | OutboxKind::Chat
+                | OutboxKind::EventCreate
+                | OutboxKind::TaskCreate
+                | OutboxKind::NoteCreate
         )
     }
 }
@@ -203,6 +271,7 @@ impl Store {
                 upsert(&tx, acct, &row)?;
                 mark_local(&tx, acct, &local, "pending")?;
                 add_to_stream(&tx, acct, "network", &local)?;
+                add_to_stream(&tx, acct, "channel", &local)?;
                 insert(
                     &tx,
                     acct,
@@ -393,6 +462,146 @@ impl Store {
                 None,
                 "",
             )?,
+            Action::WidgetSlot {
+                target,
+                entries,
+                layout,
+            } => {
+                tx.execute(
+                    "INSERT INTO hub_docs (hub, channel, key, value) VALUES (?1, ?2, 'widget_layout', ?3)
+                     ON CONFLICT (hub, channel, key) DO UPDATE SET value = excluded.value",
+                    params![acct.hub, acct.channel, layout],
+                )?;
+                // Each flush sets the slot absolutely, so a queued edit of the
+                // same slot is simply replaced.
+                let queued: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM outbox WHERE hub = ?1 AND channel = ?2
+                           AND kind = 'widget_slot' AND target = ?3
+                           AND state IN ('pending', 'retry_wait', 'failed')
+                         ORDER BY id DESC LIMIT 1",
+                        params![acct.hub, acct.channel, target],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match queued {
+                    Some(id) => {
+                        tx.execute(
+                            "UPDATE outbox SET body = ?2, state = 'pending', attempts = 0,
+                                next_attempt_at = 0, last_error = '' WHERE id = ?1",
+                            params![id, entries],
+                        )?;
+                        id
+                    }
+                    None => insert(
+                        &tx,
+                        acct,
+                        &new_key(),
+                        OutboxKind::WidgetSlot,
+                        target,
+                        "",
+                        entries,
+                        None,
+                        None,
+                        "",
+                    )?,
+                }
+            }
+            Action::EventSave { id: None, event } => insert(
+                &tx,
+                acct,
+                &new_key(),
+                OutboxKind::EventCreate,
+                "",
+                "",
+                event,
+                None,
+                None,
+                "",
+            )?,
+            Action::EventSave {
+                id: Some(id),
+                event,
+            } => replace_or_insert(
+                &tx,
+                acct,
+                OutboxKind::EventEdit,
+                &id.to_string(),
+                event,
+                None,
+            )?,
+            Action::EventDelete { id } => {
+                let target = id.to_string();
+                // Edits still queued for it are moot now.
+                tx.execute(
+                    "DELETE FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = 'event_edit'
+                       AND target = ?3 AND state IN ('pending', 'retry_wait', 'failed')",
+                    params![acct.hub, acct.channel, target],
+                )?;
+                insert(
+                    &tx,
+                    acct,
+                    &new_key(),
+                    OutboxKind::EventDelete,
+                    &target,
+                    "",
+                    "",
+                    None,
+                    None,
+                    "",
+                )?
+            }
+            Action::TaskDone { task, done } => {
+                replace_or_insert(&tx, acct, OutboxKind::TaskDone, task, "", Some(*done))?
+            }
+            Action::TaskCreate { task } => insert(
+                &tx,
+                acct,
+                &new_key(),
+                OutboxKind::TaskCreate,
+                "",
+                "",
+                task,
+                None,
+                None,
+                "",
+            )?,
+            Action::NoteSave { uuid: None, body } => insert(
+                &tx,
+                acct,
+                &new_key(),
+                OutboxKind::NoteCreate,
+                "",
+                "",
+                body,
+                None,
+                None,
+                "",
+            )?,
+            Action::NoteSave {
+                uuid: Some(uuid),
+                body,
+            } => replace_or_insert(&tx, acct, OutboxKind::NoteEdit, uuid, body, None)?,
+            Action::NoteDelete { uuid } => {
+                // Edits still queued for it are moot now.
+                tx.execute(
+                    "DELETE FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = 'note_edit'
+                       AND target = ?3 AND state IN ('pending', 'retry_wait', 'failed')",
+                    params![acct.hub, acct.channel, uuid],
+                )?;
+                insert(
+                    &tx,
+                    acct,
+                    &new_key(),
+                    OutboxKind::NoteDelete,
+                    uuid,
+                    "",
+                    "",
+                    None,
+                    None,
+                    "",
+                )?
+            }
         };
         tx.commit()?;
         Ok(id)
@@ -489,6 +698,7 @@ impl Store {
         delete_local(&tx, acct, &local)?;
         upsert(&tx, acct, server)?;
         add_to_stream(&tx, acct, "network", &server.uuid)?;
+        add_to_stream(&tx, acct, "channel", &server.uuid)?;
         tx.execute(
             "UPDATE outbox SET target = ?2 WHERE hub = ?3 AND channel = ?4 AND target = ?1",
             params![local, server.uuid, acct.hub, acct.channel],
@@ -599,6 +809,19 @@ impl Store {
     }
 
     /// Saves (or, with blank text, deletes) a draft.
+    /// All drafts, newest first: (target, body). Target "" is a new post,
+    /// otherwise the uuid replied to; "#…" are auxiliary fields (the title).
+    pub fn drafts(&self, acct: &Account) -> Result<Vec<(String, String)>, Error> {
+        let mut st = self.conn.prepare(
+            "SELECT target, body FROM drafts WHERE hub = ?1 AND channel = ?2
+             AND target NOT LIKE '#%' ORDER BY updated_at DESC, target",
+        )?;
+        st.query_map(params![acct.hub, acct.channel], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?
+        .collect()
+    }
+
     pub fn save_draft(&self, acct: &Account, target: &str, body: &str) -> Result<(), Error> {
         if body.trim().is_empty() {
             self.conn.execute(
@@ -614,6 +837,49 @@ impl Store {
             )?;
         }
         Ok(())
+    }
+}
+
+/// Queues an absolute write, replacing one for the same target that hasn't
+/// been sent yet (each send sets the whole state, so only the last counts).
+fn replace_or_insert(
+    tx: &Transaction,
+    acct: &Account,
+    kind: OutboxKind,
+    target: &str,
+    body: &str,
+    desired: Option<bool>,
+) -> Result<i64, Error> {
+    let queued: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = ?3
+               AND target = ?4 AND state IN ('pending', 'retry_wait', 'failed')
+             ORDER BY id DESC LIMIT 1",
+            params![acct.hub, acct.channel, kind.as_str(), target],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match queued {
+        Some(id) => {
+            tx.execute(
+                "UPDATE outbox SET body = ?2, desired = ?3, state = 'pending', attempts = 0,
+                    next_attempt_at = 0, last_error = '' WHERE id = ?1",
+                params![id, body, desired],
+            )?;
+            Ok(id)
+        }
+        None => insert(
+            tx,
+            acct,
+            &new_key(),
+            kind,
+            target,
+            "",
+            body,
+            desired,
+            None,
+            "",
+        ),
     }
 }
 
@@ -827,7 +1093,16 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
         | OutboxKind::NotifyAllSeen
         | OutboxKind::Connect
         | OutboxKind::Approve
-        | OutboxKind::Chat => {}
+        | OutboxKind::Chat
+        | OutboxKind::WidgetSlot
+        | OutboxKind::EventCreate
+        | OutboxKind::EventEdit
+        | OutboxKind::EventDelete
+        | OutboxKind::TaskDone
+        | OutboxKind::TaskCreate
+        | OutboxKind::NoteCreate
+        | OutboxKind::NoteEdit
+        | OutboxKind::NoteDelete => {}
     }
     tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
     Ok(true)
@@ -852,6 +1127,91 @@ mod tests {
             title: String::new(),
             body: body.into(),
         }
+    }
+
+    #[test]
+    fn note_edits_coalesce_and_a_delete_drops_them() {
+        let mut s = store_with_post();
+        let a = acct();
+        let edit = |b: &str| Action::NoteSave {
+            uuid: Some("n1".into()),
+            body: b.into(),
+        };
+        let e = s.enqueue(&a, &edit("a")).unwrap();
+        assert_eq!(s.enqueue(&a, &edit("b")).unwrap(), e);
+        let new = Action::NoteSave {
+            uuid: None,
+            body: "fresh".into(),
+        };
+        s.enqueue(&a, &new).unwrap();
+        s.enqueue(&a, &Action::NoteDelete { uuid: "n1".into() })
+            .unwrap();
+        let kinds: Vec<_> = s.outbox_open(&a).unwrap().iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, [OutboxKind::NoteCreate, OutboxKind::NoteDelete]);
+        assert!(!OutboxKind::NoteCreate.is_idempotent());
+        assert!(OutboxKind::NoteEdit.is_idempotent());
+    }
+
+    #[test]
+    fn calendar_writes_coalesce_and_a_delete_drops_queued_edits() {
+        let mut s = store_with_post();
+        let a = acct();
+        let edit = |t: &str| Action::EventSave {
+            id: Some(5),
+            event: t.into(),
+        };
+        let e = s.enqueue(&a, &edit("{\"title\":\"a\"}")).unwrap();
+        assert_eq!(s.enqueue(&a, &edit("{\"title\":\"b\"}")).unwrap(), e);
+        s.enqueue(&a, &Action::EventDelete { id: 5 }).unwrap();
+        let open = s.outbox_open(&a).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].kind, OutboxKind::EventDelete);
+        let task = "{\"source\":\"channel\",\"id\":3}";
+        let t = s
+            .enqueue(
+                &a,
+                &Action::TaskDone {
+                    task: task.into(),
+                    done: true,
+                },
+            )
+            .unwrap();
+        let t2 = s
+            .enqueue(
+                &a,
+                &Action::TaskDone {
+                    task: task.into(),
+                    done: false,
+                },
+            )
+            .unwrap();
+        assert_eq!(t, t2);
+        let row = s
+            .outbox_open(&a)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.id == t)
+            .unwrap();
+        assert_eq!(row.desired, Some(false));
+        assert!(!OutboxKind::EventCreate.is_idempotent());
+    }
+
+    #[test]
+    fn widget_slot_edits_coalesce_and_update_the_local_layout() {
+        let mut s = store_with_post();
+        let a = acct();
+        let edit = |entries: &str, layout: &str| Action::WidgetSlot {
+            target: "network/right".into(),
+            entries: entries.into(),
+            layout: layout.into(),
+        };
+        let id = s.enqueue(&a, &edit("[\"a\"]", "L1")).unwrap();
+        assert_eq!(s.enqueue(&a, &edit("null", "L2")).unwrap(), id);
+        let open = s.outbox_open(&a).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].kind, OutboxKind::WidgetSlot);
+        assert_eq!(open[0].body, "null");
+        assert_eq!(s.doc(&a, "widget_layout").unwrap().unwrap().0, "L2");
     }
 
     #[test]
@@ -1071,5 +1431,12 @@ mod tests {
         assert_eq!(s.draft(&a, "p1").unwrap().as_deref(), Some("half a reply"));
         s.save_draft(&a, "p1", "  ").unwrap();
         assert_eq!(s.draft(&a, "p1").unwrap(), None);
+        s.save_draft(&a, "", "new post").unwrap();
+        s.save_draft(&a, "#title", "a title").unwrap();
+        assert_eq!(
+            s.drafts(&a).unwrap(),
+            [(String::new(), "new post".to_owned())],
+            "titles aren't listed on their own"
+        );
     }
 }

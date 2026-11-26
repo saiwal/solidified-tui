@@ -144,12 +144,12 @@ fn runtime() -> Result<tokio::runtime::Runtime> {
 }
 
 fn data_dir() -> Result<PathBuf> {
-    if let Some(d) = std::env::var_os("UTSUKTA_DATA_DIR") {
+    if let Some(d) = std::env::var_os("SOLIDIFIED_TUI_DATA_DIR") {
         return Ok(d.into());
     }
-    directories::ProjectDirs::from("", "", "utsukta")
+    directories::ProjectDirs::from("", "", "solidified-tui")
         .map(|p| p.data_dir().to_owned())
-        .context("cannot determine a data directory; set UTSUKTA_DATA_DIR")
+        .context("cannot determine a data directory; set SOLIDIFIED_TUI_DATA_DIR")
 }
 
 fn ensure_data_dir() -> Result<PathBuf> {
@@ -159,7 +159,7 @@ fn ensure_data_dir() -> Result<PathBuf> {
 }
 
 fn open_store() -> Result<Store> {
-    let path = ensure_data_dir()?.join("utsukta.db");
+    let path = ensure_data_dir()?.join("solidified-tui.db");
     Store::open(&path).with_context(|| format!("cannot open {}", path.display()))
 }
 
@@ -211,7 +211,7 @@ fn login(hub: Option<String>, user: Option<String>, password_stdin: bool) -> Res
     secrets::save(&acct, Kind::Password, &creds.password)?;
     open_store()?.add_account(&acct, &viewer.name)?;
     println!(
-        "Logged in as {} ({}). Run `utsukta sync` to fetch posts.",
+        "Logged in as {} ({}). Run `solidified-tui sync` to fetch posts.",
         viewer.name, viewer.addr
     );
     Ok(())
@@ -229,7 +229,7 @@ pub(crate) fn find_account(store: &Store, query: Option<&str>) -> Result<Account
         .collect();
     match matches.as_slice() {
         [a] => Ok(a.clone()),
-        [] => bail!("no matching account; see `utsukta login`"),
+        [] => bail!("no matching account; see `solidified-tui login`"),
         _ => bail!(
             "several accounts match; name one of: {}",
             matches
@@ -255,8 +255,9 @@ fn logout(query: Option<&str>) -> Result<()> {
 fn sync() -> Result<()> {
     let dir = ensure_data_dir()?;
     let Some(_lock) = try_lock(&dir)? else {
-        ipc::call(&ipc::socket_path(&dir), "sync_now")
-            .context("another utsukta process holds the data directory and isn't answering")?;
+        ipc::call(&ipc::socket_path(&dir), "sync_now").context(
+            "another solidified-tui process holds the data directory and isn't answering",
+        )?;
         println!("The daemon is running; asked it to sync now.");
         return Ok(());
     };
@@ -266,7 +267,7 @@ fn sync() -> Result<()> {
     let roots = files::configured(&cfg.files, &store, &dir)?;
     let accounts = store.accounts()?;
     if accounts.is_empty() {
-        bail!("no accounts; run `utsukta login` first");
+        bail!("no accounts; run `solidified-tui login` first");
     }
     let rt = runtime()?;
     let http = http_client()?;
@@ -341,7 +342,9 @@ fn file_passes(
         let r = rt.block_on(files::pass(store, &s.client, c, confirm, unix_now()));
         println!("{}: {}", files::label(c), r.summary());
         if r.held_deletes > 0 {
-            println!("  deletes held for safety; `utsukta files sync --confirm-deletes` runs them");
+            println!(
+                "  deletes held for safety; `solidified-tui files sync --confirm-deletes` runs them"
+            );
         }
         failed |= r.aborted.is_some() || r.errors > 0;
     }
@@ -356,8 +359,9 @@ fn files_sync(confirm: bool) -> Result<()> {
         } else {
             "sync_now"
         };
-        ipc::call(&ipc::socket_path(&dir), op)
-            .context("another utsukta process holds the data directory and isn't answering")?;
+        ipc::call(&ipc::socket_path(&dir), op).context(
+            "another solidified-tui process holds the data directory and isn't answering",
+        )?;
         println!("The daemon is running; asked it to sync the folders now.");
         return Ok(());
     };
@@ -414,7 +418,7 @@ fn post(text: Option<String>, title: String, account: Option<&str>) -> Result<()
     let http = http_client()?;
     let Some(mut s) = Session::load(&acct, &http)? else {
         println!(
-            "Queued, but {} is logged out; it is sent after `utsukta login`.",
+            "Queued, but {} is logged out; it is sent after `solidified-tui login`.",
             acct.channel
         );
         return Ok(());
@@ -453,7 +457,7 @@ fn status() -> Result<()> {
                 println!("daemon: {e}");
             }
         }
-        Err(_) => println!("daemon: not running (start it with `utsukta daemon`)"),
+        Err(_) => println!("daemon: not running (start it with `solidified-tui daemon`)"),
     }
     let store = open_store()?;
     for acct in store.accounts()? {

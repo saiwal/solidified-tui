@@ -118,10 +118,10 @@ struct LocalEntry {
 
 /// Built-in ignores (B5); never synced in either direction.
 fn ignored(name: &str) -> bool {
-    name.starts_with(".utsukta-part-")
+    name.starts_with(".solidified-part-")
         || matches!(
             name,
-            ".DS_Store" | "Thumbs.db" | "desktop.ini" | ".utsuktaignore"
+            ".DS_Store" | "Thumbs.db" | "desktop.ini" | ".solidifiedignore"
         )
         || name.starts_with("~$")
         || name.ends_with(".tmp")
@@ -956,7 +956,7 @@ fn check_local_names(rel: &str) -> Result<(), DavError> {
     Ok(())
 }
 
-/// Downloads `r` next to `target` into `.utsukta-part-<hash>`, checks the length,
+/// Downloads `r` next to `target` into `.solidified-part-<hash>`, checks the length,
 /// fsyncs, and returns the temp path (B6). The caller renames it into place.
 /// ponytail: no resume across passes; a failed download restarts next pass.
 async fn download_tmp<A: AuthProvider>(
@@ -969,7 +969,7 @@ async fn download_tmp<A: AuthProvider>(
     std::fs::create_dir_all(dir)?;
     let mut h = DefaultHasher::new();
     r.path.hash(&mut h);
-    let tmp = dir.join(format!(".utsukta-part-{:016x}", h.finish()));
+    let tmp = dir.join(format!(".solidified-part-{:016x}", h.finish()));
     let mut f = tokio::fs::File::create(&tmp).await?;
     let got = dav.get_to(&remote_path_for(root, &r.path), 0, &mut f).await;
     let got = match got {
@@ -1175,7 +1175,7 @@ mod tests {
         assert_eq!(date(1_795_367_168), "2026-11-22");
         assert_eq!(date(1_835_438_400), "2028-02-29");
         assert!(
-            ignored(".utsukta-part-abc")
+            ignored(".solidified-part-abc")
                 && ignored(".DS_Store")
                 && ignored("x.swp")
                 && !ignored("notes.txt")
@@ -1185,7 +1185,7 @@ mod tests {
 
     #[test]
     fn local_scan_reports_symlinks_and_skips_ignored() {
-        let dir = std::env::temp_dir().join(format!("utsukta-scan-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("solidified-tui-scan-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.txt"), "a").unwrap();

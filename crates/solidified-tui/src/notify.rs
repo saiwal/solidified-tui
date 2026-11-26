@@ -52,7 +52,7 @@ pub fn show(alert: &Alert) -> Result<(), String> {
         Some("org.freedesktop.Notifications"),
         "Notify",
         &(
-            "utsukta",
+            "solidified-tui",
             0u32,
             "",
             alert.summary.as_str(),
@@ -70,7 +70,7 @@ pub fn show(alert: &Alert) -> Result<(), String> {
 #[cfg(any(target_os = "macos", windows))]
 pub fn show(alert: &Alert) -> Result<(), String> {
     notify_rust::Notification::new()
-        .appname("utsukta")
+        .appname("solidified-tui")
         .summary(&alert.summary)
         .body(&alert.body)
         .show()

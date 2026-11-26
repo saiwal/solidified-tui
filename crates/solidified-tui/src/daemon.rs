@@ -1,4 +1,4 @@
-//! `utsukta daemon`: sync and outbox in the background (ARCHITECTURE §7).
+//! `solidified-tui daemon`: sync and outbox in the background (ARCHITECTURE §7).
 //!
 //! One current-thread runtime and one loop. It sleeps until the earliest of: the
 //! next pull, the next due outbox row, an IPC request, or a shutdown signal.
@@ -110,6 +110,8 @@ enum Cmd {
     ConfirmDeletes,
     /// Refresh one thread's comments now (the TUI opened it).
     FetchThread(String),
+    /// Fetch widget documents the TUI is showing (`solidified_sync::widget_doc_path`).
+    FetchDocs(Account, Vec<String>),
     /// The TUI's chat view: refresh the account's rooms and poll `room` (if
     /// any) while it stays open. `None`: chat closed.
     ChatWatch(Option<(Account, Option<i64>)>),
@@ -127,7 +129,7 @@ pub fn run(data_dir: &Path) -> Result<()> {
     let files_cfg = full.files;
     let Some(_lock) = try_lock(data_dir)? else {
         bail!(
-            "another utsukta daemon (or a running `utsukta sync`) already uses {}",
+            "another solidified-tui daemon (or a running `solidified-tui sync`) already uses {}",
             data_dir.display()
         );
     };
@@ -141,9 +143,9 @@ pub fn run(data_dir: &Path) -> Result<()> {
         .with_writer(std::sync::Mutex::new(file))
         .with_ansi(false)
         .init();
-    eprintln!("utsukta daemon running; log: {}", log.display());
+    eprintln!("solidified-tui daemon running; log: {}", log.display());
 
-    let store = Store::open(&data_dir.join("utsukta.db"))?;
+    let store = Store::open(&data_dir.join("solidified-tui.db"))?;
     let recovered = store.recover_interrupted()?;
     if recovered > 0 {
         info!(recovered, "outbox rows interrupted by a previous crash");
@@ -203,6 +205,7 @@ async fn serve(
     let mut desktop_broken = false;
     let mut confirm_deletes = false;
     let mut fetch_thread: Option<String> = None;
+    let mut fetch_docs: Option<(Account, Vec<String>)> = None;
     // The chat view's account and open room; `chat_refresh`: rooms list wanted.
     let mut chat: Option<(Account, Option<i64>)> = None;
     let mut chat_refresh = false;
@@ -241,6 +244,7 @@ async fn serve(
                     next_pull = Instant::now();
                 }
                 Some(Cmd::FetchThread(uuid)) => fetch_thread = Some(uuid),
+                Some(Cmd::FetchDocs(acct, docs)) => fetch_docs = Some((acct, docs)),
                 Some(Cmd::ChatWatch(w)) => {
                     // Leaving a room (closed, or switched): tell the hub.
                     if let Some((acct, Some(room))) = &chat
@@ -329,8 +333,55 @@ async fn serve(
                             json!({"v": 1, "event": "changed", "resource": "thread", "uuid": uuid})
                                 .to_string(),
                         );
+                        if let Some(dir) = &media_dir
+                            && crate::media::prefetch_thread(&store, &s.client, &s.acct, dir, &top)
+                                .await
+                                .fetched
+                                > 0
+                        {
+                            let _ = events.send(
+                                json!({"v": 1, "event": "changed", "resource": "media"})
+                                    .to_string(),
+                            );
+                        }
                     }
                     Err(e) => warn!(account = %s.acct.channel, "thread: {e}"),
+                }
+            }
+            continue;
+        }
+
+        // Widget data for the page the TUI shows: only that, then back to sleep.
+        if let Some((acct, docs)) = fetch_docs.take() {
+            if let Some(s) = sessions.iter().find(|s| s.acct == acct) {
+                let mut got = false;
+                for d in &docs {
+                    match solidified_sync::pull_widget_doc(&s.client, &mut store, &acct, d).await {
+                        Ok(()) => got = true,
+                        Err(e) => warn!(account = %acct.channel, "widget {d}: {e}"),
+                    }
+                }
+                if got {
+                    let _ = events
+                        .send(json!({"v": 1, "event": "changed", "resource": "docs"}).to_string());
+                    // Their pictures (a profile's avatar and cover…), now rather
+                    // than at the next pull.
+                    if let Some(dir) = &media_dir
+                        && crate::media::prefetch(
+                            &store,
+                            &s.client,
+                            &acct,
+                            dir,
+                            crate::media::PER_CYCLE,
+                        )
+                        .await
+                        .fetched
+                            > 0
+                    {
+                        let _ = events.send(
+                            json!({"v": 1, "event": "changed", "resource": "media"}).to_string(),
+                        );
+                    }
                 }
             }
             continue;
@@ -421,7 +472,7 @@ async fn serve(
                     }
                     if f.auth_failed {
                         error = Some(format!(
-                            "{}: login required (`utsukta login`)",
+                            "{}: login required (`solidified-tui login`)",
                             s.acct.channel
                         ));
                     }
@@ -431,7 +482,7 @@ async fn serve(
                     warn!(account = %s.acct.channel, "offline: {e}");
                 }
                 Err(SyncError::Api(e @ ApiError::Auth(_))) => {
-                    error = Some(format!("{}: {e} (`utsukta login`)", s.acct.channel));
+                    error = Some(format!("{}: {e} (`solidified-tui login`)", s.acct.channel));
                     warn!(account = %s.acct.channel, "{e}");
                 }
                 Err(e) => {
@@ -511,6 +562,15 @@ async fn deliver(
                 OutboxKind::Connect => "connection request",
                 OutboxKind::Approve => "connection approval",
                 OutboxKind::Chat => "chat message",
+                OutboxKind::WidgetSlot => "widget layout change",
+                OutboxKind::EventCreate => "new event",
+                OutboxKind::EventEdit => "event change",
+                OutboxKind::EventDelete => "event deletion",
+                OutboxKind::TaskDone => "task update",
+                OutboxKind::TaskCreate => "new task",
+                OutboxKind::NoteCreate => "new note",
+                OutboxKind::NoteEdit => "note change",
+                OutboxKind::NoteDelete => "note deletion",
             };
             alerts.push(Alert {
                 summary: format!("Couldn't send your {what}"),
@@ -537,7 +597,7 @@ async fn deliver(
     Ok(true)
 }
 
-/// Keeps existing sessions and loads accounts added since (e.g. `utsukta login`
+/// Keeps existing sessions and loads accounts added since (e.g. `solidified-tui login`
 /// while the daemon runs), starting a notification transport for each.
 async fn load_sessions(
     store: &Store,
@@ -654,6 +714,38 @@ async fn handle(
                     let _ = cmds.send(Cmd::ChatWatch(None));
                     reply(true, Value::Null)
                 }
+            },
+            // {"hub","channel","docs":[names]}: widget documents to refresh.
+            "fetch_docs" => match (
+                req["hub"].as_str(),
+                req["channel"].as_str(),
+                req["docs"].as_array(),
+            ) {
+                (Some(hub), Some(channel), Some(docs)) => {
+                    let docs: Vec<String> = docs
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .filter(|d| match d.strip_prefix("i:") {
+                            // An instance key (the hub's KEY_PATTERN), resolved
+                            // through the cached layout when fetched.
+                            Some(k) => {
+                                !k.is_empty()
+                                    && k.len() <= 90
+                                    && k.chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || "._-#".contains(c))
+                            }
+                            None => solidified_sync::widget_doc_path(d, channel).is_some(),
+                        })
+                        .map(str::to_owned)
+                        .collect();
+                    let acct = Account {
+                        hub: hub.into(),
+                        channel: channel.into(),
+                    };
+                    let _ = cmds.send(Cmd::FetchDocs(acct, docs));
+                    reply(true, Value::Null)
+                }
+                _ => reply(false, json!("fetch_docs needs hub, channel and docs")),
             },
             "subscribe_events" => {
                 w.write_all(reply(true, Value::Null).as_bytes()).await?;

@@ -12,7 +12,7 @@ use crate::models::{ChatPage, ChatRoom, Connection, Item, Notification, Page, Pa
 /// The HTTP client every process should share: rustls, bounded timeouts.
 pub fn http_client() -> Result<reqwest::Client, ApiError> {
     reqwest::Client::builder()
-        .user_agent(concat!("utsukta/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("solidified-tui/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(60))
         .build()
@@ -138,13 +138,95 @@ impl<A: AuthProvider> Client<A> {
         field(v, "/data/viewer")
     }
 
+    /// `GET /spa/nav` → its `data` as-is (viewer, pinned/featured apps, banner):
+    /// the TUI's nav column mirrors it.
+    pub async fn nav(&self) -> Result<Value, ApiError> {
+        let v = self.request(Method::GET, "/spa/nav", None).await?;
+        field(v, "/data")
+    }
+
+    /// `GET /spa/pconfig` → the channel's SPA preferences (`data.spa`: the
+    /// widget layout as a JSON string, `post_mode`, `composer_mode`, …).
+    pub async fn spa_prefs(&self) -> Result<Value, ApiError> {
+        let v = self.request(Method::GET, "/spa/pconfig", None).await?;
+        field(v, "/data/spa")
+    }
+
+    /// `GET <path>` → its `data` as-is, for read-only documents the caller
+    /// shows without a typed model (widget data). `path` starts with `/spa/`.
+    pub async fn get_data(&self, path: &str) -> Result<Value, ApiError> {
+        let v = self.request(Method::GET, path, None).await?;
+        field(v, "/data")
+    }
+
+    /// `POST /spa/widget-layout {"layout": …}` (`Handlers/WidgetLayout.php`):
+    /// replaces the whole shared layout; `Null` clears it. Idempotent.
+    pub async fn save_widget_layout(&self, layout: &Value) -> Result<(), ApiError> {
+        let body = json!({ "layout": layout });
+        self.request(Method::POST, "/spa/widget-layout", Some(&body))
+            .await
+            .map(drop)
+    }
+
+    /// `GET /spa/saved-searches` → `[{id, label, params}]` as-is.
+    pub async fn saved_searches(&self) -> Result<Value, ApiError> {
+        let v = self
+            .request(Method::GET, "/spa/saved-searches", None)
+            .await?;
+        field(v, "/data")
+    }
+
     /// `GET /spa/network`: one page of thread roots (comments are fetched per thread).
     pub async fn network(&self, start: u32, order: Order) -> Result<Page<Item>, ApiError> {
-        let path = format!("/spa/network?order={}&start={start}", order.as_str());
-        let v = self.request(Method::GET, &path, None).await?;
+        self.stream_page(start, order, "").await
+    }
+
+    /// `GET /spa/network?dm=1`: direct messages only (`item_private = 2`), which
+    /// the plain stream fences out (`Concerns/StreamFilters.php`, privacy fence).
+    pub async fn direct(&self, start: u32, order: Order) -> Result<Page<Item>, ApiError> {
+        self.stream_page(start, order, "&dm=1").await
+    }
+
+    /// `GET /spa/channel/:nick`: one page of the channel's wall (thread tops,
+    /// `Handlers/Channel.php`). On the base view's first page the pinned posts
+    /// come as `meta.pinned` and are left out of `data`; they go first here.
+    pub async fn channel(
+        &self,
+        nick: &str,
+        start: u32,
+        order: Order,
+    ) -> Result<Page<Item>, ApiError> {
+        let path = format!(
+            "/spa/channel/{}?order={}&start={start}",
+            nick_seg(nick)?,
+            order.as_str()
+        );
+        self.page(&path).await
+    }
+
+    async fn stream_page(
+        &self,
+        start: u32,
+        order: Order,
+        extra: &str,
+    ) -> Result<Page<Item>, ApiError> {
+        self.page(&format!(
+            "/spa/network?order={}&start={start}{extra}",
+            order.as_str()
+        ))
+        .await
+    }
+
+    async fn page(&self, path: &str) -> Result<Page<Item>, ApiError> {
+        let v = self.request(Method::GET, path, None).await?;
         let meta: PageMeta = field(v.clone(), "/meta")?;
+        let pinned: Vec<Value> = field(v.clone(), "/meta/pinned").unwrap_or_default();
         let raw: Vec<Value> = field(v, "/data")?;
-        let items = raw.into_iter().map(item_from).collect::<Result<_, _>>()?;
+        let items = pinned
+            .into_iter()
+            .chain(raw)
+            .map(item_from)
+            .collect::<Result<_, _>>()?;
         Ok(Page { items, meta })
     }
 
@@ -345,6 +427,92 @@ impl<A: AuthProvider> Client<A> {
         self.request(Method::POST, &path, Some(&json!({})))
             .await
             .map(drop)
+    }
+
+    /// `POST /spa/cal` (`Handlers/Cal.php`): a new channel-calendar event from
+    /// `{title, start, end?, allDay, nofinish, location, description, timezone,
+    /// categories}` → its id. Not idempotent.
+    pub async fn event_create(&self, ev: &Value) -> Result<i64, ApiError> {
+        let v = self.request(Method::POST, "/spa/cal", Some(ev)).await?;
+        field(v, "/data/id")
+    }
+
+    /// `POST /spa/cal/:id/edit`: replaces the event's fields. Idempotent.
+    pub async fn event_edit(&self, id: i64, ev: &Value) -> Result<(), ApiError> {
+        self.request(Method::POST, &format!("/spa/cal/{id}/edit"), Some(ev))
+            .await
+            .map(drop)
+    }
+
+    /// `POST /spa/cal/:id/delete`. Already gone (404) counts as done.
+    pub async fn event_delete(&self, id: i64) -> Result<(), ApiError> {
+        match self
+            .request(
+                Method::POST,
+                &format!("/spa/cal/{id}/delete"),
+                Some(&json!({})),
+            )
+            .await
+        {
+            Ok(_) | Err(ApiError::Rejected { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `POST /spa/notes {body, mimetype, category}` (`Handlers/Notes.php`): a
+    /// private notepad note; `category` is its notebooks, comma-separated.
+    /// Not idempotent.
+    pub async fn note_create(&self, body: &str, category: &str) -> Result<(), ApiError> {
+        let b = json!({"body": body, "mimetype": "text/bbcode", "category": category});
+        self.request(Method::POST, "/spa/notes", Some(&b))
+            .await
+            .map(drop)
+    }
+
+    /// `POST /spa/item/:uuid/edit` with a new body (`Handlers/Item.php`
+    /// editItem). Leaving out `category` keeps the item's categories, as the
+    /// web's note editor relies on. Idempotent.
+    pub async fn item_edit(&self, uuid: &str, body: &str) -> Result<(), ApiError> {
+        let b = json!({"body": body, "title": "", "summary": "", "mimetype": "text/bbcode"});
+        let path = format!("/spa/item/{}/edit", item_id(uuid)?);
+        self.request(Method::POST, &path, Some(&b)).await.map(drop)
+    }
+
+    /// `POST /spa/item/:uuid/delete`. Already gone counts as done (the hub
+    /// answers `{"error": "Item not found"}` with HTTP 200).
+    pub async fn item_delete(&self, uuid: &str) -> Result<(), ApiError> {
+        let path = format!("/spa/item/{}/delete", item_id(uuid)?);
+        match self.request(Method::POST, &path, Some(&json!({}))).await {
+            Ok(_) => Ok(()),
+            Err(ApiError::Rejected { message, .. }) if message == "Item not found" => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `GET /spa/tasks[?all=1]` → the task list as-is (`Handlers/Tasks.php`).
+    pub async fn tasks(&self, all: bool) -> Result<Value, ApiError> {
+        let path = if all {
+            "/spa/tasks?all=1"
+        } else {
+            "/spa/tasks"
+        };
+        self.get_data(path).await
+    }
+
+    /// `POST /spa/tasks {summary, due?}`. Not idempotent.
+    pub async fn task_create(&self, task: &Value) -> Result<(), ApiError> {
+        self.request(Method::POST, "/spa/tasks", Some(task))
+            .await
+            .map(drop)
+    }
+
+    /// `POST /spa/tasks/complete` with a task ref (`{source, id}` or
+    /// `{source, calendarId, uri}`): toggles it → whether it is now done.
+    pub async fn task_toggle(&self, task_ref: &Value) -> Result<bool, ApiError> {
+        let v = self
+            .request(Method::POST, "/spa/tasks/complete", Some(task_ref))
+            .await?;
+        field(v, "/data/done")
     }
 
     /// `POST /spa/item`: a new top-level BBCode post on the account's own wall.

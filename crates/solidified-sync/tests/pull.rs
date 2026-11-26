@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use solidified_api::{Client, Cookies, Hub, SessionAuth, http_client};
 use solidified_store::{Account, Store};
-use solidified_sync::pull_network;
+use solidified_sync::{pull_channel, pull_direct, pull_network};
 use wiremock::matchers::{method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -138,4 +138,51 @@ async fn changed_threads_get_their_comments() {
     assert!(thread.iter().all(|c| c.parent_mid == root_mid));
     let r = pull_network(&client, &mut store, &acct).await.unwrap();
     assert_eq!(r.threads, 0);
+}
+
+#[tokio::test]
+async fn direct_messages_pull_into_their_own_stream() {
+    let server = MockServer::start().await;
+    let (client, acct) = setup(&server);
+    let mut store = Store::open_in_memory().unwrap();
+    Mock::given(method("GET"))
+        .and(path("/spa/network"))
+        .and(query_param("dm", "1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [item("dm1", "2026-01-01 00:00:00")],
+            "meta": {"offset": 0, "limit": 2, "count": 1, "root_count": 1, "has_more": false}
+        })))
+        .mount(&server)
+        .await;
+    let r = pull_direct(&client, &mut store, &acct).await.unwrap();
+    assert_eq!(r.changed, 1);
+    assert_eq!(store.stream(&acct, "direct", 10, 0).unwrap()[0].uuid, "dm1");
+    assert!(store.stream(&acct, "network", 10, 0).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn own_wall_pulls_pinned_first_into_channel_stream() {
+    let server = MockServer::start().await;
+    let (client, acct) = setup(&server);
+    let mut store = Store::open_in_memory().unwrap();
+    let mut pin = item("pin", "2025-01-01 00:00:00");
+    pin["flags"] = json!(["thread_parent", "pinned"]);
+    Mock::given(method("GET"))
+        .and(path("/spa/channel/alice"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [item("w1", "2026-01-01 00:00:00")],
+            "meta": {"offset": 0, "limit": 2, "count": 1, "root_count": 1, "has_more": false,
+                     "pinned": [pin]}
+        })))
+        .mount(&server)
+        .await;
+    let r = pull_channel(&client, &mut store, &acct).await.unwrap();
+    assert_eq!(r.changed, 2);
+    let wall = store.stream(&acct, "channel", 10, 0).unwrap();
+    assert_eq!(wall.len(), 2);
+    assert!(
+        wall.iter()
+            .any(|i| i.uuid == "pin" && i.flags.contains("pinned"))
+    );
+    assert!(store.stream(&acct, "network", 10, 0).unwrap().is_empty());
 }

@@ -19,7 +19,7 @@ pub const FILE_MAX: u64 = 5 << 20;
 const RECENT_POSTS: u32 = 30;
 /// Downloads per daemon cycle, so one cycle never stalls on a gallery.
 pub const PER_CYCLE: usize = 10;
-/// Downloads per one-shot `utsukta sync` (the user is waiting for exactly this).
+/// Downloads per one-shot `solidified-tui sync` (the user is waiting for exactly this).
 pub const PER_SYNC: usize = 40;
 /// A failed URL is retried after this long.
 const RETRY_FAILED: Duration = Duration::from_secs(24 * 3600);
@@ -79,7 +79,8 @@ pub struct Prefetched {
     pub failed: usize,
 }
 
-/// Downloads up to `limit` missing images of the account's recent posts.
+/// Downloads up to `limit` missing images: widget pictures, then the authors
+/// of recent posts and their comments, then the posts' own images.
 pub async fn prefetch<A: AuthProvider>(
     store: &Store,
     client: &Client<A>,
@@ -87,28 +88,75 @@ pub async fn prefetch<A: AuthProvider>(
     dir: &Path,
     limit: usize,
 ) -> Prefetched {
+    let posts = match store.stream(acct, "network", RECENT_POSTS, 0) {
+        Ok(p) => p,
+        Err(e) => {
+            warn!("media prefetch: {e}");
+            return Prefetched::default();
+        }
+    };
+    let mut items = posts.clone();
+    for p in &posts {
+        items.extend(store.thread(acct, &p.mid).unwrap_or_default());
+    }
+    let urls: Vec<String> = widget_urls(store, acct)
+        .into_iter()
+        .chain(items.iter().filter_map(|i| author_photo(&i.raw_json)))
+        .chain(
+            posts
+                .iter()
+                .flat_map(|p| media_urls(&p.body, &p.mimetype))
+                .filter(|(k, _)| *k == MediaKind::Image)
+                .map(|(_, u)| u),
+        )
+        .collect();
+    fetch_all(client, acct, dir, urls, limit).await
+}
+
+/// The authors' pictures of one thread (opened in the TUI, maybe older than
+/// what `prefetch` covers).
+pub async fn prefetch_thread<A: AuthProvider>(
+    store: &Store,
+    client: &Client<A>,
+    acct: &Account,
+    dir: &Path,
+    top: &solidified_store::ItemRow,
+) -> Prefetched {
+    let urls: Vec<String> = std::iter::once(top.clone())
+        .chain(store.thread(acct, &top.mid).unwrap_or_default())
+        .filter_map(|i| author_photo(&i.raw_json))
+        .collect();
+    fetch_all(client, acct, dir, urls, PER_CYCLE).await
+}
+
+/// An item's author picture (`author.photo.src` in the hub's item JSON).
+pub fn author_photo(raw_json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    v["author"]["photo"]["src"].as_str().map(str::to_owned)
+}
+
+/// Downloads the web URLs among `urls` that aren't cached (or recently
+/// failed), at most `limit`, each once.
+async fn fetch_all<A: AuthProvider>(
+    client: &Client<A>,
+    acct: &Account,
+    dir: &Path,
+    urls: Vec<String>,
+    limit: usize,
+) -> Prefetched {
     let mut done = Prefetched::default();
     if let Err(e) = std::fs::create_dir_all(dir) {
         warn!("media cache {}: {e}", dir.display());
         return done;
     }
-    let posts = match store.stream(acct, "network", RECENT_POSTS, 0) {
-        Ok(p) => p,
-        Err(e) => {
-            warn!("media prefetch: {e}");
-            return done;
-        }
-    };
-    let urls = posts
-        .iter()
-        .flat_map(|p| media_urls(&p.body, &p.mimetype))
-        .filter(|(k, u)| {
-            *k == MediaKind::Image && (u.starts_with("https://") || u.starts_with("http://"))
-        })
-        .map(|(_, u)| u);
+    let mut seen = std::collections::HashSet::new();
     for url in urls {
         if done.fetched >= limit {
             break;
+        }
+        if !(url.starts_with("https://") || url.starts_with("http://")) || !seen.insert(url.clone())
+        {
+            continue;
         }
         let path = path_for(dir, &url);
         if path.exists() || recently_failed(&fail_marker(&path)) {
@@ -129,6 +177,53 @@ pub async fn prefetch<A: AuthProvider>(
         prune(dir, CACHE_MAX);
     }
     done
+}
+
+/// Avatars and covers the widgets show (`tui::widgets` `Pic`): notification
+/// and connection photos, and the picture fields of cached widget documents.
+fn widget_urls(store: &Store, acct: &Account) -> Vec<String> {
+    let mut urls: Vec<String> = store
+        .notifications(acct, 8)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|n| n.photo)
+        .chain(
+            store
+                .connections(acct)
+                .unwrap_or_default()
+                .into_iter()
+                .take(16)
+                .map(|c| c.photo),
+        )
+        .collect();
+    for doc in ["w:profile", "w:popular", "w:birthdays"] {
+        if let Some((v, _)) = store.doc(acct, doc).ok().flatten() {
+            picture_fields(&serde_json::from_str(&v).unwrap_or_default(), &mut urls);
+        }
+    }
+    urls.dedup();
+    urls
+}
+
+/// Keys whose string values are pictures, in `Handlers/Profile.php`,
+/// `StreamWidgets.php` (popular) and `Connections.php` (birthdays).
+const PICTURE_KEYS: [&str; 4] = ["channel_photo_l", "channel_cover", "authorAvatar", "photo"];
+
+fn picture_fields(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for (k, x) in m {
+                match x.as_str() {
+                    Some(s) if PICTURE_KEYS.contains(&k.as_str()) && !s.is_empty() => {
+                        out.push(s.to_owned())
+                    }
+                    _ => picture_fields(x, out),
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| picture_fields(x, out)),
+        _ => {}
+    }
 }
 
 fn recently_failed(marker: &Path) -> bool {
@@ -219,8 +314,18 @@ mod tests {
     }
 
     #[test]
+    fn picture_fields_are_found_anywhere() {
+        let v = serde_json::json!({"channel_name": "x", "channel_photo_l": "https://h/p/l",
+            "channel_cover": "", "popular": [{"authorAvatar": "https://h/a", "title": "t"}]});
+        let mut out = Vec::new();
+        picture_fields(&v, &mut out);
+        out.sort();
+        assert_eq!(out, ["https://h/a", "https://h/p/l"]);
+    }
+
+    #[test]
     fn prune_keeps_the_most_recent() {
-        let dir = std::env::temp_dir().join(format!("utsukta-media-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("solidified-tui-media-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let now = SystemTime::now();
         for (i, name) in ["old", "mid", "new"].iter().enumerate() {

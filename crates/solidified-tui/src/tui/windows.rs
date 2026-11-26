@@ -1,0 +1,802 @@
+//! Opened posts and composers as windows over the page, like the web's
+//! `ModalHost` (`src/shared/views/modal-host.ts`): each opens as a centred
+//! modal, a dock panel at the bottom right (the page stays usable), a page
+//! takeover of the main column, or minimised to a pill. Windows stack, so a
+//! reply written from an opened post returns to it. The default modes are the
+//! web's own settings (pconfig `spa.post_mode` / `spa.composer_mode`).
+
+use anyhow::Result;
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::widgets::ListState;
+use serde_json::Value;
+use solidified_store::{Action, ItemRow};
+
+use super::widgets::{self, EDIT_SLOTS};
+
+use super::{App, Daemon, Focus, TITLE_DRAFT, edit_key, editor, ipc, open_url, thread_entries};
+
+/// How a window is shown (the web's `ComposerMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WinMode {
+    Modal,
+    Dock,
+    Page,
+    Min,
+}
+
+impl WinMode {
+    /// The web's setting value; unknown or empty → modal (the web default).
+    pub fn parse(s: &str) -> WinMode {
+        match s {
+            "dock" => WinMode::Dock,
+            "page" => WinMode::Page,
+            _ => WinMode::Modal,
+        }
+    }
+
+    /// Modal → dock → page → modal (minimise is its own key).
+    fn next(self) -> WinMode {
+        match self {
+            WinMode::Modal => WinMode::Dock,
+            WinMode::Dock => WinMode::Page,
+            _ => WinMode::Modal,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WinMode::Modal => "modal",
+            WinMode::Dock => "dock",
+            WinMode::Page => "page",
+            WinMode::Min => "minimised",
+        }
+    }
+}
+
+pub enum WinKind {
+    /// A post and its comments, nested by reply.
+    Thread {
+        /// The top post first (depth 0), then comments depth-first.
+        entries: Vec<(ItemRow, usize)>,
+        sel: usize,
+        scroll: u16,
+        /// Selection the scroll was last fitted to (re-fit only when it moves).
+        fitted: Option<usize>,
+    },
+    /// `target`: parent uuid and author name for a reply; `None` for a new post.
+    Compose {
+        target: Option<(String, String)>,
+        /// New posts only.
+        title: editor::Editor,
+        body: editor::Editor,
+        title_focus: bool,
+        /// Show the rendered BBCode next to the text (Ctrl+P).
+        preview: bool,
+        /// Edits since the draft was last saved (autosave, `AUTOSAVE_EVERY`).
+        unsaved: u32,
+    },
+}
+
+pub struct Win {
+    pub id: u64,
+    pub kind: WinKind,
+    pub mode: WinMode,
+    /// The mode to restore from a pill.
+    pub restore: WinMode,
+}
+
+impl Win {
+    /// Short name for its pill and title.
+    pub fn name(&self) -> String {
+        match &self.kind {
+            WinKind::Thread { entries, .. } => {
+                let top = &entries[0].0;
+                let t = if top.title.is_empty() {
+                    solidified_render::plain_text(&top.body)
+                } else {
+                    top.title.clone()
+                };
+                format!("{}: {}", top.author_name, t)
+            }
+            WinKind::Compose {
+                target: Some((slot, _)),
+                ..
+            } if super::notepad::of_slot(slot).is_some() => "Note".into(),
+            WinKind::Compose {
+                target: Some((_, who)),
+                ..
+            } => format!("Reply to {who}"),
+            WinKind::Compose { .. } => "New post".into(),
+        }
+    }
+
+    pub fn typing(&self) -> bool {
+        matches!(self.kind, WinKind::Compose { .. })
+    }
+}
+
+/// Small pop-ups over everything: a post's links, or its ⋯ menu.
+pub enum Popup {
+    Links {
+        links: Vec<String>,
+        list: ListState,
+    },
+    Menu {
+        title: String,
+        items: Vec<(char, String, MenuAct)>,
+        list: ListState,
+    },
+    /// Edit mode for the current page's widgets (the web's pencil). `adding`:
+    /// the slot whose "add a widget" list is open.
+    Layout {
+        list: ListState,
+        adding: Option<(&'static str, ListState)>,
+    },
+    /// A placed widget's settings.
+    Settings(Box<super::settings::Form>),
+}
+
+/// A row of the layout editor: a slot heading, or one of its entries.
+pub type LayoutRow = (&'static str, Option<usize>);
+
+/// What a ⋯ menu entry does.
+#[derive(Clone)]
+pub enum MenuAct {
+    Open(Box<ItemRow>),
+    Reply(String, String),
+    Like(String, bool),
+    Links,
+    Reveal,
+    Author(String, String),
+    Web(String),
+    /// An information line: nothing to run.
+    Nothing,
+    EditEvent(Box<serde_json::Value>),
+    /// Ask before deleting (id, title).
+    DeleteEvent(i64, String),
+    ConfirmDeleteEvent(i64),
+    ConfirmDeleteNote(String),
+}
+
+/// The ⋯ menu of a post or comment (the web's "more actions" plus the action bar).
+pub fn post_menu(it: &ItemRow, in_window: bool) -> Popup {
+    let mut items = Vec::new();
+    if !in_window {
+        items.push((
+            'o',
+            "Open post".to_owned(),
+            MenuAct::Open(Box::new(it.clone())),
+        ));
+    }
+    let posted = !it.uuid.starts_with("local:");
+    if posted {
+        items.push((
+            'r',
+            "Reply".to_owned(),
+            MenuAct::Reply(it.uuid.clone(), it.author_name.clone()),
+        ));
+        items.push((
+            'l',
+            if it.viewer_liked { "Unlike" } else { "Like" }.to_owned(),
+            MenuAct::Like(it.uuid.clone(), !it.viewer_liked),
+        ));
+    }
+    items.push(('L', "Links in this post".to_owned(), MenuAct::Links));
+    items.push(('v', "Show/hide spoilers".to_owned(), MenuAct::Reveal));
+    items.push((
+        'a',
+        format!("Posts by {}", it.author_name),
+        MenuAct::Author(it.author_addr.clone(), it.author_name.clone()),
+    ));
+    if let Some(url) = serde_json::from_str::<serde_json::Value>(&it.raw_json)
+        .ok()
+        .and_then(|v| v["permalink"].as_str().map(str::to_owned))
+    {
+        items.push(('w', "Open on the web".to_owned(), MenuAct::Web(url)));
+    }
+    let mut list = ListState::default();
+    list.select(Some(0));
+    Popup::Menu {
+        title: format!("{} · actions", it.author_name),
+        items,
+        list,
+    }
+}
+
+const CTRL: KeyModifiers = KeyModifiers::CONTROL;
+
+impl App {
+    fn push_win(&mut self, kind: WinKind, mode: WinMode) {
+        self.next_win += 1;
+        let id = self.next_win;
+        self.windows.push(Win {
+            id,
+            kind,
+            mode,
+            restore: mode,
+        });
+        if mode == WinMode::Dock {
+            self.focus = Focus::Window(id);
+        }
+    }
+
+    /// Brings an open window to the front (restoring it from a pill).
+    fn raise(&mut self, i: usize) {
+        let mut w = self.windows.remove(i);
+        if w.mode == WinMode::Min {
+            w.mode = w.restore;
+        }
+        if w.mode == WinMode::Dock {
+            self.focus = Focus::Window(w.id);
+        }
+        self.windows.push(w);
+    }
+
+    pub(super) fn close_win(&mut self, i: usize) {
+        let w = self.windows.remove(i);
+        if self.focus == Focus::Window(w.id) {
+            self.focus = Focus::Main;
+        }
+    }
+
+    /// The window that gets the keys: the topmost modal or page window, else a
+    /// focused dock. `None`: the page has them.
+    pub(super) fn active_win(&self) -> Option<usize> {
+        self.windows
+            .iter()
+            .rposition(|w| matches!(w.mode, WinMode::Modal | WinMode::Page))
+            .or_else(|| match self.focus {
+                Focus::Window(id) => self.windows.iter().position(|w| w.id == id),
+                _ => None,
+            })
+    }
+
+    /// Opens a post (or a comment's thread) and asks the daemon for its latest comments.
+    pub(super) fn open_thread(&mut self, top: ItemRow) -> Result<()> {
+        let Some(a) = self.acct().cloned() else {
+            return Ok(());
+        };
+        // A comment (from search): open its thread, if the top is cached.
+        let top = if top.parent_mid.is_empty() || top.parent_mid == top.mid {
+            top
+        } else {
+            self.store.item_by_mid(&a, &top.parent_mid)?.unwrap_or(top)
+        };
+        if let Some(i) = self.windows.iter().position(
+            |w| matches!(&w.kind, WinKind::Thread { entries, .. } if entries[0].0.uuid == top.uuid),
+        ) {
+            self.raise(i);
+            return Ok(());
+        }
+        let comments = if top.mid.is_empty() {
+            Vec::new()
+        } else {
+            self.store.thread(&a, &top.mid)?
+        };
+        let refresh = !top.uuid.starts_with("local:");
+        let uuid = top.uuid.clone();
+        self.push_win(
+            WinKind::Thread {
+                entries: thread_entries(top, comments),
+                sel: 0,
+                scroll: 0,
+                fitted: None,
+            },
+            self.post_mode,
+        );
+        if refresh {
+            match self.daemon {
+                Daemon::Running { .. } => {
+                    let _ = ipc::call_with(
+                        &self.socket,
+                        "fetch_thread",
+                        serde_json::json!({ "uuid": uuid }),
+                    );
+                }
+                Daemon::NotRunning => {
+                    self.notice = Some("Cached comments; start the daemon for fresh ones.".into())
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Opens the composer for a new post (`None`) or a reply, with any draft.
+    pub(super) fn compose(&mut self, target: Option<(String, String)>) -> Result<()> {
+        let Some(a) = self.acct().cloned() else {
+            return Ok(());
+        };
+        let slot = target.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+        if let Some(i) = self.windows.iter().position(|w| {
+            matches!(&w.kind, WinKind::Compose { target: t, .. }
+                if t.as_ref().map(|t| t.0.as_str()).unwrap_or("") == slot)
+        }) {
+            self.raise(i);
+            return Ok(());
+        }
+        let mut body = editor::Editor::new(&self.store.draft(&a, &slot)?.unwrap_or_default());
+        body.doc_end();
+        let title = match target {
+            None => {
+                editor::Editor::single_line(&self.store.draft(&a, TITLE_DRAFT)?.unwrap_or_default())
+            }
+            Some(_) => editor::Editor::single_line(""),
+        };
+        self.push_win(
+            WinKind::Compose {
+                target,
+                title,
+                body,
+                title_focus: false,
+                preview: false,
+                unsaved: 0,
+            },
+            self.composer_mode,
+        );
+        Ok(())
+    }
+
+    /// Saves composer `i`'s text as a draft (title too, for new posts).
+    pub(super) fn save_compose_draft(&mut self, i: usize) -> Result<()> {
+        let Some(a) = self.acct().cloned() else {
+            return Ok(());
+        };
+        if let Some(Win {
+            kind:
+                WinKind::Compose {
+                    target,
+                    title,
+                    body,
+                    unsaved,
+                    ..
+                },
+            ..
+        }) = self.windows.get_mut(i)
+        {
+            let slot = target.as_ref().map(|t| t.0.clone()).unwrap_or_default();
+            self.store.save_draft(&a, &slot, &body.text())?;
+            if slot.is_empty() {
+                self.store.save_draft(&a, TITLE_DRAFT, &title.text())?;
+            }
+            *unsaved = 0;
+        }
+        Ok(())
+    }
+
+    /// Ctrl+↑: the newest minimised window comes back.
+    pub(super) fn restore_newest(&mut self) -> bool {
+        match self.windows.iter().rposition(|w| w.mode == WinMode::Min) {
+            Some(i) => {
+                self.raise(i);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn minimise(&mut self, i: usize) {
+        let w = &mut self.windows[i];
+        w.restore = w.mode;
+        w.mode = WinMode::Min;
+        if self.focus == Focus::Window(w.id) {
+            self.focus = Focus::Main;
+        }
+    }
+
+    fn cycle_mode(&mut self, i: usize) {
+        let w = &mut self.windows[i];
+        w.mode = w.mode.next();
+        let (id, mode) = (w.id, w.mode);
+        self.notice = Some(format!("Shown as {}", mode.label()));
+        if mode == WinMode::Dock {
+            self.focus = Focus::Window(id);
+        }
+    }
+
+    /// Keys for window `i`. Returns false to quit.
+    pub(super) fn win_key(&mut self, i: usize, key: KeyEvent) -> Result<bool> {
+        let ctrl = key.modifiers.contains(CTRL);
+        // Shared window keys.
+        match key.code {
+            KeyCode::Down if ctrl => {
+                self.minimise(i);
+                return Ok(true);
+            }
+            KeyCode::Char('t') if ctrl => {
+                self.cycle_mode(i);
+                return Ok(true);
+            }
+            _ => {}
+        }
+        if self.windows[i].typing() {
+            return self.compose_key(i, key);
+        }
+        let WinKind::Thread {
+            entries,
+            sel,
+            scroll,
+            ..
+        } = &mut self.windows[i].kind
+        else {
+            return Ok(true);
+        };
+        let picked = entries.get(*sel).map(|e| e.0.clone());
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.close_win(i),
+            KeyCode::Char('j') | KeyCode::Down => *sel = (*sel + 1).min(entries.len() - 1),
+            KeyCode::Char('k') | KeyCode::Up => *sel = sel.saturating_sub(1),
+            KeyCode::Char('g') | KeyCode::Home => *sel = 0,
+            KeyCode::Char('G') | KeyCode::End => *sel = entries.len() - 1,
+            KeyCode::Char('J') | KeyCode::Char(' ') | KeyCode::PageDown => {
+                *scroll = scroll.saturating_add(3)
+            }
+            KeyCode::Char('K') | KeyCode::PageUp => *scroll = scroll.saturating_sub(3),
+            KeyCode::Char('m') => self.cycle_mode(i),
+            KeyCode::Char('_') => self.minimise(i),
+            KeyCode::Char('.') => {
+                if let Some(it) = picked {
+                    self.popup = Some(post_menu(&it, true));
+                }
+            }
+            KeyCode::Char(c) => {
+                if let Some(it) = picked {
+                    self.post_key(c, &it)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    /// Post actions shared by the feed, opened posts and the ⋯ menu.
+    pub(super) fn post_key(&mut self, c: char, it: &ItemRow) -> Result<()> {
+        match c {
+            'v' => {
+                self.reveal = !self.reveal;
+                self.scroll = 0;
+            }
+            'L' => self.show_links(),
+            '1'..='9' => self.open_link(c as usize - '0' as usize),
+            'r' => {
+                if it.uuid.starts_with("local:") {
+                    self.notice = Some("Not posted yet; reply once it's on the hub.".into());
+                } else {
+                    self.compose(Some((it.uuid.clone(), it.author_name.clone())))?;
+                }
+            }
+            'l' => {
+                if it.uuid.starts_with("local:") {
+                    self.notice = Some("Not posted yet; like it once it's on the hub.".into());
+                } else {
+                    self.enqueue(Action::React {
+                        target: it.uuid.clone(),
+                        like: !it.viewer_liked,
+                    })?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    pub(super) fn show_links(&mut self) {
+        let mut list = ListState::default();
+        list.select((!self.links.is_empty()).then_some(0));
+        self.popup = Some(Popup::Links {
+            links: self.links.clone(),
+            list,
+        });
+    }
+
+    fn compose_key(&mut self, i: usize, key: KeyEvent) -> Result<bool> {
+        let ctrl = key.modifiers.contains(CTRL);
+        let WinKind::Compose {
+            target,
+            title,
+            body,
+            title_focus,
+            preview,
+            unsaved,
+        } = &mut self.windows[i].kind
+        else {
+            return Ok(true);
+        };
+        match key.code {
+            KeyCode::Char('s') if ctrl => {
+                if body.is_blank() {
+                    self.notice = Some("Nothing to send.".into());
+                    return Ok(true);
+                }
+                let text = body.text();
+                let (action, draft) = match target.clone() {
+                    Some((slot, _)) if super::notepad::of_slot(&slot).is_some() => (
+                        Action::NoteSave {
+                            uuid: super::notepad::of_slot(&slot)
+                                .filter(|u| !u.is_empty())
+                                .map(str::to_owned),
+                            body: text,
+                        },
+                        slot,
+                    ),
+                    Some((parent, _)) => (
+                        Action::Comment {
+                            parent: parent.clone(),
+                            body: text,
+                        },
+                        parent,
+                    ),
+                    None => (
+                        Action::Post {
+                            title: title.text().trim().to_owned(),
+                            body: text,
+                        },
+                        String::new(),
+                    ),
+                };
+                if let Some(a) = self.acct().cloned() {
+                    self.store.save_draft(&a, &draft, "")?;
+                    if draft.is_empty() {
+                        self.store.save_draft(&a, TITLE_DRAFT, "")?;
+                    }
+                }
+                self.notice = None;
+                self.close_win(i);
+                self.enqueue(action)?;
+            }
+            KeyCode::Esc => {
+                // Never lose typed text: body and title go to drafts.
+                let typed = !body.is_blank() || !title.is_blank();
+                self.save_compose_draft(i)?;
+                if typed {
+                    self.notice = Some("Draft saved.".into());
+                }
+                self.close_win(i);
+            }
+            KeyCode::Char('p') if ctrl => *preview = !*preview,
+            KeyCode::Tab | KeyCode::BackTab if target.is_none() => *title_focus = !*title_focus,
+            KeyCode::Enter if *title_focus => *title_focus = false,
+            _ => {
+                edit_key(if *title_focus { title } else { body }, key);
+                *unsaved += 1;
+                if *unsaved >= super::AUTOSAVE_EVERY {
+                    self.save_compose_draft(i)?;
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Keys for the open pop-up (links list or ⋯ menu).
+    pub(super) fn popup_key(&mut self, key: KeyEvent) -> Result<()> {
+        if let Some(Popup::Settings(mut form)) =
+            self.popup.take_if(|p| matches!(p, Popup::Settings(_)))
+        {
+            if self.form_key(key, &mut form)? {
+                self.popup = Some(Popup::Settings(form));
+            }
+            return Ok(());
+        }
+        if matches!(self.popup, Some(Popup::Layout { .. })) {
+            let Some(Popup::Layout {
+                mut list,
+                mut adding,
+            }) = self.popup.take()
+            else {
+                unreachable!("just matched");
+            };
+            if self.layout_key(key, &mut list, &mut adding)? {
+                self.popup = Some(Popup::Layout { list, adding });
+            }
+            return Ok(());
+        }
+        let Some(p) = &mut self.popup else {
+            return Ok(());
+        };
+        match p {
+            Popup::Links { list, .. } => match key.code {
+                KeyCode::Esc | KeyCode::Char('L') | KeyCode::Char('q') => self.popup = None,
+                KeyCode::Enter => {
+                    let n = list.selected().map_or(0, |i| i + 1);
+                    self.open_link(n);
+                }
+                KeyCode::Char(c @ '1'..='9') => self.open_link(c as usize - '0' as usize),
+                c => super::list_keys(list, c),
+            },
+            Popup::Layout { .. } | Popup::Settings(_) => unreachable!("handled above"),
+            Popup::Menu { items, list, .. } => {
+                let chosen = match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') => {
+                        self.popup = None;
+                        return Ok(());
+                    }
+                    KeyCode::Enter => list.selected().and_then(|i| items.get(i)),
+                    KeyCode::Char(c) if !"jk".contains(c) => items.iter().find(|i| i.0 == c),
+                    c => {
+                        super::list_keys(list, c);
+                        None
+                    }
+                };
+                if let Some((_, _, act)) = chosen.cloned() {
+                    self.popup = None;
+                    self.menu_act(act)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Keys of the layout editor; false closes it.
+    fn layout_key(
+        &mut self,
+        key: KeyEvent,
+        list: &mut ListState,
+        adding: &mut Option<(&'static str, ListState)>,
+    ) -> Result<bool> {
+        let module = self.module().web_id();
+        if let Some((slot, st)) = adding {
+            let slot = *slot;
+            let (mut cur, _) = widgets::entries(self.layout.as_ref(), module, slot);
+            let add = widgets::addable(module, slot, &cur);
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => *adding = None,
+                KeyCode::Enter => {
+                    if let Some((w, _)) = st.selected().and_then(|i| add.get(i)) {
+                        // Widgets with settings get an instance entry and
+                        // their form right away, as the web opens its panel.
+                        if super::settings::schema(w.id).is_empty() {
+                            cur.push(Value::from(w.id));
+                            *adding = None;
+                            self.edit_slot(slot, Some(cur))?;
+                        } else {
+                            let key = super::settings::instance_key(w.id);
+                            cur.push(serde_json::json!({"id": w.id, "key": key}));
+                            self.edit_slot(slot, Some(cur))?;
+                            self.open_settings(&key);
+                            return Ok(false);
+                        }
+                    }
+                }
+                c => super::list_keys(st, c),
+            }
+            return Ok(true);
+        }
+        let rows = self.layout_rows();
+        super::clamp(list, rows.len());
+        let Some(&(slot, at)) = list.selected().and_then(|i| rows.get(i)) else {
+            return Ok(false);
+        };
+        let (mut cur, saved) = widgets::entries(self.layout.as_ref(), module, slot);
+        match (key.code, at) {
+            (KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('E'), _) => return Ok(false),
+            (KeyCode::Char('e'), Some(i)) => {
+                let key = cur[i]["key"]
+                    .as_str()
+                    .or_else(|| widgets::entry_id(&cur[i]))
+                    .unwrap_or("")
+                    .to_owned();
+                self.open_settings(&key);
+                if matches!(self.popup, Some(Popup::Settings(_))) {
+                    return Ok(false);
+                }
+            }
+            (KeyCode::Char('a') | KeyCode::Enter, _) => {
+                let mut st = ListState::default();
+                st.select(Some(0));
+                *adding = Some((slot, st));
+            }
+            (KeyCode::Char('d') | KeyCode::Char('x') | KeyCode::Delete, Some(i))
+                if widgets::note(&cur[i], module) != "locked" =>
+            {
+                cur.remove(i);
+                self.edit_slot(slot, Some(cur))?;
+            }
+            (KeyCode::Char('K'), Some(i)) if i > 0 => {
+                cur.swap(i, i - 1);
+                list.select_previous();
+                self.edit_slot(slot, Some(cur))?;
+            }
+            (KeyCode::Char('J'), Some(i)) if i + 1 < cur.len() => {
+                cur.swap(i, i + 1);
+                list.select_next();
+                self.edit_slot(slot, Some(cur))?;
+            }
+            (KeyCode::Char('r'), _) if saved => self.edit_slot(slot, None)?,
+            (c, _) => super::list_keys(list, c),
+        }
+        Ok(true)
+    }
+
+    /// The layout editor's rows: each editable slot, then its entries.
+    pub(super) fn layout_rows(&self) -> Vec<LayoutRow> {
+        let module = self.module().web_id();
+        EDIT_SLOTS
+            .iter()
+            .flat_map(|&(slot, _)| {
+                let n = widgets::entries(self.layout.as_ref(), module, slot).0.len();
+                std::iter::once((slot, None)).chain((0..n).map(move |i| (slot, Some(i))))
+            })
+            .collect()
+    }
+
+    /// Saves one slot of this page (`None`: back to the defaults) through the
+    /// outbox, applied to the local copy at once.
+    pub(super) fn edit_slot(&mut self, slot: &str, entries: Option<Vec<Value>>) -> Result<()> {
+        let target = format!("{}/{slot}", self.module().web_id());
+        let entries = entries.map_or(Value::Null, Value::Array);
+        let cur = self
+            .layout
+            .as_ref()
+            .map(Value::to_string)
+            .unwrap_or_default();
+        let layout = solidified_sync::set_slot(&cur, &target, &entries);
+        self.enqueue(Action::WidgetSlot {
+            target,
+            entries: entries.to_string(),
+            layout,
+        })
+    }
+
+    fn menu_act(&mut self, act: MenuAct) -> Result<()> {
+        match act {
+            MenuAct::Open(it) => self.open_thread(*it)?,
+            MenuAct::Reply(uuid, who) => self.compose(Some((uuid, who)))?,
+            MenuAct::Like(target, like) => self.enqueue(Action::React { target, like })?,
+            MenuAct::Links => self.show_links(),
+            MenuAct::Reveal => self.reveal = !self.reveal,
+            MenuAct::Author(addr, name) => {
+                self.windows
+                    .retain(|w| matches!(w.mode, WinMode::Min | WinMode::Dock));
+                self.author_filter = Some((addr, name));
+                self.open_module(super::Module::Network)?;
+            }
+            MenuAct::Web(url) => {
+                self.notice = Some(match open_url(&url) {
+                    Ok(()) => format!("Opened {url}"),
+                    Err(e) => format!("Couldn't open {url}: {e}"),
+                });
+            }
+            MenuAct::Nothing => {}
+            MenuAct::EditEvent(ev) => self.open_event_form(Some(&ev), None),
+            MenuAct::DeleteEvent(id, title) => {
+                self.popup = Some(super::calendar::delete_confirm(id, &title))
+            }
+            MenuAct::ConfirmDeleteEvent(id) => self.delete_event(id)?,
+            MenuAct::ConfirmDeleteNote(uuid) => self.delete_note(uuid)?,
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modes_follow_the_web_setting_and_cycle() {
+        assert_eq!(WinMode::parse(""), WinMode::Modal, "web default");
+        assert_eq!(WinMode::parse("dock"), WinMode::Dock);
+        assert_eq!(WinMode::parse("bogus"), WinMode::Modal);
+        assert_eq!(WinMode::Modal.next().next().next(), WinMode::Modal);
+    }
+
+    #[test]
+    fn menu_hides_actions_a_queued_post_cannot_take() {
+        let mut it = ItemRow {
+            uuid: "local:1".into(),
+            author_name: "Amy".into(),
+            raw_json: r#"{"permalink":"https://h/item/1"}"#.into(),
+            ..Default::default()
+        };
+        let keys = |p: &Popup| match p {
+            Popup::Menu { items, .. } => items.iter().map(|i| i.0).collect::<String>(),
+            _ => String::new(),
+        };
+        assert_eq!(keys(&post_menu(&it, false)), "oLvaw");
+        it.uuid = "u1".into();
+        assert_eq!(
+            keys(&post_menu(&it, true)),
+            "rlLvaw",
+            "no 'open' inside the post"
+        );
+    }
+}

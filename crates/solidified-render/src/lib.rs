@@ -5,7 +5,7 @@ pub mod parse;
 pub mod theme;
 
 pub use layout::{
-    Media, MediaKind, Options, Rendered, Styles, decode_entities, media_urls, render,
+    Media, MediaKind, Options, Rendered, Styles, decode_entities, html_to_text, media_urls, render,
 };
 pub use theme::{ColorMode, Palette, Theme, builtin_names};
 

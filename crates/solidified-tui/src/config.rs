@@ -9,12 +9,12 @@
 //! max_individual = 3         # more new alerts than this at once become one summary
 //!
 //! [ui]
-//! theme = "terminal"         # or a web theme: nord, dracula, stardate… (`utsukta themes`),
+//! theme = "terminal"         # or a web theme: nord, dracula, stardate… (`solidified-tui themes`),
 //!                            # or <name> for <config dir>/themes/<name>.toml
-//! frame = "plain"            # or "lcars": Stardate-style elbows, bars and pills
 //! color = "auto"             # auto | truecolor | 256 | none   (NO_COLOR always wins)
 //! images = true              # inline images (the daemon caches them; Kitty/Sixel/iTerm2/halfblocks)
 //! sort = "activity"          # feed order: activity | newest | replies | likes (S cycles)
+//! view = "cards"             # feed look: cards (the web's default) | list (list + preview; V switches)
 //!
 //! [[files]]                  # one table per synced folder (WebDAV, SYNC-DESIGN Part B)
 //! local = "~/Hubzilla"       # created on the first sync if missing
@@ -67,30 +67,37 @@ impl FilesConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
     pub theme: String,
-    pub frame: FrameKind,
+    /// Ignored: the LCARS frame was removed. Still accepted so old configs load.
+    #[serde(rename = "frame")]
+    pub _frame: Option<String>,
     pub color: ColorSetting,
     pub images: bool,
     pub sort: SortSetting,
+    pub view: FeedView,
+}
+
+/// How the feed shows posts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FeedView {
+    /// Whole posts, one card each (the web's "feed" view).
+    #[default]
+    Cards,
+    /// Compact rows with the selected post beside them.
+    List,
 }
 
 impl Default for UiConfig {
     fn default() -> Self {
         Self {
             theme: "terminal".into(),
-            frame: FrameKind::Plain,
+            _frame: None,
             color: ColorSetting::Auto,
             images: true,
             sort: SortSetting::Activity,
+            view: FeedView::Cards,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum FrameKind {
-    #[default]
-    Plain,
-    Lcars,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
@@ -193,16 +200,17 @@ fn parse_window(s: &str) -> Result<(NaiveTime, NaiveTime)> {
     Ok((t(a)?, t(b)?))
 }
 
-/// `$UTSUKTA_CONFIG`, else `config.toml` in `$UTSUKTA_DATA_DIR` when that is set
+/// `$SOLIDIFIED_TUI_CONFIG`, else `config.toml` in `$SOLIDIFIED_TUI_DATA_DIR` when that is set
 /// (keeps test setups self-contained), else the platform config dir.
 pub fn path() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("UTSUKTA_CONFIG") {
+    if let Some(p) = std::env::var_os("SOLIDIFIED_TUI_CONFIG") {
         return Some(p.into());
     }
-    if let Some(d) = std::env::var_os("UTSUKTA_DATA_DIR") {
+    if let Some(d) = std::env::var_os("SOLIDIFIED_TUI_DATA_DIR") {
         return Some(PathBuf::from(d).join("config.toml"));
     }
-    directories::ProjectDirs::from("", "", "utsukta").map(|p| p.config_dir().join("config.toml"))
+    directories::ProjectDirs::from("", "", "solidified-tui")
+        .map(|p| p.config_dir().join("config.toml"))
 }
 
 /// Loads and validates the config. Errors name the file, so a typo fails loudly
@@ -280,7 +288,7 @@ mod tests {
 
     #[test]
     fn load_defaults_and_rejects_mistakes() {
-        let dir = std::env::temp_dir().join(format!("utsukta-cfg-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("solidified-tui-cfg-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join("config.toml");
         assert!(
@@ -304,15 +312,15 @@ mod tests {
         .unwrap();
         let c = load(Some(&p)).unwrap();
         assert_eq!(
-            (c.ui.frame, c.ui.color),
-            (FrameKind::Lcars, ColorSetting::Ansi256)
+            c.ui.color,
+            ColorSetting::Ansi256,
+            "old `frame` key still loads"
         );
 
         for bad in [
             "[notifications]\ndesktp = false\n",
             "[notifications]\nquiet_hours = \"late\"\n",
             "[notifications]\nmax_individual = 0\n",
-            "[ui]\nframe = \"fancy\"\n",
             "[ui]\nsort = \"hot\"\n",
             "[[files]]\nlocal = \"relative/dir\"\n",
             "[[files]]\nlocal = \"/a/b\"\n[[files]]\nlocal = \"/a/b/c\"\n",

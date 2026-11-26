@@ -182,8 +182,161 @@ async fn send<A: AuthProvider>(
             }
             store.finish_simple(row.id)?;
         }
+        OutboxKind::EventCreate => {
+            let ev: serde_json::Value = serde_json::from_str(&row.body).unwrap_or_default();
+            let landed = match row.state {
+                OutboxState::Unknown => event_exists(client, acct, &ev).await?,
+                _ => false,
+            };
+            if !landed {
+                client.event_create(&ev).await?;
+            }
+            calendar_sent(store, acct, row.id)?;
+        }
+        OutboxKind::EventEdit => {
+            client
+                .event_edit(
+                    parse_id(&row.target)?,
+                    &serde_json::from_str(&row.body).unwrap_or_default(),
+                )
+                .await?;
+            calendar_sent(store, acct, row.id)?;
+        }
+        OutboxKind::EventDelete => {
+            client.event_delete(parse_id(&row.target)?).await?;
+            calendar_sent(store, acct, row.id)?;
+        }
+        OutboxKind::TaskCreate => {
+            let task: serde_json::Value = serde_json::from_str(&row.body).unwrap_or_default();
+            let landed = match row.state {
+                OutboxState::Unknown => client
+                    .tasks(false)
+                    .await?
+                    .as_array()
+                    .is_some_and(|l| l.iter().any(|t| t["summary"] == task["summary"])),
+                _ => false,
+            };
+            if !landed {
+                client.task_create(&task).await?;
+            }
+            calendar_sent(store, acct, row.id)?;
+        }
+        OutboxKind::TaskDone => {
+            // The endpoint toggles, so read first and only send on a difference.
+            let want = row.desired.unwrap_or(true);
+            let r: serde_json::Value = serde_json::from_str(&row.target).unwrap_or_default();
+            let all = client.tasks(true).await?;
+            let current = all.as_array().and_then(|l| {
+                l.iter().find(|t| {
+                    t["source"] == r["source"]
+                        && (if r["source"] == "channel" {
+                            t["id"] == r["id"]
+                        } else {
+                            t["uri"] == r["uri"] && t["calendarId"] == r["calendarId"]
+                        })
+                })
+            });
+            match current {
+                // Gone (deleted elsewhere): nothing left to mark.
+                None => {}
+                Some(t) if t["done"].as_bool() == Some(want) => {}
+                Some(_) => {
+                    if client.task_toggle(&r).await? != want {
+                        return Err(ApiError::Server {
+                            status: 409,
+                            message: "task state changed concurrently".into(),
+                        }
+                        .into());
+                    }
+                }
+            }
+            calendar_sent(store, acct, row.id)?;
+        }
+        OutboxKind::NoteCreate => {
+            // After a lost response, look for a note with the same text.
+            let landed = match row.state {
+                OutboxState::Unknown => client
+                    .get_data("/spa/notes?limit=50")
+                    .await?
+                    .as_array()
+                    .is_some_and(|l| {
+                        l.iter().any(|n| {
+                            fingerprint(n["body"].as_str().unwrap_or("")) == fingerprint(&row.body)
+                        })
+                    }),
+                _ => false,
+            };
+            if !landed {
+                client.note_create(&row.body, "").await?;
+            }
+            notes_sent(store, acct, row.id)?;
+        }
+        OutboxKind::NoteEdit => {
+            client.item_edit(&row.target, &row.body).await?;
+            notes_sent(store, acct, row.id)?;
+        }
+        OutboxKind::NoteDelete => {
+            client.item_delete(&row.target).await?;
+            notes_sent(store, acct, row.id)?;
+        }
+        OutboxKind::WidgetSlot => {
+            // Applied to the hub's current layout, so edits made on the web
+            // to other slots meanwhile survive.
+            let spa = client.spa_prefs().await?;
+            let current = spa["widget_layout"].as_str().unwrap_or_default();
+            let entries = serde_json::from_str(&row.body).unwrap_or_default();
+            let next = crate::set_slot(current, &row.target, &entries);
+            let body = serde_json::from_str(&next).unwrap_or_default();
+            client.save_widget_layout(&body).await?;
+            store.finish_simple(row.id)?;
+        }
     }
     Ok(())
+}
+
+fn parse_id(s: &str) -> Result<i64, ApiError> {
+    s.parse()
+        .map_err(|_| ApiError::Invalid(format!("bad id {s:?}")))
+}
+
+/// A calendar or task write went out: the cached months, upcoming events and
+/// tasks are stale, so the TUI fetches them again.
+fn calendar_sent(store: &mut Store, acct: &Account, id: i64) -> Result<(), SyncError> {
+    store.finish_simple(id)?;
+    for prefix in ["w:cal:", "w:events", "w:tasks"] {
+        store.forget_docs(acct, prefix)?;
+    }
+    Ok(())
+}
+
+/// A notepad write went out: the cached notes and their widgets are stale.
+fn notes_sent(store: &mut Store, acct: &Account, id: i64) -> Result<(), SyncError> {
+    store.finish_simple(id)?;
+    store.forget_docs(acct, "w:note")?;
+    Ok(())
+}
+
+/// Whether an event with this title already starts on the same day (a lost
+/// create that did land).
+async fn event_exists<A: AuthProvider>(
+    client: &Client<A>,
+    acct: &Account,
+    ev: &serde_json::Value,
+) -> Result<bool, SyncError> {
+    let day: String = ev["start"]
+        .as_str()
+        .unwrap_or("")
+        .chars()
+        .take(10)
+        .collect();
+    let path = format!(
+        "/spa/cal/{}?start={day}T00:00:00&end={day}T23:59:59",
+        acct.channel
+    );
+    let list = client.get_data(&path).await?;
+    Ok(list
+        .as_array()
+        .is_some_and(|l| l.iter().any(|e| e["title"] == ev["title"])))
 }
 
 /// Our own recent post with the same text, if the lost request did land.

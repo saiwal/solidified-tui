@@ -62,7 +62,7 @@ pub fn configured(cfg: &[FilesConfig], store: &Store, data_dir: &Path) -> Result
         .collect()
 }
 
-/// One pass of one root; records its result for `utsukta files` and the TUI.
+/// One pass of one root; records its result for `solidified-tui files` and the TUI.
 pub async fn pass(
     store: &Store,
     client: &Arc<Client<SessionAuth>>,
@@ -127,7 +127,7 @@ pub fn print_status(store: &Store, roots: &[Configured]) {
                 println!("  last sync {}: {}", crate::ago(s.at), s.summary);
                 if s.held_deletes > 0 {
                     println!(
-                        "  {} deletes are held for safety; `utsukta files sync --confirm-deletes` runs them",
+                        "  {} deletes are held for safety; `solidified-tui files sync --confirm-deletes` runs them",
                         s.held_deletes
                     );
                 }

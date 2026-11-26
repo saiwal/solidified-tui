@@ -303,6 +303,46 @@ impl Store {
             )
             .optional()
     }
+
+    /// The cached item with this `mid` (a comment's thread top, via `parent_mid`).
+    pub fn item_by_mid(&self, acct: &Account, mid: &str) -> Result<Option<ItemRow>, Error> {
+        self.conn
+            .query_row(
+                &format!(
+                    "SELECT {COLUMNS} FROM items WHERE hub = ?1 AND channel = ?2 AND mid = ?3"
+                ),
+                params![acct.hub, acct.channel, mid],
+                from_row,
+            )
+            .optional()
+    }
+
+    /// Cached posts and comments matching every word of `query` (prefix match,
+    /// in title, body or author name), best match first.
+    pub fn search(&self, acct: &Account, query: &str, limit: u32) -> Result<Vec<ItemRow>, Error> {
+        let Some(m) = fts_query(query) else {
+            return Ok(Vec::new());
+        };
+        let mut st = self.conn.prepare(&format!(
+            "SELECT {COLUMNS} FROM items
+             JOIN (SELECT hub, channel, uuid, rank FROM items_fts WHERE items_fts MATCH ?3) f
+               USING (hub, channel, uuid)
+             WHERE hub = ?1 AND channel = ?2 AND local_state != 'deleted'
+             ORDER BY f.rank LIMIT ?4"
+        ))?;
+        st.query_map(params![acct.hub, acct.channel, m, limit], from_row)?
+            .collect()
+    }
+}
+
+/// User words → an FTS5 query: each word a quoted prefix term (so `"`, `-`,
+/// `:` or `AND` typed by the user are text, never syntax), all required.
+fn fts_query(q: &str) -> Option<String> {
+    let terms: Vec<String> = q
+        .split_whitespace()
+        .map(|w| format!("\"{}\"*", w.replace('"', "\"\"")))
+        .collect();
+    (!terms.is_empty()).then(|| terms.join(" "))
 }
 
 #[cfg(test)]
@@ -422,5 +462,55 @@ pub(crate) mod tests {
         };
         assert!(s.stream(&other, "network", 10, 0).unwrap().is_empty());
         assert!(s.stream(&a, "hq", 10, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_finds_words_follows_edits_and_deletes() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = acct();
+        let mut p = item("p", "2026-01-01 00:00:00", 0);
+        p.body = "Grüße from the [b]Café[/b] meetup".into();
+        s.upsert_stream(&a, "network", &[p.clone()]).unwrap();
+        let mut c = comment("c", "p", "p", "2026-01-01 01:00:00");
+        c.author_name = "Bob Builder".into();
+        s.replace_thread(&a, &p.mid, &[c]).unwrap();
+
+        let ids = |s: &Store, q: &str| -> Vec<String> {
+            s.search(&a, q, 10)
+                .unwrap()
+                .into_iter()
+                .map(|r| r.uuid)
+                .collect()
+        };
+        assert_eq!(
+            ids(&s, "cafe meet"),
+            ["p"],
+            "diacritics folded, prefix, AND"
+        );
+        assert_eq!(ids(&s, "grusse"), Vec::<String>::new(), "ß is not ss");
+        assert_eq!(ids(&s, "bob"), ["c"], "comments and author names");
+        assert!(
+            ids(&s, "\" AND -: (").is_empty(),
+            "syntax is text, not an error"
+        );
+        assert!(ids(&s, "   ").is_empty());
+        assert_eq!(s.item_by_mid(&a, &p.mid).unwrap().unwrap().uuid, "p");
+
+        // Edited on the hub: the index follows.
+        p.body = "moved to the library".into();
+        p.edited = "2026-01-02 00:00:00".into();
+        s.upsert_stream(&a, "network", &[p]).unwrap();
+        assert!(ids(&s, "cafe").is_empty());
+        assert_eq!(ids(&s, "libr"), ["p"]);
+        // Deleted on the hub: hidden.
+        s.replace_thread(&a, "https://hub.example/item/p", &[])
+            .unwrap();
+        assert!(ids(&s, "bob").is_empty());
+        // Other channels don't leak in.
+        let other = Account {
+            channel: "bob".into(),
+            ..a.clone()
+        };
+        assert!(s.search(&other, "libr", 10).unwrap().is_empty());
     }
 }

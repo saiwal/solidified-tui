@@ -1,4 +1,4 @@
-# Handover Prompt: Utsukta Terminal Client (Rust, offline-first, WebDAV file sync)
+# Handover Prompt: Solidified TUI (Rust, offline-first, WebDAV file sync)
 
 You are a senior Rust engineer building a cross-platform terminal application that is a client for the Hubzilla-Solidified SPA API. Read this whole document before writing code. Where this document makes an assumption about the server, **verify it against the repository first** and report mismatches instead of guessing.
 
@@ -35,15 +35,15 @@ A desktop terminal app (Linux, macOS, Windows) that talks to the SPA's own API (
 One binary, subcommands, two long-running roles sharing one SQLite database:
 
 ```
-utsukta (single binary)
-├─ utsukta tui       ratatui UI. Reads SQLite, writes outbox, talks to daemon over IPC.
-├─ utsukta daemon    Sync + notifications + file sync. Always on, tiny.
-└─ utsukta <cmd>     CLI one-shots: login, logout, sync, post, daemon install/uninstall, doctor.
+solidified-tui (single binary)
+├─ solidified-tui tui       ratatui UI. Reads SQLite, writes outbox, talks to daemon over IPC.
+├─ solidified-tui daemon    Sync + notifications + file sync. Always on, tiny.
+└─ solidified-tui <cmd>     CLI one-shots: login, logout, sync, post, daemon install/uninstall, doctor.
 
 shared: SQLite (WAL) + local IPC (unix domain socket on Unix, named pipe on Windows)
 ```
 
-Rationale: notifications and sync must work when the UI is closed, and a resident TUI that polls wastes memory. The daemon is registered as a systemd user unit (Linux), a launchd agent (macOS), and a per-user startup task (Windows). `utsukta daemon install` writes and enables the right one; `uninstall` reverses it.
+Rationale: notifications and sync must work when the UI is closed, and a resident TUI that polls wastes memory. The daemon is registered as a systemd user unit (Linux), a launchd agent (macOS), and a per-user startup task (Windows). `solidified-tui daemon install` writes and enables the right one; `uninstall` reverses it.
 
 The TUI must still work fully (read-only, plus outbox queueing) if the daemon is not running, and should show a clear "daemon not running" indicator with a hint to start or install it.
 
@@ -60,7 +60,7 @@ crates/
   solidified-sync/         pull/push engine for content
   solidified-dav/          WebDAV client + file-sync engine (own crate, see Section 8)
   solidified-render/       BBCode (and/or HTML) -> ratatui text, theme palettes
-  utsukta/                 binary: tui | daemon | cli, IPC, packaging glue
+  solidified-tui/                 binary: tui | daemon | cli, IPC, packaging glue
 docs/
   ARCHITECTURE.md  API-ASSUMPTIONS.md  SERVER-GAPS.md  SYNC-DESIGN.md
 ```
@@ -131,7 +131,7 @@ Implement a minimal DAV client on `reqwest` + `quick-xml` (do not pull a heavy D
   - changed both -> **conflict**: keep both. Remote version stays at the original path, local version is renamed `name (conflict <host> <YYYY-MM-DD>).ext` and uploaded; emit an event and a notification.
   - deleted on one side, unchanged on the other -> propagate the delete, but **move to a local trash folder** instead of unlinking, with a configurable retention period. Never silently destroy data.
   - deleted on one side, changed on the other -> keep the changed copy, restore it on the other side.
-- Safeguards: refuse to propagate a delete of more than N files (default 50 or 20%) in one pass without explicit confirmation; atomic downloads (write to a temp file in the same directory, fsync, rename); `.utsuktaignore` support plus built-in ignores (temp files, `.DS_Store`, `Thumbs.db`, partial-download suffix).
+- Safeguards: refuse to propagate a delete of more than N files (default 50 or 20%) in one pass without explicit confirmation; atomic downloads (write to a temp file in the same directory, fsync, rename); `.solidifiedignore` support plus built-in ignores (temp files, `.DS_Store`, `Thumbs.db`, partial-download suffix).
 - Large files: ranged, resumable downloads; chunk-friendly uploads where the server allows, otherwise a single `PUT` with retry; bandwidth throttle option; configurable concurrency (default 2-3 transfers).
 - Optional **on-demand mode**: list the remote tree and store metadata, but only download file contents when opened or pinned, to keep disk usage low. v1 may implement "selective folders" only, but design the state table so on-demand can be added.
 - Handle: case-insensitive filesystems (macOS, Windows) vs case-sensitive remote, reserved Windows filenames, path length limits, Unicode normalization (NFC/NFD on macOS), symlinks (skip by default), clock skew (rely on ETags and hashes, not timestamps).
@@ -180,7 +180,7 @@ Write `docs/SERVER-GAPS.md` with concrete proposals for anything missing, typica
 
 ## 13. Config and data locations
 
-Use `directories`: config (TOML), data (SQLite, media cache, trash), cache, logs, per platform conventions. Document the schema and config keys. Provide `utsukta doctor` to print versions, paths, daemon status, DB integrity, DAV reachability, notification capability, and image protocol detection.
+Use `directories`: config (TOML), data (SQLite, media cache, trash), cache, logs, per platform conventions. Document the schema and config keys. Provide `solidified-tui doctor` to print versions, paths, daemon status, DB integrity, DAV reachability, notification capability, and image protocol detection.
 
 ## 14. Testing and quality
 
@@ -197,7 +197,7 @@ Use `directories`: config (TOML), data (SQLite, media cache, trash), cache, logs
 ## 16. Delivery order
 
 1. **Discovery**: `API-ASSUMPTIONS.md`, `SERVER-GAPS.md`, `ARCHITECTURE.md` (stop and summarize before coding).
-2. `solidified-api` + `solidified-store`; dev auth provider; read-only TUI Feed from SQLite populated by a manual `utsukta sync`.
+2. `solidified-api` + `solidified-store`; dev auth provider; read-only TUI Feed from SQLite populated by a manual `solidified-tui sync`.
 3. Daemon, IPC, outbox; compose/like/comment working offline.
 4. Notifications; websocket transport with polling fallback.
 5. Renderer completeness, inline images, themes.

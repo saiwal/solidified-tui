@@ -1,5 +1,5 @@
 //! Secrets live only in the OS keyring (handoff §2.6), one entry per
-//! `utsukta / <hub>/<channel>/<kind>`.
+//! `solidified-tui / <hub>/<channel>/<kind>`.
 //!
 //! Call these outside the tokio runtime: the Secret Service backend runs its own.
 
@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use keyring::Entry;
 use solidified_store::Account;
 
-const SERVICE: &str = "utsukta";
+const SERVICE: &str = "solidified-tui";
 
 #[derive(Debug, Clone, Copy)]
 pub enum Kind {

@@ -104,6 +104,11 @@ pub struct Theme {
     pub title: Style,
     /// Selected list row.
     pub selected: Style,
+    /// A soft background for the selected item in a list of posts (the web's
+    /// `bg-elevated`); no background in the terminal theme.
+    pub raised: Style,
+    /// Separators, section rules and thread guides (the web's `rim`).
+    pub rule: Style,
     pub muted: Style,
     pub accent: Style,
     pub danger: Style,
@@ -153,6 +158,8 @@ impl Theme {
             border_focus: Style::new().add_modifier(Modifier::BOLD),
             title: Style::new().add_modifier(Modifier::BOLD),
             selected: Style::new().add_modifier(Modifier::REVERSED),
+            raised: r,
+            rule: Style::new().add_modifier(Modifier::DIM),
             muted: Style::new().add_modifier(Modifier::DIM),
             accent: Style::new().add_modifier(Modifier::BOLD),
             danger: Style::new().add_modifier(Modifier::BOLD),
@@ -201,6 +208,8 @@ impl Theme {
             border_focus: fg(&p.accent)?,
             title: fg(&p.accent)?.add_modifier(Modifier::BOLD),
             selected: Style::new().fg(c(&p.accent_fg)?).bg(c(&p.accent)?),
+            raised: Style::new().bg(c(&p.elevated)?),
+            rule: fg(&p.rim_strong)?,
             muted: fg(&p.muted)?,
             accent: fg(&p.accent)?,
             danger: fg(&p.danger)?.add_modifier(Modifier::BOLD),
@@ -295,7 +304,7 @@ mod tests {
 
     #[test]
     fn user_palette_overrides_and_validates() {
-        let dir = std::env::temp_dir().join(format!("utsukta-theme-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("solidified-tui-theme-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let nord: BTreeMap<String, Palette> = toml::from_str(BUILTIN).unwrap();
         let mut p = nord["nord"].clone();

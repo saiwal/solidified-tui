@@ -1,0 +1,402 @@
+//! Posts and comments laid out on the shared grid (`docs/TUI-DESIGN.md`):
+//! selection gutter, avatar, content column at the measure. Feed cards, list
+//! rows, the list preview and the thread window all use this.
+
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+use chrono::{Datelike, NaiveDateTime, Utc};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use solidified_render::{Options, Rendered, Theme, render};
+use solidified_store::ItemRow;
+
+use super::App;
+use super::widgets::AVATAR_W;
+
+/// Selection gutter width (`▌` + space).
+pub const GUTTER: u16 = 2;
+/// Space between the avatar and the content column.
+const AFTER_AVATAR: u16 = 2;
+/// Longest line of body text, however wide the panel.
+pub const MEASURE: u16 = 76;
+/// Indent per reply level, and the deepest level drawn.
+pub const LEVEL: u16 = 3;
+pub const MAX_LEVEL: usize = 4;
+
+/// Relative, short: `now`, `5m`, `3h`, `2d`, `24 Nov`, `24 Nov 2025`.
+/// `ts` is the hub's UTC `YYYY-MM-DD HH:MM:SS`; anything else is shown as is.
+pub fn when(ts: &str, now: NaiveDateTime) -> String {
+    let Ok(t) = NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S") else {
+        return ts.to_owned();
+    };
+    let secs = (now - t).num_seconds();
+    match secs {
+        s if s < 60 => "now".into(),
+        s if s < 3600 => format!("{}m", s / 60),
+        s if s < 86_400 => format!("{}h", s / 3600),
+        s if s < 7 * 86_400 => format!("{}d", s / 86_400),
+        _ if t.year() == now.year() => t.format("%-d %b").to_string(),
+        _ => t.format("%-d %b %Y").to_string(),
+    }
+}
+
+/// Up to two initials: first letters of the first and last words.
+pub fn initials(name: &str) -> String {
+    let words: Vec<&str> = name.split_whitespace().collect();
+    let first = |w: &str| w.chars().next().map(|c| c.to_uppercase().to_string());
+    match words.as_slice() {
+        [] => "?".into(),
+        [one] => one.chars().take(2).collect::<String>().to_uppercase(),
+        [a, .., b] => format!(
+            "{}{}",
+            first(a).unwrap_or_default(),
+            first(b).unwrap_or_default()
+        ),
+    }
+}
+
+/// The author's picture URL (`author.photo.src` in the hub's item JSON).
+pub fn photo_of(raw_json: &str) -> Option<String> {
+    crate::media::author_photo(raw_json)
+        .filter(|src| src.starts_with("https://") || src.starts_with("http://"))
+}
+
+/// The initials block's style: a theme frame colour chosen by the name, so a
+/// person keeps their colour; reversed in the terminal theme.
+fn pill(t: &Theme, name: &str) -> Style {
+    if t.palette.is_none() || t.frame.is_empty() {
+        return Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD);
+    }
+    let mut h = DefaultHasher::new();
+    name.hash(&mut h);
+    let bg = t.frame[(h.finish() % t.frame.len() as u64) as usize];
+    Style::new()
+        .fg(t.frame_fg)
+        .bg(bg)
+        .add_modifier(Modifier::BOLD)
+}
+
+/// Lines to draw, and the avatars to put over them: (line, x, url).
+#[derive(Default)]
+pub struct Laid {
+    pub lines: Vec<Line<'static>>,
+    pub avatars: Vec<(usize, u16, String)>,
+}
+
+impl Laid {
+    pub fn append(&mut self, other: Laid) {
+        let base = self.lines.len();
+        self.avatars
+            .extend(other.avatars.into_iter().map(|(l, x, u)| (base + l, x, u)));
+        self.lines.extend(other.lines);
+    }
+}
+
+/// How one entry is laid out.
+pub struct Opts {
+    /// Reply level (0 for posts and first-level comments).
+    pub level: usize,
+    /// Thread guides drawn in this entry's left margin (usually `level`).
+    pub guides: usize,
+    pub selected: bool,
+    /// Cut the body after this many lines (`… more`).
+    pub max_lines: Option<usize>,
+    /// Shown in the meta line when a reply sits away from its parent.
+    pub reply_to: Option<String>,
+    /// Panel inner width (selected lines are padded to it).
+    pub width: u16,
+    /// Show "Comment on …"-style context for comments in a post list.
+    pub mark_comment: bool,
+    /// Which time the meta line shows (`commented` under activity sorts).
+    pub use_commented: bool,
+}
+
+/// Width of the left margin before the content column at `level`.
+pub fn content_x(level: usize) -> u16 {
+    GUTTER + LEVEL * level.min(MAX_LEVEL) as u16 + AVATAR_W + AFTER_AVATAR
+}
+
+/// Body width at `level` in a panel `width` wide.
+pub fn body_width(level: usize, width: u16) -> u16 {
+    width.saturating_sub(content_x(level)).clamp(10, MEASURE)
+}
+
+impl App {
+    /// The cached picture of `url`, if it can be drawn now.
+    pub(super) fn picture(&self, url: &str) -> bool {
+        self.picker.is_some() && crate::media::path_for(&self.media_dir, url).exists()
+    }
+
+    /// An item's body rendered at `width` (cached by uuid, edit, width, reveal).
+    pub(super) fn rendered(&mut self, r: &ItemRow, width: u16, reveal: bool) -> Rendered {
+        let key = (r.uuid.clone(), r.edited.clone(), width, reveal);
+        if !self.cache.contains_key(&key) {
+            if self.cache.len() >= super::RENDER_CACHE {
+                self.cache.clear();
+            }
+            let t = &self.theme;
+            let out = render(
+                &r.body,
+                &r.mimetype,
+                &Options {
+                    width,
+                    reveal,
+                    styles: &t.body,
+                    colors: self.color != solidified_render::ColorMode::None,
+                },
+            );
+            self.cache.insert(key.clone(), out);
+        }
+        self.cache[&key].clone()
+    }
+
+    /// Avatar column (4 × 2): a picture slot when cached, else initials.
+    pub(super) fn avatar_cells(&mut self, r: &ItemRow) -> (Option<String>, [Span<'static>; 2]) {
+        let url = match self.photos.get(&r.uuid) {
+            Some(u) => u.clone(),
+            None => {
+                if self.photos.len() > 4096 {
+                    self.photos.clear();
+                }
+                let u = photo_of(&r.raw_json);
+                self.photos.insert(r.uuid.clone(), u.clone());
+                u
+            }
+        };
+        self.person_cells(&r.author_name, url.as_deref())
+    }
+
+    /// Avatar column for anyone: the picture slot when `url` is cached, else
+    /// initials on the name's frame colour.
+    pub(super) fn person_cells(
+        &self,
+        name: &str,
+        url: Option<&str>,
+    ) -> (Option<String>, [Span<'static>; 2]) {
+        let blank = " ".repeat(AVATAR_W as usize);
+        if let Some(u) = url.filter(|u| !u.is_empty() && self.picture(u)) {
+            return (
+                Some(u.to_owned()),
+                [Span::raw(blank.clone()), Span::raw(blank)],
+            );
+        }
+        let style = pill(&self.theme, name);
+        let ini = initials(name);
+        let w = AVATAR_W as usize;
+        (
+            None,
+            [
+                Span::styled(format!("{ini:^w$}"), style),
+                Span::styled(blank, style),
+            ],
+        )
+    }
+
+    /// One post or comment on the grid: meta line, title, body (at the
+    /// measure), action line. At least two lines tall (the avatar's height).
+    pub(super) fn entry(&mut self, r: &ItemRow, o: &Opts) -> (Laid, Rendered) {
+        let t = self.theme.clone();
+        let level = o.level.min(MAX_LEVEL);
+        let bw = body_width(level, o.width);
+        let reveal = self.reveal && o.selected;
+        let rendered = self.rendered(r, bw, reveal);
+        let now = Utc::now().naive_utc();
+        let sep = || Span::styled(" · ", t.rule);
+
+        // Meta line: Name · when · privacy · state.
+        let mut meta = vec![Span::styled(
+            r.author_name.clone(),
+            t.base.add_modifier(Modifier::BOLD),
+        )];
+        meta.push(sep());
+        let ts = if o.use_commented {
+            &r.commented
+        } else {
+            &r.created
+        };
+        meta.push(Span::styled(when(ts, now), t.muted));
+        let has = |f: &str| r.flags.contains(&format!("\"{f}\""));
+        if has("direct_message") {
+            meta.push(sep());
+            meta.push(Span::styled("✉ direct", t.accent));
+        } else if has("private") {
+            meta.push(Span::styled("  🔒", t.muted));
+        }
+        if let Some(who) = &o.reply_to {
+            meta.push(Span::styled(format!("  ↳ {who}"), t.muted));
+        }
+        if o.mark_comment && !r.parent_mid.is_empty() && r.parent_mid != r.mid {
+            meta.push(Span::styled("  ↳ comment", t.muted));
+        }
+        if has("pinned") {
+            meta.push(Span::styled("  📌", t.accent));
+        }
+        if has("starred") {
+            meta.push(Span::styled("  ★", t.accent));
+        }
+        if has("unseen") {
+            meta.push(Span::styled(
+                "  ● new",
+                t.accent.add_modifier(Modifier::BOLD),
+            ));
+        }
+        match r.local_state.as_str() {
+            "pending" => meta.push(Span::styled(
+                "  queued",
+                t.warning.add_modifier(Modifier::ITALIC),
+            )),
+            "failed" => meta.push(Span::styled("  FAILED", t.danger)),
+            _ => {}
+        }
+
+        // Content: title, body (cut), action line.
+        let mut content: Vec<Line<'static>> = vec![Line::from(meta)];
+        if !r.title.is_empty() {
+            content.push(Line::from(Span::styled(r.title.clone(), t.body.heading)));
+        }
+        let max = o.max_lines.unwrap_or(usize::MAX);
+        content.extend(rendered.lines.iter().take(max).cloned());
+        if rendered.lines.len() > max {
+            content.push(Line::from(Span::styled("… more", t.muted)));
+        }
+        let mut counts: Vec<Span<'static>> = Vec::new();
+        if r.like_count > 0 || r.viewer_liked {
+            let you = if r.viewer_liked { " (you)" } else { "" };
+            let style = if r.viewer_liked { t.accent } else { t.muted };
+            counts.push(Span::styled(format!("♥ {}{you}", r.like_count), style));
+        }
+        if r.comment_count > 0 {
+            counts.push(Span::styled(format!("💬 {}", r.comment_count), t.muted));
+        }
+        if !rendered.links.is_empty() {
+            counts.push(Span::styled(
+                format!("🔗 {}", rendered.links.len()),
+                t.muted,
+            ));
+        }
+        if !counts.is_empty() {
+            let mut bar = Vec::new();
+            for (i, c) in counts.into_iter().enumerate() {
+                if i > 0 {
+                    bar.push(Span::raw("  "));
+                }
+                bar.push(c);
+            }
+            content.push(Line::from(bar));
+        }
+        if content.len() < 2 {
+            content.push(Line::default());
+        }
+
+        // Margin: gutter, guides, avatar.
+        let (pic, cells) = self.avatar_cells(r);
+        let guides = o.guides.min(MAX_LEVEL);
+        let mut laid = Laid::default();
+        for (i, line) in content.into_iter().enumerate() {
+            let mut spans = vec![Span::styled(if o.selected { "▌ " } else { "  " }, t.accent)];
+            for _ in 0..guides {
+                spans.push(Span::styled(" │ ", t.rule));
+            }
+            for _ in guides..level {
+                spans.push(Span::raw("   "));
+            }
+            spans.push(match i {
+                0 | 1 => cells[i].clone(),
+                _ => Span::raw(" ".repeat(AVATAR_W as usize)),
+            });
+            spans.push(Span::raw("  "));
+            spans.extend(line.spans);
+            let line = Line::from(spans);
+            laid.lines.push(if o.selected {
+                raise(line, o.width, &t)
+            } else {
+                line
+            });
+        }
+        if let Some(u) = pic {
+            laid.avatars.push((0, GUTTER + LEVEL * level as u16, u));
+        }
+        (laid, rendered)
+    }
+
+    /// A blank line carrying `guides` thread guides (space between entries).
+    pub(super) fn spacer(&self, guides: usize) -> Line<'static> {
+        let t = &self.theme;
+        let mut spans = vec![Span::raw("  ")];
+        for _ in 0..guides.min(MAX_LEVEL) {
+            spans.push(Span::styled(" │ ", t.rule));
+        }
+        Line::from(spans)
+    }
+
+    /// `──── label ────` across the content width.
+    pub(super) fn rule(&self, label: &str, width: u16) -> Line<'static> {
+        let t = &self.theme;
+        let w = (width.saturating_sub(GUTTER) as usize).min(MEASURE as usize + 8);
+        let text = format!(" {label} ");
+        let side = w.saturating_sub(text.chars().count()) / 2;
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled("─".repeat(side), t.rule),
+            Span::styled(text, t.muted),
+            Span::styled("─".repeat(side), t.rule),
+        ])
+    }
+}
+
+/// The selected entry's lines get the `raised` background, padded to the
+/// panel width (a line's style covers only its text otherwise).
+pub fn raise(mut line: Line<'static>, width: u16, t: &Theme) -> Line<'static> {
+    if t.raised == Style::new() {
+        return line;
+    }
+    let used: usize = line.spans.iter().map(|s| s.width()).sum();
+    let pad = (width as usize).saturating_sub(used);
+    for s in line.spans.iter_mut().skip(1) {
+        // The gutter bar keeps the page background; avatar pills keep theirs.
+        if s.style.bg.is_none() {
+            s.style = s.style.patch(t.raised);
+        }
+    }
+    line.spans.push(Span::styled(" ".repeat(pad), t.raised));
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_relative_times() {
+        let now =
+            NaiveDateTime::parse_from_str("2026-11-26 12:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
+        for (ts, want) in [
+            ("2026-11-26 11:59:30", "now"),
+            ("2026-11-26 11:55:00", "5m"),
+            ("2026-11-26 09:00:00", "3h"),
+            ("2026-11-24 12:00:00", "2d"),
+            ("2026-11-02 12:00:00", "2 Nov"),
+            ("2025-12-24 08:00:00", "24 Dec 2025"),
+            ("garbage", "garbage"),
+        ] {
+            assert_eq!(when(ts, now), want, "{ts}");
+        }
+    }
+
+    #[test]
+    fn initials_and_photos() {
+        assert_eq!(initials("Utsukta Spike"), "US");
+        assert_eq!(initials("ann"), "AN");
+        assert_eq!(initials("Mary Ann van Dyke"), "MD");
+        assert_eq!(initials("  "), "?");
+        let raw = r#"{"author":{"photo":{"src":"https://h/photo/profile/m/53"}}}"#;
+        assert_eq!(
+            photo_of(raw).as_deref(),
+            Some("https://h/photo/profile/m/53")
+        );
+        assert_eq!(photo_of("{}"), None);
+        assert_eq!(content_x(0), 8);
+        assert_eq!(content_x(9), content_x(MAX_LEVEL));
+        assert_eq!(body_width(0, 200), MEASURE);
+    }
+}

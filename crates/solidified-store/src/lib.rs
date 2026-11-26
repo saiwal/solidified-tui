@@ -12,7 +12,7 @@ mod outbox;
 use std::path::Path;
 use std::time::Duration;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 pub use chat::{ChatMessageRow, ChatRoomRow};
 pub use connections::ConnectionRow;
@@ -191,6 +191,40 @@ const MIGRATIONS: &[&str] = &[
         author_hash TEXT NOT NULL,
         PRIMARY KEY (hub, channel, room, id)
     );",
+    // 7: offline full-text search over cached items. A standalone FTS table
+    // keyed by (hub, channel, uuid), not external content: `items` has no
+    // INTEGER PRIMARY KEY, so its rowids may change on VACUUM.
+    // ponytail: the triggers' deletes scan items_fts by uuid (UNINDEXED);
+    // fine for a cache of thousands, add a uuid→rowid map if it grows to 100k+.
+    "CREATE VIRTUAL TABLE items_fts USING fts5(
+        hub UNINDEXED, channel UNINDEXED, uuid UNINDEXED, title, body, author_name,
+        tokenize = 'unicode61 remove_diacritics 2'
+    );
+    INSERT INTO items_fts (hub, channel, uuid, title, body, author_name)
+        SELECT hub, channel, uuid, title, body, author_name FROM items;
+    CREATE TRIGGER items_fts_insert AFTER INSERT ON items BEGIN
+        INSERT INTO items_fts (hub, channel, uuid, title, body, author_name)
+        VALUES (new.hub, new.channel, new.uuid, new.title, new.body, new.author_name);
+    END;
+    CREATE TRIGGER items_fts_delete AFTER DELETE ON items BEGIN
+        DELETE FROM items_fts
+        WHERE hub = old.hub AND channel = old.channel AND uuid = old.uuid;
+    END;
+    CREATE TRIGGER items_fts_update AFTER UPDATE OF title, body, author_name ON items
+    WHEN old.title IS NOT new.title OR old.body IS NOT new.body
+      OR old.author_name IS NOT new.author_name BEGIN
+        UPDATE items_fts SET title = new.title, body = new.body, author_name = new.author_name
+        WHERE hub = new.hub AND channel = new.channel AND uuid = new.uuid;
+    END;",
+    // 8: small hub documents kept as JSON (nav, widget layout).
+    "CREATE TABLE hub_docs (
+        hub TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (hub, channel, key)
+    );",
 ];
 
 /// One `(hub, channel)` identity (ARCHITECTURE §3).
@@ -245,12 +279,55 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Stores a hub document (raw JSON) under `key`.
+    pub fn put_doc(&self, acct: &Account, key: &str, value: &str) -> Result<(), Error> {
+        self.conn.execute(
+            "INSERT INTO hub_docs (hub, channel, key, value) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (hub, channel, key) DO UPDATE SET
+               value = excluded.value, fetched_at = datetime('now')",
+            params![acct.hub, acct.channel, key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Drops a stored hub document (its source changed; fetch it again).
+    pub fn forget_doc(&self, acct: &Account, key: &str) -> Result<(), Error> {
+        self.conn.execute(
+            "DELETE FROM hub_docs WHERE hub = ?1 AND channel = ?2 AND key = ?3",
+            params![acct.hub, acct.channel, key],
+        )?;
+        Ok(())
+    }
+
+    /// Drops every stored hub document whose key starts with `prefix`.
+    pub fn forget_docs(&self, acct: &Account, prefix: &str) -> Result<(), Error> {
+        self.conn.execute(
+            "DELETE FROM hub_docs WHERE hub = ?1 AND channel = ?2 AND substr(key, 1, length(?3)) = ?3",
+            params![acct.hub, acct.channel, prefix],
+        )?;
+        Ok(())
+    }
+
+    /// A stored hub document and its age in seconds.
+    pub fn doc(&self, acct: &Account, key: &str) -> Result<Option<(String, i64)>, Error> {
+        self.conn
+            .query_row(
+                "SELECT value, CAST(strftime('%s', 'now') - strftime('%s', fetched_at) AS INTEGER)
+                 FROM hub_docs WHERE hub = ?1 AND channel = ?2 AND key = ?3",
+                params![acct.hub, acct.channel, key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+}
+
 fn migrate(conn: &mut Connection) -> Result<(), Error> {
     let applied: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let applied = usize::try_from(applied).unwrap_or(usize::MAX);
     if applied > MIGRATIONS.len() {
         return Err(Error::InvalidParameterName(format!(
-            "database schema version {applied} is newer than this build ({}); upgrade utsukta",
+            "database schema version {applied} is newer than this build ({}); upgrade solidified-tui",
             MIGRATIONS.len()
         )));
     }
@@ -275,7 +352,8 @@ pub(crate) mod tests {
 
     #[test]
     fn migrations_are_idempotent_and_reject_newer_schemas() {
-        let dir = std::env::temp_dir().join(format!("utsukta-store-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("solidified-tui-store-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.db");
         Store::open(&path).unwrap();
@@ -307,6 +385,21 @@ pub(crate) mod tests {
             .query_row("SELECT viewer_liked FROM items", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, 0);
+    }
+
+    #[test]
+    fn docs_roundtrip_per_account() {
+        let s = Store::open_in_memory().unwrap();
+        assert_eq!(s.doc(&acct(), "nav").unwrap(), None);
+        s.put_doc(&acct(), "nav", "{}").unwrap();
+        s.put_doc(&acct(), "nav", "{\"a\":1}").unwrap();
+        let (v, age) = s.doc(&acct(), "nav").unwrap().unwrap();
+        assert_eq!((v.as_str(), age < 5), ("{\"a\":1}", true));
+        let other = Account {
+            channel: "bob".into(),
+            ..acct()
+        };
+        assert_eq!(s.doc(&other, "nav").unwrap(), None);
     }
 
     #[test]

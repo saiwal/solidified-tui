@@ -7,7 +7,9 @@ pub use flush::{FlushReport, UNKNOWN_DELAY, flush_outbox};
 pub use transport::{POLL_IDLE, POLL_WATCHED, PollingTransport, Transport, store_notifications};
 
 use solidified_api::{ApiError, AuthProvider, Client, Item, Order};
-use solidified_store::{Account, ChatMessageRow, ChatRoomRow, ConnectionRow, ItemRow, Store};
+use solidified_store::{
+    Account, ChatMessageRow, ChatRoomRow, ConnectionRow, ItemRow, OutboxKind, Store,
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum SyncError {
@@ -41,14 +43,51 @@ pub async fn pull_network<A: AuthProvider>(
     store: &mut Store,
     acct: &Account,
 ) -> Result<PullReport, SyncError> {
+    pull_stream(client, store, acct, "network").await
+}
+
+/// Same as `pull_network`, for the direct-message stream (`dm=1`), stored as
+/// stream `"direct"`.
+pub async fn pull_direct<A: AuthProvider>(
+    client: &Client<A>,
+    store: &mut Store,
+    acct: &Account,
+) -> Result<PullReport, SyncError> {
+    pull_stream(client, store, acct, "direct").await
+}
+
+/// Same as `pull_network`, for our own channel's wall (`/spa/channel/:nick`,
+/// pinned posts first), stored as stream `"channel"`.
+pub async fn pull_channel<A: AuthProvider>(
+    client: &Client<A>,
+    store: &mut Store,
+    acct: &Account,
+) -> Result<PullReport, SyncError> {
+    pull_stream(client, store, acct, "channel").await
+}
+
+async fn pull_stream<A: AuthProvider>(
+    client: &Client<A>,
+    store: &mut Store,
+    acct: &Account,
+    stream: &str,
+) -> Result<PullReport, SyncError> {
     let mut report = PullReport::default();
     let mut start = 0;
     while report.pages < MAX_PAGES {
-        let page = client.network(start, Order::Commented).await?;
+        let page = match stream {
+            "direct" => client.direct(start, Order::Commented).await?,
+            "channel" => {
+                client
+                    .channel(&acct.channel, start, Order::Commented)
+                    .await?
+            }
+            _ => client.network(start, Order::Commented).await?,
+        };
         report.pages += 1;
         report.fetched += page.items.len();
         let rows: Vec<ItemRow> = page.items.iter().map(item_row).collect();
-        let changed = store.upsert_stream_changed(acct, "network", &rows)?;
+        let changed = store.upsert_stream_changed(acct, stream, &rows)?;
         report.changed += changed.len();
         // Comments of changed threads (SYNC-DESIGN A1), bounded per pull.
         for it in page
@@ -116,12 +155,27 @@ pub async fn sync_account<A: AuthProvider>(
     now: i64,
 ) -> Result<(FlushReport, PullReport), SyncError> {
     let flushed = flush_outbox(client, store, acct, now).await?;
-    let pulled = pull_network(client, store, acct).await?;
+    let mut pulled = pull_network(client, store, acct).await?;
+    for r in [
+        pull_direct(client, store, acct).await?,
+        pull_channel(client, store, acct).await?,
+    ] {
+        pulled.pages += r.pages;
+        pulled.fetched += r.fetched;
+        pulled.changed += r.changed;
+        pulled.threads += r.threads;
+    }
     let stale = store
         .connections_age(acct)?
         .is_none_or(|age| age > CONNECTIONS_EVERY);
     if flushed.connections_changed || stale {
         pull_connections(client, store, acct).await?;
+    }
+    if store
+        .doc(acct, "nav")?
+        .is_none_or(|(_, age)| age > HUB_DOCS_EVERY)
+    {
+        pull_nav(client, store, acct).await?;
     }
     Ok((flushed, pulled))
 }
@@ -180,6 +234,253 @@ pub async fn pull_chat<A: AuthProvider>(
     Ok(store.add_chat_messages(acct, room, &rows, &present.join(", "), &page.viewer_hash)?)
 }
 
+/// How old the cached nav, widget layout and saved searches may get.
+pub const HUB_DOCS_EVERY: i64 = 30 * 60;
+
+/// Caches the hub documents the TUI's layout needs, in `hub_docs`: the parts
+/// of `/spa/nav` the nav column uses (`"nav"`), the shared widget layout
+/// (`"widget_layout"`, `""` when never customised), the post/composer window
+/// modes (`"spa_prefs"`) and the saved searches (`"saved_searches"`).
+pub async fn pull_nav<A: AuthProvider>(
+    client: &Client<A>,
+    store: &mut Store,
+    acct: &Account,
+) -> Result<(), SyncError> {
+    let d = client.nav().await?;
+    let keep: serde_json::Map<String, serde_json::Value> = [
+        "banner",
+        "pinned",
+        "pinned_paths",
+        "featured",
+        "installed_apps",
+    ]
+    .into_iter()
+    .filter_map(|k| d.get(k).map(|v| (k.to_owned(), v.clone())))
+    .collect();
+    store.put_doc(acct, "nav", &serde_json::Value::Object(keep).to_string())?;
+    let spa = client.spa_prefs().await?;
+    let mut layout = spa["widget_layout"].as_str().unwrap_or_default().to_owned();
+    // Edits not sent yet stay visible on top of the hub's copy.
+    for r in store.outbox_open(acct)? {
+        if r.kind == OutboxKind::WidgetSlot {
+            layout = set_slot(&layout, &r.target, &json_or_null(&r.body));
+        }
+    }
+    store.put_doc(acct, "widget_layout", &layout)?;
+    let modes = serde_json::json!({
+        "post_mode": spa["post_mode"],
+        "composer_mode": spa["composer_mode"],
+    });
+    store.put_doc(acct, "spa_prefs", &modes.to_string())?;
+    let saved = client.saved_searches().await?;
+    store.put_doc(acct, "saved_searches", &saved.to_string())?;
+    Ok(())
+}
+
+/// Read-only hub documents the TUI's widgets show, by name (the TUI asks for
+/// names, never paths). Cached in `hub_docs` as `w:<name>`.
+pub fn widget_doc_path(name: &str, nick: &str) -> Option<String> {
+    Some(match name {
+        "birthdays" => "/spa/connections/birthdays".into(),
+        "scheduled" => "/spa/scheduled".into(),
+        "channel_activities" => "/spa/channel-activities".into(),
+        "delivery" => "/spa/delivery".into(),
+        "tasks" => "/spa/tasks".into(),
+        "account" => "/spa/settings/account".into(),
+        // core's datetime_convert takes relative times (`Handlers/Cal.php`).
+        "events" => format!("/spa/cal/{nick}?start=now&end=%2B30%20days"),
+        "activity" => format!("/spa/profile/{nick}/activity"),
+        // The channel page's widgets (`Handlers/Profile.php`, `StreamWidgets.php`).
+        "profile" => format!("/spa/profile/{nick}"),
+        "tags" | "categories" | "archive" => {
+            format!("/spa/stream-widgets/{name}?channel_nick={nick}")
+        }
+        "popular" => format!("/spa/stream-widgets/popular?channel_nick={nick}&limit=5"),
+        // The notepad page and its widgets (`Handlers/Notes.php`; notes are
+        // owner-only, so no nick).
+        "notes" => "/spa/notes?limit=50".into(),
+        "note_tags" | "note_categories" | "note_archive" => {
+            format!("/spa/stream-widgets/{}?type=notes", &name[5..])
+        }
+        // One month of the calendar view: `cal:YYYY-MM`.
+        m if m.starts_with("cal:") => {
+            let (y, mo) = m[4..].split_once('-')?;
+            let (y, mo): (u32, u32) = (y.parse().ok()?, mo.parse().ok()?);
+            if m.len() != 11 || !(1..=12).contains(&mo) {
+                return None;
+            }
+            let (ny, nm) = if mo == 12 { (y + 1, 1) } else { (y, mo + 1) };
+            format!("/spa/cal/{nick}?start={y:04}-{mo:02}-01&end={ny:04}-{nm:02}-01")
+        }
+        _ => return None,
+    })
+}
+
+/// Percent-encodes a query value (RFC 3986 unreserved characters kept).
+fn enc(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// The path a per-placement widget's settings ask for, as the web builds it:
+/// RSS (`/spa/rss-feed`), weather (`/spa/weather`), and the stream cards
+/// (`/spa/network`, `hq/widgets/FilterPostsWidget.tsx` `filterParams`;
+/// saved-search cards use that search's params). `None`: not set up.
+pub fn instance_doc_path(
+    id: &str,
+    c: &serde_json::Value,
+    saved: &serde_json::Value,
+) -> Option<String> {
+    let s = |k: &str| c[k].as_str().unwrap_or("");
+    let query = |p: &[(String, String)]| {
+        p.iter()
+            .map(|(k, v)| format!("{}={}", enc(k), enc(v)))
+            .collect::<Vec<_>>()
+            .join("&")
+    };
+    let mut p: Vec<(String, String)> = Vec::new();
+    match id {
+        "blocks.rss" if !s("url").is_empty() => {
+            let n = c["count"].as_u64().unwrap_or(5).clamp(1, 20);
+            Some(format!("/spa/rss-feed?url={}&limit={n}", enc(s("url"))))
+        }
+        "blocks.weather" if !s("location").is_empty() => {
+            let unit = if s("unit") == "f" { "f" } else { "c" };
+            Some(format!(
+                "/spa/weather?place={}&unit={unit}",
+                enc(s("location"))
+            ))
+        }
+        "hq.filter_posts" => {
+            if !s("preset").is_empty() {
+                p.push((s("preset").into(), "1".into()));
+            }
+            match s("scope").split_once(':') {
+                _ if s("scope") == "forums" => p.push(("forums".into(), "1".into())),
+                Some(("g", gid)) => p.push(("gid".into(), gid.into())),
+                Some(("f", cid)) => {
+                    p.push(("cid".into(), cid.into()));
+                    p.push(("xchan_label".into(), s("scopeLabel").into()));
+                }
+                _ => {}
+            }
+            if c["unseen"].as_bool() == Some(true) {
+                p.push(("unseen".into(), "1".into()));
+            }
+            Some(format!("/spa/network?{}", query(&p)))
+        }
+        "hq.saved_search_posts" => {
+            let id = c["searchId"].as_i64()?;
+            let search = saved
+                .as_array()?
+                .iter()
+                .find(|x| x["id"].as_i64() == Some(id))?;
+            for (k, v) in search["params"].as_object()? {
+                let v = match v {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                p.push((k.clone(), v));
+            }
+            if c["unseen"].as_bool() == Some(true) {
+                p.push(("unseen".into(), "1".into()));
+            }
+            Some(format!("/spa/network?{}", query(&p)))
+        }
+        _ => None,
+    }
+}
+
+/// A layout entry by instance key, anywhere in the layout: (widget id, config).
+fn layout_entry(layout: &serde_json::Value, key: &str) -> Option<(String, serde_json::Value)> {
+    layout["modules"]
+        .as_object()?
+        .values()
+        .filter_map(serde_json::Value::as_object)
+        .flat_map(|slots| slots.values())
+        .filter_map(serde_json::Value::as_array)
+        .flatten()
+        .find(|e| e["key"].as_str() == Some(key))
+        .map(|e| {
+            (
+                e["id"].as_str().unwrap_or("").to_owned(),
+                e["config"].clone(),
+            )
+        })
+}
+
+/// Fetches one widget document into `hub_docs` (`w:<name>`): a shared one
+/// (`widget_doc_path`), or `i:<instance key>`, whose request is built from that
+/// entry's settings in the cached layout (so callers name an entry, never a URL).
+pub async fn pull_widget_doc<A: AuthProvider>(
+    client: &Client<A>,
+    store: &mut Store,
+    acct: &Account,
+    name: &str,
+) -> Result<(), SyncError> {
+    let cached = |k: &str| -> Result<serde_json::Value, SyncError> {
+        Ok(store
+            .doc(acct, k)?
+            .and_then(|(v, _)| serde_json::from_str(&v).ok())
+            .unwrap_or_default())
+    };
+    let path = match name.strip_prefix("i:") {
+        Some(key) => layout_entry(&cached("widget_layout")?, key).and_then(|(id, c)| {
+            instance_doc_path(&id, &c, &cached("saved_searches").unwrap_or_default())
+        }),
+        None => widget_doc_path(name, &acct.channel),
+    }
+    .ok_or_else(|| ApiError::Invalid(format!("unknown widget document {name:?}")))?;
+    let data = client.get_data(&path).await?;
+    store.put_doc(acct, &format!("w:{name}"), &data.to_string())?;
+    Ok(())
+}
+
+fn json_or_null(s: &str) -> serde_json::Value {
+    serde_json::from_str(s).unwrap_or_default()
+}
+
+/// The shared widget layout (pconfig `spa/widget_layout`, a JSON string; ""
+/// when never customised) with one `module/slot` set to `entries`, or reset to
+/// the registry defaults when `entries` is null, like the web's
+/// `saveSlotLayout`. Returns "" once nothing is customised any more.
+pub fn set_slot(layout: &str, target: &str, entries: &serde_json::Value) -> String {
+    use serde_json::{Map, Value, json};
+    let (module, slot) = target.split_once('/').unwrap_or((target, ""));
+    let mut l: Value = serde_json::from_str(layout).unwrap_or_default();
+    if l["version"] != 1 || !l["modules"].is_object() {
+        // Nothing usable, or PHP's empty map (`[]`).
+        l = json!({"version": 1, "modules": {}});
+    }
+    let modules = l["modules"].as_object_mut().expect("set above");
+    let slots = modules
+        .entry(module)
+        .or_insert_with(|| Value::Object(Map::new()));
+    if !slots.is_object() {
+        *slots = Value::Object(Map::new());
+    }
+    let slots = slots.as_object_mut().expect("set above");
+    if entries.is_null() {
+        slots.remove(slot);
+    } else {
+        slots.insert(slot.to_owned(), entries.clone());
+    }
+    if slots.is_empty() {
+        modules.remove(module);
+    }
+    if modules.is_empty() {
+        String::new()
+    } else {
+        l.to_string()
+    }
+}
+
 /// Replaces the cached connection list with the hub's.
 pub async fn pull_connections<A: AuthProvider>(
     client: &Client<A>,
@@ -207,4 +508,82 @@ pub async fn pull_connections<A: AuthProvider>(
         .collect();
     store.replace_connections(acct, &rows)?;
     Ok(rows.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::set_slot;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn set_slot_edits_one_slot_and_resets_to_nothing() {
+        let l = set_slot(
+            "",
+            "network/right",
+            &json!(["a", {"id": "b", "key": "b#1"}]),
+        );
+        let l = set_slot(&l, "hq/header", &json!([]));
+        let v: Value = serde_json::from_str(&l).unwrap();
+        assert_eq!(v["version"], 1);
+        assert_eq!(v["modules"]["network"]["right"][1]["key"], "b#1");
+        assert_eq!(
+            v["modules"]["hq"]["header"],
+            json!([]),
+            "empty = removed all"
+        );
+        let l = set_slot(&l, "hq/header", &Value::Null);
+        assert!(!l.contains("hq"), "reset drops the module");
+        assert_eq!(set_slot(&l, "network/right", &Value::Null), "");
+        // PHP encodes an empty modules map as [].
+        let php = r#"{"version":1,"modules":[]}"#;
+        assert!(set_slot(php, "chat/right", &json!(["x"])).contains("\"chat\""));
+    }
+
+    #[test]
+    fn per_placement_requests_follow_the_web() {
+        use super::{instance_doc_path, layout_entry};
+        let saved =
+            json!([{"id": 7, "label": "rust", "params": {"search": "rust & go", "star": 1}}]);
+        let p = |id, c| instance_doc_path(id, &c, &saved);
+        assert_eq!(
+            p(
+                "blocks.rss",
+                json!({"url": "https://e.org/feed?a=1", "count": 3})
+            )
+            .unwrap(),
+            "/spa/rss-feed?url=https%3A%2F%2Fe.org%2Ffeed%3Fa%3D1&limit=3"
+        );
+        assert_eq!(
+            p(
+                "blocks.weather",
+                json!({"location": "New York", "unit": "f"})
+            )
+            .unwrap(),
+            "/spa/weather?place=New%20York&unit=f"
+        );
+        assert_eq!(
+            p(
+                "hq.filter_posts",
+                json!({"preset": "star", "scope": "g:4", "unseen": true})
+            )
+            .unwrap(),
+            "/spa/network?star=1&gid=4&unseen=1"
+        );
+        assert_eq!(
+            p("hq.saved_search_posts", json!({"searchId": 7})).unwrap(),
+            "/spa/network?search=rust%20%26%20go&star=1"
+        );
+        assert_eq!(p("hq.saved_search_posts", json!({"searchId": 8})), None);
+        assert_eq!(p("blocks.rss", json!({})), None, "not set up");
+        let l = json!({"version": 1, "modules": {"hq": {"right": [
+            {"id": "blocks.rss", "key": "blocks.rss#ab", "config": {"url": "u"}}]}}});
+        assert_eq!(layout_entry(&l, "blocks.rss#ab").unwrap().0, "blocks.rss");
+        use super::widget_doc_path;
+        assert_eq!(
+            widget_doc_path("cal:2026-12", "me").unwrap(),
+            "/spa/cal/me?start=2026-12-01&end=2027-01-01"
+        );
+        assert_eq!(widget_doc_path("cal:2026-13", "me"), None);
+        assert_eq!(widget_doc_path("cal:2026-1/x", "me"), None);
+    }
 }

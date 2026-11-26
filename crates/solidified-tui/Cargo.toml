@@ -1,5 +1,5 @@
 [package]
-name = "utsukta"
+name = "solidified-tui"
 description = "Terminal client for Hubzilla-Solidified: tui, daemon and CLI."
 version.workspace = true
 edition.workspace = true
@@ -17,6 +17,8 @@ tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
 anyhow = "1.0.104"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+# Named timezones for the clock widget, read from the system tz database (/usr/share/zoneinfo).
+tzfile = "0.1.3"
 serde.workspace = true
 toml = "1.2.2"
 unicode-width = "0.2.3"
