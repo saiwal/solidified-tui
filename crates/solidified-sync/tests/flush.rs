@@ -353,3 +353,54 @@ async fn unreachable_hub_retries_later_without_marking_unknown() {
     );
     assert!(store.due(&acct, NOW).unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a_new_dm_goes_to_its_recipients_only_and_stays_among_dms() {
+    let mut h = setup(Duration::from_secs(5)).await;
+    let a = addr(&h);
+    // Only contact_allow: what makes core store it as a DM (`NewDmPane.tsx`).
+    Mock::given(method("POST"))
+        .and(path("/spa/item"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "scope": "custom", "contact_allow": ["h1", "h2"], "group_allow": [], "title": "Hi"
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"post": server_item("dm-srv", "psst", "2026-01-01 00:00:00", &a, false, 0)}
+        })))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    let dm = Action::Dm {
+        to: r#"["h1","h2"]"#.into(),
+        title: "Hi".into(),
+        body: "psst".into(),
+    };
+    h.store.enqueue(&h.acct, &dm).unwrap();
+    assert_eq!(h.store.stream(&h.acct, "direct", 10, 0).unwrap().len(), 1);
+    assert!(
+        h.store
+            .stream(&h.acct, "network", 10, 0)
+            .unwrap()
+            .is_empty()
+    );
+    flush_outbox(&h.client, &mut h.store, &h.acct, NOW)
+        .await
+        .unwrap();
+    assert!(states(&h).is_empty());
+    let dms = h.store.stream(&h.acct, "direct", 10, 0).unwrap();
+    assert_eq!(dms.len(), 1);
+    assert_eq!(dms[0].uuid, "dm-srv");
+    assert!(
+        h.store
+            .stream(&h.acct, "network", 10, 0)
+            .unwrap()
+            .is_empty()
+    );
+
+    // A discarded DM's text goes back to that DM's composer draft.
+    let id = h.store.enqueue(&h.acct, &dm).unwrap();
+    h.store.discard(&h.acct, id).unwrap();
+    let drafts = h.store.drafts(&h.acct).unwrap();
+    assert_eq!(drafts[0].0, r#"dm:["h1","h2"]"#);
+    assert!(h.store.stream(&h.acct, "direct", 10, 0).unwrap().len() == 1);
+}

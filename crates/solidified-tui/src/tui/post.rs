@@ -42,7 +42,11 @@ pub fn when(ts: &str, now: NaiveDateTime) -> String {
 
 /// Up to two initials: first letters of the first and last words.
 pub fn initials(name: &str) -> String {
-    let words: Vec<&str> = name.split_whitespace().collect();
+    // Words that start with a letter or digit: "(Hubzilla)", "⁂" and emoji don't count.
+    let words: Vec<&str> = name
+        .split_whitespace()
+        .filter(|w| w.chars().next().is_some_and(char::is_alphanumeric))
+        .collect();
     let first = |w: &str| w.chars().next().map(|c| c.to_uppercase().to_string());
     match words.as_slice() {
         [] => "?".into(),
@@ -389,6 +393,7 @@ mod tests {
         assert_eq!(initials("ann"), "AN");
         assert_eq!(initials("Mary Ann van Dyke"), "MD");
         assert_eq!(initials("  "), "?");
+        assert_eq!(initials("Der Pepe (Hubzilla) ⁂"), "DP");
         let raw = r#"{"author":{"photo":{"src":"https://h/photo/profile/m/53"}}}"#;
         assert_eq!(
             photo_of(raw).as_deref(),

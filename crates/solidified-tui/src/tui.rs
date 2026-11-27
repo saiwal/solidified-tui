@@ -3,14 +3,19 @@
 
 mod calendar;
 mod collection;
+mod directory;
 mod draw;
 mod editor;
 mod nav;
 mod notepad;
+mod palette;
+mod photos;
 mod post;
+mod recipients;
 mod settings;
 mod widgets;
 mod widgets_gen;
+mod wiki;
 mod windows;
 
 use std::collections::HashMap;
@@ -47,6 +52,9 @@ const NOTIFICATIONS_SHOWN: u32 = 100;
 /// Rendered bodies kept for quick re-display (selection moves back and forth).
 const RENDER_CACHE: usize = 64;
 /// Widget documents older than this (seconds) are fetched again when shown.
+/// How often a TUI without a daemon looks for one (a failed connect to a
+/// local socket costs next to nothing).
+const DAEMON_RETRY: Duration = Duration::from_secs(10);
 const DOC_STALE: i64 = 10 * 60;
 
 /// The account's own address (`channel@host`), as authors appear on items.
@@ -163,6 +171,9 @@ enum Mode {
     Notepad {
         sel: usize,
     },
+    Wiki(wiki::Wiki),
+    Directory(directory::Dir),
+    Photos(photos::Photos),
     /// The articles or cards page: selected item, reader scroll.
     Collection {
         coll: collection::Coll,
@@ -224,19 +235,19 @@ enum ConnFilter {
 }
 
 impl ConnFilter {
-    fn next(self) -> Self {
-        match self {
-            ConnFilter::All => ConnFilter::Pending,
-            ConnFilter::Pending => ConnFilter::Forums,
-            ConnFilter::Forums => ConnFilter::All,
-        }
+    const ALL: [ConnFilter; 3] = [ConnFilter::All, ConnFilter::Pending, ConnFilter::Forums];
+
+    /// The neighbour in the header's switcher (`step` ±1, wrapping).
+    fn step(self, step: isize) -> Self {
+        let i = Self::ALL.iter().position(|f| *f == self).unwrap_or(0) as isize;
+        Self::ALL[(i + step).rem_euclid(Self::ALL.len() as isize) as usize]
     }
 
     fn label(self) -> &'static str {
         match self {
-            ConnFilter::All => "all",
-            ConnFilter::Pending => "pending requests",
-            ConnFilter::Forums => "forums",
+            ConnFilter::All => "All",
+            ConnFilter::Pending => "Pending",
+            ConnFilter::Forums => "Forums",
         }
     }
 
@@ -301,7 +312,11 @@ struct App {
     unread: u32,
     mode: Mode,
     daemon: Daemon,
+    /// The current message, shown as a toast (`draw::toast`) until
+    /// `toast_until`; every view sets it, `sync_toast` times it.
     notice: Option<String>,
+    /// The toast's text and when it goes away.
+    toast: Option<(String, Instant)>,
     socket: PathBuf,
     tx: Sender<Msg>,
     // Look.
@@ -425,6 +440,26 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
+        // Queued saves show at once; queued removals are gone already.
+        for r in &open {
+            match r.kind {
+                OutboxKind::SavedSearchAdd if !self.saved.iter().any(|s| s.0 == r.target) => {
+                    let q: Value = serde_json::from_str(&r.body).unwrap_or_default();
+                    let q = q["search"].as_str().unwrap_or(&r.target).to_owned();
+                    self.saved.insert(0, (r.target.clone(), q));
+                }
+                OutboxKind::SavedSearchDelete => {
+                    let gone: Vec<String> = self
+                        .saved_ids
+                        .iter()
+                        .filter(|(id, _)| id.to_string() == r.target)
+                        .map(|(_, l)| l.clone())
+                        .collect();
+                    self.saved.retain(|s| !gone.contains(&s.0));
+                }
+                _ => {}
+            }
+        }
         let prefs = doc("spa_prefs")?.unwrap_or_default();
         self.post_mode = WinMode::parse(prefs["post_mode"].as_str().unwrap_or(""));
         self.composer_mode = WinMode::parse(prefs["composer_mode"].as_str().unwrap_or(""));
@@ -512,12 +547,17 @@ impl App {
     }
 
     /// How long the event loop may sleep: a visible running pomodoro ticks
-    /// every second, a clock or countdown every minute, else no timer at all.
+    /// every second, a clock or countdown every minute, a missing daemon is
+    /// looked for every `DAEMON_RETRY`, else no timer at all.
     fn tick(&self) -> Option<Duration> {
         let p = self.page();
         let all = [&p.top, &p.footer, &p.right, &p.left_bottom];
         let placed = all.iter().flat_map(|v| v.iter());
-        let mut tick = None;
+        let mut tick = matches!(self.daemon, Daemon::NotRunning).then_some(DAEMON_RETRY);
+        if let Some((_, until)) = &self.toast {
+            let t = until.saturating_duration_since(Instant::now());
+            tick = Some(tick.map_or(t, |x| x.min(t)));
+        }
         for w in placed {
             match w.kind() {
                 Kind::Pomodoro if self.pomodoro.get(&w.key).is_some_and(|s| s.since.is_some()) => {
@@ -525,7 +565,8 @@ impl App {
                 }
                 Kind::Clock => {
                     let secs = chrono::Utc::now().timestamp().rem_euclid(60) as u64;
-                    tick = Some(Duration::from_secs(60 - secs));
+                    let t = Duration::from_secs(60 - secs);
+                    tick = Some(tick.map_or(t, |x| x.min(t)));
                 }
                 _ => {}
             }
@@ -533,21 +574,50 @@ impl App {
         tick
     }
 
+    /// Times the toast: a new notice shows for 4 s (the web's default), longer
+    /// for long text (about 15 characters a second), then clears itself.
+    fn sync_toast(&mut self) {
+        let now = Instant::now();
+        match (&self.notice, &self.toast) {
+            (None, _) => self.toast = None,
+            (Some(n), Some((t, until))) if n == t => {
+                if *until <= now {
+                    self.notice = None;
+                    self.toast = None;
+                }
+            }
+            (Some(n), _) => {
+                let secs = (n.chars().count() as u64 / 15).max(4);
+                self.toast = Some((n.clone(), now + Duration::from_secs(secs)));
+            }
+        }
+    }
+
     /// Asks the daemon for the hub documents this page's widgets show, when
     /// missing or older than `DOC_STALE`; each at most every 5 s, so reloads
     /// while a fetch is in flight don't ask twice (a failed fetch sends no
     /// event, so nothing loops).
+    /// The hub docs the main view itself shows (widgets aside).
+    fn view_docs(&self) -> Vec<String> {
+        match &self.mode {
+            Mode::Calendar(c) => vec![c.doc()],
+            Mode::Notepad { .. } => vec!["notes".into()],
+            Mode::Collection { coll, .. } => vec![coll.plural().into()],
+            Mode::Wiki(v) => v.docs(self),
+            Mode::Directory(d) => vec![d.doc()],
+            Mode::Photos(p) => vec![p.doc()],
+            Mode::Feed if self.stream == "pubstream" => vec!["pubstream".into()],
+            Mode::Feed if self.stream == "direct" => vec!["dm_recipients".into()],
+            _ => Vec::new(),
+        }
+    }
+
     pub(super) fn want_docs(&mut self, a: &Account) {
         if !matches!(self.daemon, Daemon::Running { .. }) {
             return;
         }
         let p = self.page();
-        let month = match &self.mode {
-            Mode::Calendar(c) => Some(c.doc()),
-            Mode::Notepad { .. } => Some("notes".into()),
-            Mode::Collection { coll, .. } => Some(coll.plural().into()),
-            _ => None,
-        };
+        let month = self.view_docs();
         let mut docs = Vec::new();
         for d in [p.top, p.footer, p.right, p.left_bottom]
             .concat()
@@ -687,6 +757,18 @@ impl App {
         ok
     }
 
+    /// A daemon started after the TUI (or restarted): connect, then catch up
+    /// on what it may have changed and on this page's docs.
+    fn find_daemon(&mut self) -> Result<()> {
+        if matches!(self.daemon, Daemon::NotRunning) && self.connect_daemon() {
+            self.reload()?;
+            if let Some(a) = self.acct().cloned() {
+                self.want_docs(&a);
+            }
+        }
+        Ok(())
+    }
+
     /// Asks the daemon to send the outbox now; without a daemon it waits for one.
     fn kick(&self) {
         if matches!(self.daemon, Daemon::Running { .. }) {
@@ -774,6 +856,14 @@ impl App {
         if matches!(self.daemon, Daemon::NotRunning) {
             self.connect_daemon();
         }
+        // The shown page's own docs too, however fresh (a sync doesn't pull them).
+        let docs = self.view_docs();
+        if let (Daemon::Running { .. }, Some(a), false) =
+            (&self.daemon, self.acct(), docs.is_empty())
+        {
+            let args = serde_json::json!({ "hub": a.hub, "channel": a.channel, "docs": docs });
+            let _ = ipc::call_with(&self.socket, "fetch_docs", args);
+        }
         self.notice = Some(match self.daemon {
             Daemon::Running { .. } => match ipc::call(&self.socket, "sync_now") {
                 Ok(_) => "Syncing…".into(),
@@ -792,6 +882,7 @@ impl App {
                 app.open_module(match app.stream {
                     "direct" => Module::Direct,
                     "channel" => Module::Channel,
+                    "pubstream" => Module::Pubstream,
                     _ => Module::Network,
                 })?;
             }
@@ -853,6 +944,9 @@ impl App {
             Act::Draft(target) => {
                 self.focus = Focus::Main;
                 let who = match self.acct().cloned() {
+                    Some(a) if recipients::of_slot(&target).is_some() => {
+                        recipients::names(&self.store, &a, &target)
+                    }
                     Some(a) if !target.is_empty() => self
                         .store
                         .item(&a, &target)?
@@ -868,7 +962,7 @@ impl App {
             }
             Act::Compose => {
                 self.focus = Focus::Main;
-                self.compose(None)?;
+                self.new_post()?;
             }
             Act::Web(url) => {
                 self.notice = Some(match open_url(&url) {
@@ -894,6 +988,9 @@ impl App {
                 ..
             } => Module::Articles,
             Mode::Collection { .. } => Module::Cards,
+            Mode::Wiki(_) => Module::Wiki,
+            Mode::Directory(_) => Module::Directory,
+            Mode::Photos(_) => Module::Photos,
             Mode::Notifications { .. } => Module::Notifications,
             Mode::Outbox { .. } => Module::Outbox,
             Mode::Chat { .. } | Mode::ChatRoom { .. } => Module::Chat,
@@ -901,6 +998,7 @@ impl App {
             Mode::Files { .. } => Module::Files,
             _ if self.stream == "direct" => Module::Direct,
             _ if self.stream == "channel" => Module::Channel,
+            _ if self.stream == "pubstream" => Module::Pubstream,
             _ => Module::Network,
         }
     }
@@ -911,10 +1009,11 @@ impl App {
             self.chat_watch(false, None);
         }
         match m {
-            Module::Network | Module::Direct | Module::Channel => {
+            Module::Network | Module::Direct | Module::Channel | Module::Pubstream => {
                 let stream = match m {
                     Module::Direct => "direct",
                     Module::Channel => "channel",
+                    Module::Pubstream => "pubstream",
                     _ => "network",
                 };
                 if self.stream != stream || !matches!(self.mode, Mode::Feed) {
@@ -960,6 +1059,21 @@ impl App {
                 if !matches!(self.mode, Mode::Notepad { .. }) {
                     self.search = None;
                     self.mode = Mode::Notepad { sel: 0 };
+                }
+            }
+            Module::Photos => {
+                if !matches!(self.mode, Mode::Photos(_)) {
+                    self.mode = Mode::Photos(photos::Photos::new());
+                }
+            }
+            Module::Directory => {
+                if !matches!(self.mode, Mode::Directory(_)) {
+                    self.mode = Mode::Directory(directory::Dir::new());
+                }
+            }
+            Module::Wiki => {
+                if !matches!(self.mode, Mode::Wiki(_)) {
+                    self.mode = Mode::Wiki(wiki::Wiki::new());
                 }
             }
             Module::Articles | Module::Cards => {
@@ -1080,6 +1194,7 @@ pub fn run(
         mode: Mode::Feed,
         daemon: Daemon::NotRunning,
         notice: None,
+        toast: None,
         socket,
         tx: tx.clone(),
         theme,
@@ -1159,17 +1274,22 @@ pub fn run(
 
 fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>) -> Result<()> {
     loop {
+        app.sync_toast();
         terminal.draw(|f| draw::draw(f, app))?;
         let msg = match app.tick() {
             Some(t) => match rx.recv_timeout(t) {
                 Ok(m) => m,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue, // redraw
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    app.find_daemon()?;
+                    continue; // redraw
+                }
                 Err(e) => return Err(e.into()),
             },
             None => rx.recv()?,
         };
         match msg {
             Msg::Input(Event::Key(key)) if key.kind == KeyEventKind::Press => {
+                app.find_daemon()?;
                 if !on_key(app, key)? {
                     return Ok(());
                 }
@@ -1240,10 +1360,18 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
         }
     }
     // Panels: Tab cycles nav → content → widgets, except where Tab is typing.
-    let typing =
-        app.search_input.is_some() || matches!(app.mode, Mode::Connections { input: Some(_), .. });
+    let typing = app.search_input.is_some()
+        || matches!(app.mode, Mode::Connections { input: Some(_), .. })
+        || matches!(&app.mode, Mode::Wiki(v) if v.input.is_some() && app.focus == Focus::Main)
+        || matches!(&app.mode, Mode::Directory(d) if d.input.is_some() && app.focus == Focus::Main)
+        || matches!(&app.mode, Mode::Photos(p) if p.input.is_some() && app.focus == Focus::Main);
     // E: edit this page's widgets (the web's pencil), from anywhere not typing.
     let chat_line = app.focus == Focus::Main && matches!(app.mode, Mode::ChatRoom { .. });
+    // Ctrl+K: the palette (in a line being typed it deletes to the end).
+    if !typing && !chat_line && ctrl && key.code == KeyCode::Char('k') {
+        app.open_palette();
+        return Ok(true);
+    }
     if !typing && !chat_line && key.code == KeyCode::Char('E') {
         let mut list = ListState::default();
         list.select(Some(0));
@@ -1323,6 +1451,31 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
             KeyCode::Enter | KeyCode::Char(' ') => {
                 if let Some(act) = sel {
                     app.act(act)?;
+                }
+            }
+            KeyCode::Char('d') if kind == Kind::SavedSearches => {
+                let label = st
+                    .selected()
+                    .and_then(|i| rows.get(i))
+                    .map(|r| r.label.clone());
+                match label.and_then(|l| app.saved_ids.iter().find(|s| s.1 == l).cloned()) {
+                    Some((id, label)) => {
+                        let mut list = ListState::default();
+                        list.select(Some(0));
+                        app.popup = Some(Popup::Menu {
+                            title: format!("Remove the saved search \u{201c}{label}\u{201d}?"),
+                            items: vec![
+                                ('n', "Keep it".into(), windows::MenuAct::Nothing),
+                                (
+                                    'y',
+                                    "Remove it (here and on the web)".into(),
+                                    windows::MenuAct::DeleteSavedSearch(id),
+                                ),
+                            ],
+                            list,
+                        });
+                    }
+                    None => app.notice = Some("Not saved on the hub yet.".into()),
                 }
             }
             KeyCode::Char('a') if kind == Kind::Notifications => {
@@ -1459,9 +1612,13 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
             let sel = list.selected().and_then(|i| rows.get(i)).cloned();
             match key.code {
                 KeyCode::Esc | KeyCode::Char('P') | KeyCode::Char('q') => app.mode = Mode::Feed,
-                KeyCode::Char('f') => {
-                    let next = filter.next();
+                KeyCode::Char('f') | KeyCode::Right => {
+                    let next = filter.step(1);
                     app.open_connections(next, None)?;
+                }
+                KeyCode::Left => {
+                    let prev = filter.step(-1);
+                    app.open_connections(prev, None)?;
                 }
                 KeyCode::Char('n') => *input = Some(editor::Editor::single_line("")),
                 KeyCode::Char('a') => match sel {
@@ -1513,6 +1670,9 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
         Mode::Calendar(_) => return app.calendar_key(key),
         Mode::Notepad { .. } => return app.notepad_key(key),
         Mode::Collection { .. } => return app.collection_key(key),
+        Mode::Wiki(_) => return app.wiki_key(key),
+        Mode::Directory(_) => return app.directory_key(key),
+        Mode::Photos(_) => return app.photos_key(key),
         Mode::Feed => {
             app.notice = None;
             if let Some(ed) = &mut app.search_input {
@@ -1546,6 +1706,19 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                     app.search_input = Some(editor::Editor::single_line(
                         app.search.as_deref().unwrap_or(""),
                     ));
+                }
+                // Save the search (shared with the web's saved searches).
+                KeyCode::Char('+') if app.search.is_some() => {
+                    let q = app.search.clone().unwrap_or_default();
+                    if app.saved.iter().any(|s| s.0 == q) {
+                        app.notice = Some(format!("\u{201c}{q}\u{201d} is saved already."));
+                    } else {
+                        app.enqueue(Action::SavedSearchAdd {
+                            label: q.clone(),
+                            params: serde_json::json!({ "search": q }).to_string(),
+                        })?;
+                        app.notice = Some(format!("Saving the search \u{201c}{q}\u{201d}."));
+                    }
                 }
                 KeyCode::Char('H') => app.open_module(if app.stream == "direct" {
                     Module::Network
@@ -1595,7 +1768,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                     app.list.select(Some(0));
                     app.reload()?;
                 }
-                KeyCode::Char('c') => app.compose(None)?,
+                KeyCode::Char('c') => app.new_post()?,
                 KeyCode::Char('s') => app.sync_now(),
                 KeyCode::Char('o') => {
                     if let Some(a) = app.acct().cloned() {

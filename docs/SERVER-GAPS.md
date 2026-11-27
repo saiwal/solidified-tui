@@ -148,6 +148,16 @@ Two more found in step 4: rows carry **no type** (`ntype` isn't returned), so a 
 
 ---
 
+## G13. The item routes refuse articles and cards, and hide their comments — P2
+
+**Today:** `Handlers/Item.php` getItem resolves the item with `resolveItem()`, which deliberately accepts every item type ("Do NOT use item_normal() here", `Item.php:1944`), then re-reads it with `item_normal()` (`Item.php:277`, `:290`), which pins `item_type = 0` (`core/include/items.php:252`). An article (7), card (6) or webpage therefore answers `{"error": "Item not found"}` with HTTP 200. Its comments are stored with the parent's item type (verified on ddev: a reply to an article is `item_type = 7`), and getComments filters the children with the same `item_normal()` (`Item.php:355`), so `/spa/item/:uuid/comments` returns none of them. Replying (`createComment`, via `resolveItem`) and liking work.
+
+**Proposal:** use `item_normal_search()` (types 0, 3, 6, 7), or the type-free clause `resolveItem()` uses, in getItem and for the children in getComments.
+
+**Client meanwhile:** threads whose top is an article or card are read from `GET /spa/{articles|cards}/:nick?uuid=` (top and every comment; `solidified_sync::pull_any_thread`), and a like's read-before-toggle falls back to it too. Not covered: the lost-response check of a reply to an article (it looks in the comments route, so after a lost response the reply could be sent twice).
+
+---
+
 ## Not gaps, but worth knowing
 
 - `Login::post()` compares `account_flags !== 0` (`Login.php:336`); this works only if the DB driver returns ints. If logins fail with "Account is not active" on another DB setup, that comparison is the cause.

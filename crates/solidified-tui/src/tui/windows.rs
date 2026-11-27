@@ -105,6 +105,10 @@ impl Win {
             WinKind::Compose {
                 target: Some((slot, _)),
                 ..
+            } if super::wiki::of_slot(slot).is_some() => "Wiki page".into(),
+            WinKind::Compose {
+                target: Some((slot, _)),
+                ..
             } if super::collection::of_slot(slot).is_some() => {
                 let (c, uuid) = super::collection::of_slot(slot).expect("guarded");
                 format!(
@@ -145,6 +149,10 @@ pub enum Popup {
     },
     /// A placed widget's settings.
     Settings(Box<super::settings::Form>),
+    /// Ctrl+K: go to an app or a cached post.
+    Palette(Box<super::palette::Palette>),
+    /// A new DM's recipients.
+    Recipients(Box<super::recipients::Recipients>),
 }
 
 /// A row of the layout editor: a slot heading, or one of its entries.
@@ -169,6 +177,14 @@ pub enum MenuAct {
     ConfirmDeleteNote(String),
     /// Plural ("articles" | "cards"), uuid.
     ConfirmDeletePage(String, String),
+    /// A saved search's hub id.
+    DeleteSavedSearch(i64),
+    /// A photo's resource id.
+    ConfirmDeletePhoto(String),
+    /// Send a connection request to this address.
+    ConnectTo(String),
+    /// Wiki, page (url names).
+    ConfirmDeleteWikiPage(String, String),
 }
 
 /// The ⋯ menu of a post or comment (the web's "more actions" plus the action bar).
@@ -312,6 +328,16 @@ impl App {
             }
         }
         Ok(())
+    }
+
+    /// `c`: a new post, or in the DM stream a new direct message.
+    pub(super) fn new_post(&mut self) -> Result<()> {
+        if self.stream == "direct" && matches!(self.mode, super::Mode::Feed) {
+            self.open_recipients();
+            Ok(())
+        } else {
+            self.compose(None)
+        }
     }
 
     /// Opens the composer for a new post (`None`) or a reply, with any draft.
@@ -532,6 +558,17 @@ impl App {
                         },
                         slot,
                     ),
+                    Some((slot, _)) if super::wiki::of_slot(&slot).is_some() => {
+                        let (w, p) = super::wiki::of_slot(&slot).expect("guarded");
+                        (
+                            Action::WikiSave {
+                                wiki: w.to_owned(),
+                                page: p.to_owned(),
+                                content: text,
+                            },
+                            slot,
+                        )
+                    }
                     Some((slot, _)) if super::collection::of_slot(&slot).is_some() => {
                         let (c, uuid) = super::collection::of_slot(&slot).expect("guarded");
                         let t = title.text().trim().to_owned();
@@ -549,6 +586,16 @@ impl App {
                             slot,
                         )
                     }
+                    Some((slot, _)) if super::recipients::of_slot(&slot).is_some() => (
+                        Action::Dm {
+                            to: super::recipients::of_slot(&slot)
+                                .expect("guarded")
+                                .to_owned(),
+                            title: title.text().trim().to_owned(),
+                            body: text,
+                        },
+                        slot,
+                    ),
                     Some((parent, _)) => (
                         Action::Comment {
                             parent: parent.clone(),
@@ -606,6 +653,21 @@ impl App {
             }
             return Ok(());
         }
+        if let Some(Popup::Palette(mut p)) = self.popup.take_if(|p| matches!(p, Popup::Palette(_)))
+        {
+            if self.palette_key(&mut p, key)? && self.popup.is_none() {
+                self.popup = Some(Popup::Palette(p));
+            }
+            return Ok(());
+        }
+        if let Some(Popup::Recipients(mut r)) =
+            self.popup.take_if(|p| matches!(p, Popup::Recipients(_)))
+        {
+            if self.recipients_key(&mut r, key)? && self.popup.is_none() {
+                self.popup = Some(Popup::Recipients(r));
+            }
+            return Ok(());
+        }
         if matches!(self.popup, Some(Popup::Layout { .. })) {
             let Some(Popup::Layout {
                 mut list,
@@ -632,7 +694,12 @@ impl App {
                 KeyCode::Char(c @ '1'..='9') => self.open_link(c as usize - '0' as usize),
                 c => super::list_keys(list, c),
             },
-            Popup::Layout { .. } | Popup::Settings(_) => unreachable!("handled above"),
+            Popup::Layout { .. }
+            | Popup::Settings(_)
+            | Popup::Palette(_)
+            | Popup::Recipients(_) => {
+                unreachable!("handled above")
+            }
             Popup::Menu { items, list, .. } => {
                 let chosen = match key.code {
                     KeyCode::Esc | KeyCode::Char('q') => {
@@ -792,6 +859,15 @@ impl App {
             }
             MenuAct::ConfirmDeleteEvent(id) => self.delete_event(id)?,
             MenuAct::ConfirmDeleteNote(uuid) => self.delete_note(uuid)?,
+            MenuAct::ConfirmDeletePhoto(id) => self.enqueue(Action::PhotoDelete { id })?,
+            MenuAct::DeleteSavedSearch(id) => self.enqueue(Action::SavedSearchDelete { id })?,
+            MenuAct::ConnectTo(address) => {
+                self.notice = Some(format!("Connection request to {address} queued."));
+                self.enqueue(Action::Connect { address })?
+            }
+            MenuAct::ConfirmDeleteWikiPage(wiki, page) => {
+                self.enqueue(Action::WikiDelete { wiki, page })?
+            }
             MenuAct::ConfirmDeletePage(plural, uuid) => {
                 self.enqueue(Action::CollDelete { plural, uuid })?
             }
@@ -802,9 +878,9 @@ impl App {
 
 /// Composers with a title field: new posts, articles and cards.
 pub fn titled(target: &Option<(String, String)>) -> bool {
-    target
-        .as_ref()
-        .is_none_or(|t| super::collection::of_slot(&t.0).is_some())
+    target.as_ref().is_none_or(|t| {
+        super::collection::of_slot(&t.0).is_some() || super::recipients::of_slot(&t.0).is_some()
+    })
 }
 
 #[cfg(test)]

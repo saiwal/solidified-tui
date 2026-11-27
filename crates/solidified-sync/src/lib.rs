@@ -82,12 +82,37 @@ async fn pull_stream<A: AuthProvider>(
                     .channel(&acct.channel, start, Order::Commented)
                     .await?
             }
+            "pubstream" => client.pubstream(start).await?,
             _ => client.network(start, Order::Commented).await?,
         };
         report.pages += 1;
         report.fetched += page.items.len();
         let rows: Vec<ItemRow> = page.items.iter().map(item_row).collect();
         let changed = store.upsert_stream_changed(acct, stream, &rows)?;
+        // The first page (by last activity) is complete for activity after its
+        // oldest entry: what we cache there and it lacks has left the stream.
+        // Pinned posts lead the wall whatever their age, so they don't count.
+        // The public stream is ordered by creation, so it's left alone.
+        // An empty page prunes nothing (an empty answer is more likely a
+        // glitch than a stream emptied on the hub).
+        if start == 0 && stream != "pubstream" && !page.items.is_empty() {
+            let listed: Vec<String> = page.items.iter().map(|i| i.uuid.clone()).collect();
+            let oldest = page
+                .items
+                .iter()
+                .filter(|i| !i.flags.iter().any(|f| f == "pinned"))
+                .map(|i| i.commented.as_str())
+                .min();
+            match (page.meta.has_more, oldest) {
+                (false, _) => {
+                    store.prune_stream(acct, stream, &listed, None)?;
+                }
+                (true, Some(oldest)) => {
+                    store.prune_stream(acct, stream, &listed, Some(oldest))?;
+                }
+                (true, None) => {}
+            }
+        }
         report.changed += changed.len();
         // Comments of changed threads (SYNC-DESIGN A1), bounded per pull.
         for it in page
@@ -107,6 +132,65 @@ async fn pull_stream<A: AuthProvider>(
         start = page.meta.offset + page.meta.root_count;
     }
     Ok(report)
+}
+
+/// Fetches a thread for the post window: its comments, and its top too
+/// when `top` isn't cached (into the internal stream `"opened"`, which no view
+/// lists: an article or card opened from its page). Articles and cards come
+/// from their own routes, since the item routes refuse them and leave out
+/// their comments (SERVER-GAPS G13). Returns the top.
+pub async fn pull_any_thread<A: AuthProvider>(
+    client: &Client<A>,
+    store: &mut Store,
+    acct: &Account,
+    uuid: &str,
+    top: Option<ItemRow>,
+) -> Result<ItemRow, SyncError> {
+    let collection = |t: &ItemRow| {
+        serde_json::from_str::<serde_json::Value>(&t.raw_json)
+            .ok()
+            .and_then(|v| v["item_type"].as_i64())
+            .is_some_and(|t| t == 6 || t == 7)
+    };
+    let top = match top {
+        Some(t) if !collection(&t) => t,
+        Some(_) => return pull_collection_thread(client, store, acct, uuid).await,
+        None => match client.item(uuid).await {
+            Ok(it) => {
+                let row = item_row(&it);
+                store.upsert_stream(acct, "opened", std::slice::from_ref(&row))?;
+                row
+            }
+            Err(ApiError::Rejected { .. }) => {
+                return pull_collection_thread(client, store, acct, uuid).await;
+            }
+            Err(e) => return Err(e.into()),
+        },
+    };
+    pull_thread(client, store, acct, uuid, &top.mid).await?;
+    Ok(top)
+}
+
+async fn pull_collection_thread<A: AuthProvider>(
+    client: &Client<A>,
+    store: &mut Store,
+    acct: &Account,
+    uuid: &str,
+) -> Result<ItemRow, SyncError> {
+    for plural in ["articles", "cards"] {
+        match client.collection_thread(plural, &acct.channel, uuid).await {
+            Ok((top, comments)) => {
+                let row = item_row(&top);
+                store.upsert_stream(acct, "opened", std::slice::from_ref(&row))?;
+                let rows: Vec<ItemRow> = comments.iter().map(item_row).collect();
+                store.replace_thread(acct, &row.mid, &rows)?;
+                return Ok(row);
+            }
+            Err(ApiError::Rejected { .. }) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(ApiError::Invalid(format!("no post, article or card {uuid}")).into())
 }
 
 /// Fetches a thread's full comment list and stores it; comments missing from
@@ -310,6 +394,32 @@ pub fn widget_doc_path(name: &str, nick: &str) -> Option<String> {
             let (kind, w) = name.split_once('_')?;
             format!("/spa/stream-widgets/{w}?type={kind}s&channel_nick={nick}")
         }
+        // The wiki page (`Handlers/Wiki.php` get): the wikis, one wiki's
+        // pages (`wiki:<url name>`) and one page (`wikipage:<wiki>/<page>`).
+        "wikis" => format!("/spa/wiki/{nick}"),
+        // The photos page (`Handlers/Photos.php`): albums, one album's photos.
+        "photos" => format!("/spa/photos/{nick}/albums"),
+        a if a.starts_with("album:") => {
+            let hash = solidified_api::photo_id(&a[6..]).ok()?;
+            format!("/spa/photos/{nick}/album/{hash}")
+        }
+        // The public stream: pulled into stream "pubstream" (`pull_widget_doc`),
+        // the doc only marks when.
+        "pubstream" => "/spa/pubstream".into(),
+        // Who a new DM can go to (core's `Module/Acl.php`; `pull_widget_doc`).
+        "dm_recipients" => "/acl?type=m&count=500".into(),
+        // The directory (`Handlers/Directory.php`): first page, suggestions,
+        // or a search (`dir:<text>`).
+        "directory" => "/spa/directory".into(),
+        "dir_suggest" => "/spa/directory?suggest=1".into(),
+        q if q.starts_with("dir:") && q.len() > 4 => {
+            format!("/spa/directory?search={}", enc(&q[4..]))
+        }
+        w if w.starts_with("wiki:") => format!("/spa/wiki/{nick}/{}", url_name(&w[5..])?),
+        w if w.starts_with("wikipage:") => {
+            let (wiki, page) = w[9..].split_once('/')?;
+            format!("/spa/wiki/{nick}/{}/{}", url_name(wiki)?, url_name(page)?)
+        }
         // One month of the calendar view: `cal:YYYY-MM`.
         m if m.starts_with("cal:") => {
             let (y, mo) = m[4..].split_once('-')?;
@@ -322,6 +432,14 @@ pub fn widget_doc_path(name: &str, nick: &str) -> Option<String> {
         }
         _ => return None,
     })
+}
+
+/// A wiki url name (`solidified_api::wiki_name_encode` output) as a path part.
+fn url_name(s: &str) -> Option<&str> {
+    (!s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.~()".contains(c)))
+    .then_some(s)
 }
 
 /// Percent-encodes a query value (RFC 3986 unreserved characters kept).
@@ -445,8 +563,16 @@ pub async fn pull_widget_doc<A: AuthProvider>(
         None => widget_doc_path(name, &acct.channel),
     }
     .ok_or_else(|| ApiError::Invalid(format!("unknown widget document {name:?}")))?;
+    if name == "pubstream" {
+        // Only while the TUI shows it: a public stream changes all the time.
+        pull_stream(client, store, acct, "pubstream").await?;
+        store.put_doc(acct, "w:pubstream", "{}")?;
+        return Ok(());
+    }
     let data = if matches!(name, "articles" | "cards") {
         collection_pages(client, &path).await?
+    } else if name == "dm_recipients" {
+        client.dm_recipients().await?
     } else {
         client.get_data(&path).await?
     };
@@ -631,6 +757,22 @@ mod tests {
             widget_doc_path("articles", "me").unwrap(),
             "/spa/articles/me"
         );
+        assert_eq!(
+            widget_doc_path("wikipage:Notes/My(20)page", "me").unwrap(),
+            "/spa/wiki/me/Notes/My(20)page"
+        );
+        assert_eq!(widget_doc_path("wiki:a/b", "me"), None);
+        assert_eq!(
+            widget_doc_path("dir:Ann B&c", "me").unwrap(),
+            "/spa/directory?search=Ann%20B%26c"
+        );
+        assert_eq!(widget_doc_path("dir:", "me"), None);
+        assert_eq!(
+            widget_doc_path("album:ab-12", "me").unwrap(),
+            "/spa/photos/me/album/ab-12"
+        );
+        assert_eq!(widget_doc_path("album:../x", "me"), None);
+        assert_eq!(widget_doc_path("wikipage:a/b/c", "me"), None);
         assert_eq!(widget_doc_path("cal:2026-1/x", "me"), None);
     }
 }

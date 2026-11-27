@@ -14,7 +14,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{ListState, Paragraph, Wrap};
 use serde_json::{Value, json};
 use solidified_render::{Options, plain_text, render};
-use solidified_store::OutboxKind;
+use solidified_store::{ItemRow, OutboxKind};
 
 use super::windows::{MenuAct, Popup};
 use super::{App, Mode};
@@ -182,6 +182,32 @@ pub fn pages(app: &App, c: Coll) -> Vec<Page> {
     new
 }
 
+/// An item as a thread top for the post window (`ItemCollection.php`
+/// formatCollectionItem has the same fields as a post, less `commented`).
+fn as_item(p: &Page) -> ItemRow {
+    let n = |k: &str| p.v[k].as_u64().unwrap_or(0) as u32;
+    ItemRow {
+        uuid: p.uuid().to_owned(),
+        mid: p.s("mid").to_owned(),
+        parent_mid: p.s("parent_mid").to_owned(),
+        thr_parent: p.s("thr_parent").to_owned(),
+        created: p.s("created").to_owned(),
+        edited: p.s("edited").to_owned(),
+        commented: p.s("edited").to_owned(),
+        title: p.s("title").to_owned(),
+        body: p.s("body").to_owned(),
+        mimetype: p.s("mimetype").to_owned(),
+        author_name: p.v["author"]["name"].as_str().unwrap_or("").to_owned(),
+        author_addr: p.v["author"]["address"].as_str().unwrap_or("").to_owned(),
+        comment_count: n("comment_count"),
+        like_count: n("like_count"),
+        viewer_liked: p.v["viewer_liked"].as_bool().unwrap_or(false),
+        flags: "[]".into(),
+        raw_json: p.v.to_string(),
+        local_state: "synced".into(),
+    }
+}
+
 /// The request body of a new one, as the web's composers send it
 /// (`ArticleComposer.tsx`, `CardComposer.tsx`): the audience the web
 /// preselects (`useDefaultAclMode`: public only when the hub says so, else
@@ -282,6 +308,12 @@ impl App {
                     self.popup = Some(delete_confirm(coll, &p));
                 }
             }
+            // With its comments, in the post window (reply and like there).
+            KeyCode::Char('o') => match &cur {
+                Some(p) if !p.uuid().is_empty() => self.open_thread(as_item(p))?,
+                Some(_) => self.notice = Some("Not sent yet.".into()),
+                None => {}
+            },
             KeyCode::Char('s') => self.sync_now(),
             _ => {}
         }

@@ -56,6 +56,46 @@ pub(super) fn block(app: &App, title: &str, focused: bool) -> Block<'static> {
         .title(Span::styled(format!(" {title} "), t.title))
 }
 
+/// A page's header row (the web's segmented switcher, design guidelines
+/// "Page anatomy"): its halves left, the selected one reversed (so it shows
+/// with `NO_COLOR` too), an optional muted note right. ←/→ switch.
+/// Returns the area below it, after a blank line.
+pub(super) fn switcher(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    segs: &[String],
+    sel: usize,
+    note: &str,
+) -> Rect {
+    let t = &app.theme;
+    let [row, _, rest] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Length(1),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    let mut spans = vec![Span::raw("  ")];
+    for (i, s) in segs.iter().enumerate() {
+        spans.push(if i == sel {
+            Span::styled(
+                format!(" {s} "),
+                t.accent.add_modifier(Modifier::BOLD | Modifier::REVERSED),
+            )
+        } else {
+            Span::styled(format!(" {s} "), t.muted)
+        });
+    }
+    f.render_widget(Line::from(spans), row);
+    if !note.is_empty() {
+        f.render_widget(
+            Line::from(Span::styled(format!("{note}  "), t.muted)).right_aligned(),
+            row,
+        );
+    }
+    rest
+}
+
 /// Pop-ups are always bordered, in the focus colour, on the base background.
 pub(super) fn popup(app: &App, title: String) -> Block<'static> {
     Block::bordered()
@@ -258,7 +298,7 @@ fn draw_widget(f: &mut Frame, app: &mut App, area: Rect, w: &Placed, rows: &[Row
     if rows.is_empty() {
         let empty = match kind {
             Kind::Notifications => "No notifications yet.",
-            Kind::SavedSearches => "None saved yet (save searches on the web).",
+            Kind::SavedSearches => "None saved yet: / searches, then + saves it.",
             Kind::ChatRooms => "No rooms cached.",
             Kind::Connections => "No connections cached.",
             Kind::Drafts => "No drafts.",
@@ -390,7 +430,7 @@ fn draw_widget(f: &mut Frame, app: &mut App, area: Rect, w: &Placed, rows: &[Row
 /// feed selection changes (unlike the shown post's images).
 const THUMBS_MAX: usize = 64;
 
-fn draw_thumb(f: &mut Frame, app: &mut App, url: &str, area: Rect) {
+pub(super) fn draw_thumb(f: &mut Frame, app: &mut App, url: &str, area: Rect) {
     let key = (url.to_owned(), area.width, area.height);
     if !app.thumbs.contains_key(&key) {
         if app.thumbs.len() >= THUMBS_MAX {
@@ -449,6 +489,7 @@ pub(super) fn feed_label(app: &App) -> String {
         (Some(q), _) => format!("Search \u{201c}{q}\u{201d}"),
         (None, "direct") => "Direct messages".into(),
         (None, "channel") => "Channel".into(),
+        (None, "pubstream") => "Public stream".into(),
         (None, _) => "Network".into(),
     }
 }
@@ -461,6 +502,10 @@ pub(super) fn key_hint(app: &App) -> String {
     };
     match &app.popup {
         Some(Popup::Links { .. }) => return " Enter or 1-9 open in browser  Esc back".into(),
+        Some(Popup::Palette(_)) => return " type to filter  ↑/↓ move  Enter go  Esc close".into(),
+        Some(Popup::Recipients(_)) => {
+            return " type to filter  ↑/↓ move  Enter add/remove, or write  Esc cancel".into();
+        }
         Some(Popup::Menu { .. }) => {
             return " Enter or the letter runs it  j/k move  Esc close".into();
         }
@@ -495,8 +540,11 @@ pub(super) fn key_hint(app: &App) -> String {
             ),
         };
     }
-    let typing =
-        app.search_input.is_some() || matches!(app.mode, Mode::Connections { input: Some(_), .. });
+    let typing = app.search_input.is_some()
+        || matches!(app.mode, Mode::Connections { input: Some(_), .. })
+        || matches!(&app.mode, Mode::Wiki(v) if v.input.is_some() && app.focus == Focus::Main)
+        || matches!(&app.mode, Mode::Directory(d) if d.input.is_some() && app.focus == Focus::Main)
+        || matches!(&app.mode, Mode::Photos(p) if p.input.is_some() && app.focus == Focus::Main);
     if !typing {
         match app.focus {
             Focus::Nav => {
@@ -511,7 +559,7 @@ pub(super) fn key_hint(app: &App) -> String {
                     Kind::Tasks => "  (Enter done/undone)  n new task",
                     Kind::Links | Kind::Embed | Kind::Rss => "  (Enter opens on the web)",
                     Kind::Filters => "  (Enter toggles)",
-                    Kind::SavedSearches => "  (Enter searches the cache)",
+                    Kind::SavedSearches => "  (Enter searches the cache)  d remove",
                     Kind::Connections => "  (Enter shows their posts)",
                     _ => "",
                 };
@@ -536,8 +584,11 @@ fn main_hint(app: &App) -> String {
         Mode::Feed => {
             let mut k = " Enter open  c post  r reply  l like  . actions  / search  s sync  J/K scroll  v reveal  L links  S sort  V cards/list  t theme  q quit"
                 .to_owned();
+            if app.stream == "direct" {
+                k = k.replace("c post", "c new message");
+            }
             if app.search.is_some() {
-                k.insert_str(0, " Esc end search ");
+                k.insert_str(0, " Esc end search  + save it ");
             }
             if app.accounts.len() > 1 {
                 k.push_str("  A account");
@@ -557,20 +608,39 @@ fn main_hint(app: &App) -> String {
         Mode::Notepad { .. } => {
             " j/k note  n new  Enter/e edit  d delete  s sync  Esc back (or show all)  q quit".into()
         }
+        Mode::Wiki(v) if v.input.is_some() => " Enter ok  Esc cancel".into(),
+        Mode::Directory(d) if d.input.is_some() => " Enter search  Esc cancel".into(),
+        Mode::Photos(p) if p.input.is_some() => " Enter save  Esc cancel".into(),
+        Mode::Photos(p) if p.album.is_none() => {
+            " j/k album  Enter open  s sync  Esc back  q quit".into()
+        }
+        Mode::Photos(_) => {
+            " j/k photo  t title  D description  d delete  s sync  Esc albums  q quit".into()
+        }
+        Mode::Directory(_) => {
+            " j/k move  Enter connect  / search  ←/→ Everyone/Suggested  Esc back  q quit".into()
+        }
+        Mode::Wiki(v) if v.wiki.is_none() => {
+            " j/k select  Enter open  n new wiki  s sync  Esc back  q quit".into()
+        }
+        Mode::Wiki(_) => {
+            " j/k page  J/K scroll  Enter/e edit  n new page  d delete  s sync  Esc wikis  q quit"
+                .into()
+        }
         Mode::Collection { .. } => {
-            " j/k select  J/K scroll  n new  Enter/e edit  d delete  s sync  Esc back (or show all)  q quit"
+            " j/k select  J/K scroll  o comments  n new  Enter/e edit  d delete  s sync  Esc back (or show all)  q quit"
                 .into()
         }
         Mode::Chat { .. } => " Enter open room  j/k move  Esc back".into(),
         Mode::ChatRoom { .. } => " Enter send  PgUp/PgDn scroll  Esc rooms".into(),
         Mode::Connections { input: Some(_), .. } => " Enter send request  Esc cancel".into(),
         Mode::Connections { .. } => {
-            " Enter their posts  a approve  n connect to…  f filter  j/k move  Esc back".into()
+            " Enter their posts  a approve  n connect to…  ←/→ All/Pending/Forums  j/k move  Esc back".into()
         }
     }
 }
 
-/// Daemon state, counts and the current notice.
+/// Daemon state and counts (the notice is a toast, `draw_toast`).
 pub(super) fn status_spans(app: &App, base: Style) -> Vec<Span<'static>> {
     let t = &app.theme;
     let bold = base.add_modifier(Modifier::BOLD);
@@ -607,23 +677,54 @@ pub(super) fn status_spans(app: &App, base: Style) -> Vec<Span<'static>> {
             bold.patch(t.danger),
         ));
     }
-    if let Some(n) = &app.notice {
-        spans.push(Span::styled(format!("  │  {n}"), base));
-    }
     spans
+}
+
+/// The web's offline banner (`Layout.tsx`): one centred warning line at the
+/// top while the hub can't be reached or no daemon runs, saying what still
+/// works. `None` while online.
+fn banner(app: &App) -> Option<&'static str> {
+    match &app.daemon {
+        Daemon::NotRunning => Some(
+            "Daemon not running: showing cached content; what you write waits in the outbox. \
+             Start it with `solidified-tui daemon`.",
+        ),
+        Daemon::Running {
+            online: Some(false),
+            ..
+        } => Some(
+            "Offline: showing cached content; what you write is queued and sent when the hub is back.",
+        ),
+        Daemon::Running { .. } => None,
+    }
 }
 
 pub(super) fn draw(f: &mut Frame, app: &mut App) {
     let area = f.area();
     f.render_widget(Block::new().style(app.theme.base), area);
     let pills = app.windows.iter().any(|w| w.mode == WinMode::Min);
-    let [body, pill_row, status, keys] = Layout::vertical([
+    let banner = banner(app);
+    let [top, body, pill_row, status, keys] = Layout::vertical([
+        Constraint::Length(u16::from(banner.is_some())),
         Constraint::Min(3),
         Constraint::Length(u16::from(pills)),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
     .areas(area);
+    if let Some(text) = banner {
+        // Reversed: the warning colour as background, and still a solid bar
+        // with NO_COLOR.
+        let style = app
+            .theme
+            .base
+            .patch(app.theme.warning)
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED);
+        f.render_widget(
+            Paragraph::new(Line::from(format!(" {text} ")).centered()).style(style),
+            top,
+        );
+    }
     f.render_widget(Line::from(status_spans(app, app.theme.base)), status);
     f.render_widget(Line::from(key_hint(app)).style(app.theme.muted), keys);
 
@@ -672,6 +773,55 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     if app.popup.is_some() {
         draw_popup(f, app, body);
     }
+    draw_toast(f, app, body);
+}
+
+/// Most lines a toast shows; longer text is cut with "…".
+const TOAST_LINES: usize = 4;
+
+/// The current notice as a toast (the web's `ToastContainer`): bottom right
+/// over everything, at most 48 columns, an accent bar on the left; it goes
+/// away by itself (`App::sync_toast`).
+fn draw_toast(f: &mut Frame, app: &App, body: Rect) {
+    let Some(text) = &app.notice else {
+        return;
+    };
+    let t = &app.theme;
+    let w = body.width.saturating_sub(4).min(48);
+    if w < 12 || body.height < 4 {
+        return;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let inner = w as usize - 4; // border + bar + space
+    let mut lines: Vec<String> = super::editor::wrap(&chars, inner)
+        .into_iter()
+        .map(|(a, b)| chars[a..b].iter().collect::<String>().trim_end().to_owned())
+        .collect();
+    if lines.len() > TOAST_LINES {
+        lines.truncate(TOAST_LINES);
+        lines[TOAST_LINES - 1].push('…');
+    }
+    let h = lines.len() as u16 + 2;
+    let area = Rect {
+        x: body.right().saturating_sub(w + 2),
+        y: body.bottom().saturating_sub(h + 1),
+        width: w,
+        height: h.min(body.height),
+    };
+    f.render_widget(Clear, area);
+    let block = Block::bordered().border_style(t.border).style(t.raised);
+    let inner_area = block.inner(area);
+    f.render_widget(block, area);
+    f.render_widget(
+        Paragraph::new(
+            lines
+                .into_iter()
+                .map(|l| Line::from(vec![Span::styled("▌ ", t.accent), Span::raw(l)]))
+                .collect::<Vec<_>>(),
+        )
+        .style(t.raised),
+        inner_area,
+    );
 }
 
 /// Opened posts and composers, bottom to top: page windows over the main
@@ -992,8 +1142,10 @@ fn draw_feed(f: &mut Frame, app: &mut App, body: Rect) {
             "No cached post or comment matches. / searches again, Esc ends the search."
         } else if app.stream == "channel" {
             "Nothing on your wall cached yet. Press s to sync, or c to write a post."
+        } else if app.stream == "pubstream" {
+            "Not fetched yet (the daemon fetches the public stream while it's shown)."
         } else if app.stream == "direct" {
-            "No direct messages cached. Press s to sync, H for the network stream."
+            "No direct messages cached. Press s to sync, c to write one, H for the network stream."
         } else {
             "No cached posts. Press s to sync, or c to write one."
         };
@@ -1362,10 +1514,16 @@ fn draw_compose(f: &mut Frame, app: &mut App, area: Rect, wi: usize, focused: bo
     let heading = match target {
         Some((slot, _)) if super::notepad::of_slot(slot) == Some("") => "New note (BBCode)".into(),
         Some((slot, _)) if super::notepad::of_slot(slot).is_some() => "Edit note (BBCode)".into(),
+        Some((slot, _)) if super::wiki::of_slot(slot).is_some() => {
+            super::wiki::heading(app, slot).unwrap_or_default()
+        }
         Some((slot, _)) if super::collection::of_slot(slot).is_some() => {
             let (c, uuid) = super::collection::of_slot(slot).expect("guarded");
             let verb = if uuid.is_empty() { "New" } else { "Edit" };
             format!("{verb} {} (BBCode)", c.one())
+        }
+        Some((slot, who)) if super::recipients::of_slot(slot).is_some() => {
+            format!("Direct message to {who} (BBCode)")
         }
         Some((_, who)) => format!("Reply to {who}"),
         None => "New post (BBCode)".into(),
@@ -1393,7 +1551,10 @@ fn draw_compose(f: &mut Frame, app: &mut App, area: Rect, wi: usize, focused: bo
             Constraint::Min(1),
         ])
         .areas(inner);
-        let label = "Title: ";
+        let dm = target
+            .as_ref()
+            .is_some_and(|t| super::recipients::of_slot(&t.0).is_some());
+        let label = if dm { "Subject: " } else { "Title: " };
         let w = trow.width.saturating_sub(label.len() as u16) as usize;
         let (rows, cur) = title.view(w.max(2), 1);
         let shown = rows.into_iter().next().unwrap_or_default();
@@ -1724,12 +1885,28 @@ fn draw_connections(f: &mut Frame, app: &mut App, body: Rect) {
             )
         })
         .collect();
-    let title = format!("Connections · {} · {}", filter.label(), rows.len());
+    // Counts on the switcher, like the web's tab bubbles (none at 0).
+    let all = app
+        .acct()
+        .and_then(|a| app.store.connections(a).ok())
+        .unwrap_or_default();
+    let segs: Vec<String> = super::ConnFilter::ALL
+        .iter()
+        .map(|f| match all.iter().filter(|c| f.keep(c)).count() {
+            0 => f.label().to_owned(),
+            n => format!("{} {n}", f.label()),
+        })
+        .collect();
+    let sel = super::ConnFilter::ALL
+        .iter()
+        .position(|x| x == filter)
+        .unwrap_or(0);
     let has_input = input.is_some();
-    let block = panel(app, &title);
+    let block = panel(app, "Connections");
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
+    let inner = switcher(f, app, inner, &segs, sel, "");
     let [list_area, input_area] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(if has_input { 2 } else { 0 }),
@@ -1818,6 +1995,27 @@ fn outbox_what(r: &solidified_store::OutboxRow) -> String {
             format!("{what}: {}", p["title"].as_str().unwrap_or(""))
         }
         OutboxKind::CollDelete => "delete an article or card".into(),
+        OutboxKind::WikiSave | OutboxKind::WikiDelete => {
+            let (wiki, page) = r.target.split_once('/').unwrap_or(("", &r.target));
+            let what = if r.kind == OutboxKind::WikiSave {
+                "save"
+            } else {
+                "delete"
+            };
+            format!(
+                "{what} wiki page {} in {}",
+                solidified_api::wiki_name_decode(page),
+                solidified_api::wiki_name_decode(wiki)
+            )
+        }
+        OutboxKind::WikiCreate => format!("new wiki: {}", r.body),
+        OutboxKind::PhotoEdit => {
+            let field = r.target.rsplit('/').next().unwrap_or("");
+            format!("photo {field}: {}", r.body)
+        }
+        OutboxKind::PhotoDelete => "delete a photo".into(),
+        OutboxKind::SavedSearchAdd => format!("save the search \u{201c}{}\u{201d}", r.target),
+        OutboxKind::SavedSearchDelete => "remove a saved search".into(),
     }
 }
 
@@ -1941,6 +2139,9 @@ fn draw_overlay(f: &mut Frame, app: &mut App, main: Rect) {
         Mode::Calendar(_) => super::calendar::draw(f, app, main),
         Mode::Notepad { .. } => super::notepad::draw(f, app, main),
         Mode::Collection { .. } => super::collection::draw(f, app, main),
+        Mode::Wiki(_) => super::wiki::draw(f, app, main),
+        Mode::Directory(_) => super::directory::draw(f, app, main),
+        Mode::Photos(_) => super::photos::draw(f, app, main),
         Mode::Connections { .. } => draw_connections(f, app, main),
         Mode::Chat { .. } => draw_chat_rooms(f, app, main),
         Mode::ChatRoom { .. } => draw_chat_room(f, app, main),
@@ -2022,6 +2223,12 @@ fn draw_overlay(f: &mut Frame, app: &mut App, main: Rect) {
 fn draw_popup(f: &mut Frame, app: &mut App, body: Rect) {
     if matches!(app.popup, Some(Popup::Settings(_))) {
         return super::settings::draw(f, app, body);
+    }
+    if matches!(app.popup, Some(Popup::Palette(_))) {
+        return super::palette::draw(f, app, body);
+    }
+    if matches!(app.popup, Some(Popup::Recipients(_))) {
+        return super::recipients::draw(f, app, body);
     }
     let t = app.theme.clone();
     let (title, items, w, h): (String, Vec<ListItem>, u16, u16) = match &app.popup {
@@ -2121,7 +2328,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, body: Rect) {
                 80,
             )
         }
-        Some(Popup::Settings(_)) | None => return,
+        Some(Popup::Settings(_) | Popup::Palette(_) | Popup::Recipients(_)) | None => return,
     };
     let area = if h == 0 {
         // A menu: just tall and wide enough for its entries, centred.
@@ -2164,7 +2371,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, body: Rect) {
             ..
         })
         | Some(Popup::Layout { list: st, .. }) => f.render_stateful_widget(list, area, st),
-        Some(Popup::Settings(_)) | None => {}
+        Some(Popup::Settings(_) | Popup::Palette(_) | Popup::Recipients(_)) | None => {}
     }
 }
 

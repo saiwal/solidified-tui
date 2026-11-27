@@ -22,6 +22,10 @@ pub enum Module {
     Notepad,
     Articles,
     Cards,
+    Wiki,
+    Pubstream,
+    Directory,
+    Photos,
 }
 
 impl Module {
@@ -40,6 +44,10 @@ impl Module {
             Module::Notepad => "Notepad",
             Module::Articles => "Articles",
             Module::Cards => "Cards",
+            Module::Wiki => "Wiki",
+            Module::Pubstream => "Public stream",
+            Module::Directory => "Directory",
+            Module::Photos => "Photos",
         }
     }
 
@@ -60,6 +68,11 @@ impl Module {
             Module::Notepad => "notepad",
             Module::Articles => "articles",
             Module::Cards => "cards",
+            Module::Wiki => "wiki",
+            Module::Pubstream => "pubstream",
+            // The web's /directory pages, like Connections.
+            Module::Directory => "directory",
+            Module::Photos => "photos",
         }
     }
 
@@ -79,6 +92,10 @@ impl Module {
             "notepad" => Module::Notepad,
             "articles" => Module::Articles,
             "cards" => Module::Cards,
+            "wiki" => Module::Wiki,
+            "pubstream" => Module::Pubstream,
+            "directory" => Module::Directory,
+            "photos" => Module::Photos,
             "cdav" if path.trim_start_matches('/').starts_with("cdav/calendar") => Module::Calendar,
             _ => return None,
         })

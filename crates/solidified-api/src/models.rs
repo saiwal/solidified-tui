@@ -38,6 +38,8 @@ pub struct Item {
     pub thr_parent: String,
     pub created: String,
     pub edited: String,
+    /// Absent on articles and cards (`ItemCollection.php`).
+    #[serde(default)]
     pub commented: String,
     #[serde(default)]
     pub title: String,

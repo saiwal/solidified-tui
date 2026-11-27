@@ -89,7 +89,14 @@ async fn send<A: AuthProvider>(
             };
             let server = match server {
                 Some(s) => s,
-                None => client.create_post(&row.title, &row.body, key).await?,
+                None if row.target.is_empty() => {
+                    client.create_post(&row.title, &row.body, key).await?
+                }
+                None => {
+                    let to: Vec<String> = serde_json::from_str(&row.target)
+                        .map_err(|e| ApiError::Invalid(format!("dm recipients: {e}")))?;
+                    client.create_dm(&to, &row.title, &row.body, key).await?
+                }
             };
             store.finish_post(acct, row.id, &item_row(&server))?;
         }
@@ -114,7 +121,26 @@ async fn send<A: AuthProvider>(
         OutboxKind::React => {
             // The endpoint toggles, so read first and only send on a difference.
             let want = row.desired.unwrap_or(true);
-            let item = client.item(&row.target).await?;
+            let item = match client.item(&row.target).await {
+                Ok(it) => it,
+                // An article or card (SERVER-GAPS G13): read it from its route.
+                Err(ApiError::Rejected { .. }) => {
+                    match client
+                        .collection_thread("articles", &acct.channel, &row.target)
+                        .await
+                    {
+                        Ok((it, _)) => it,
+                        Err(ApiError::Rejected { .. }) => {
+                            client
+                                .collection_thread("cards", &acct.channel, &row.target)
+                                .await?
+                                .0
+                        }
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
             if item.viewer_liked == want {
                 store.finish_react(acct, row.id, want, item.like_count)?;
             } else {
@@ -316,6 +342,61 @@ async fn send<A: AuthProvider>(
             client.item_delete(&row.target).await?;
             collection_sent(store, acct, row.id, &row.body)?;
         }
+        OutboxKind::WikiSave | OutboxKind::WikiDelete => {
+            let (wiki, page) = row
+                .target
+                .split_once('/')
+                .ok_or_else(|| ApiError::Invalid(format!("bad wiki page {:?}", row.target)))?;
+            if row.kind == OutboxKind::WikiSave {
+                client
+                    .wiki_save(&acct.channel, wiki, page, &row.body)
+                    .await?;
+            } else {
+                client.wiki_delete(&acct.channel, wiki, page).await?;
+            }
+            wiki_sent(store, acct, row.id)?;
+        }
+        OutboxKind::WikiCreate => {
+            // After a lost response, look for a wiki with that name.
+            let landed = match row.state {
+                OutboxState::Unknown => client
+                    .get_data(&format!("/spa/wiki/{}", acct.channel))
+                    .await?["wikis"]
+                    .as_array()
+                    .is_some_and(|l| l.iter().any(|w| w["name"] == row.body.as_str())),
+                _ => false,
+            };
+            if !landed {
+                client.wiki_create(&acct.channel, &row.body).await?;
+            }
+            wiki_sent(store, acct, row.id)?;
+        }
+        OutboxKind::PhotoEdit => {
+            let (id, field) = row
+                .target
+                .split_once('/')
+                .ok_or_else(|| ApiError::Invalid(format!("bad photo edit {:?}", row.target)))?;
+            client
+                .photo_set(&acct.channel, id, field, &row.body)
+                .await?;
+            photos_sent(store, acct, row.id)?;
+        }
+        OutboxKind::PhotoDelete => {
+            client.photo_delete(&acct.channel, &row.target).await?;
+            photos_sent(store, acct, row.id)?;
+        }
+        OutboxKind::SavedSearchAdd | OutboxKind::SavedSearchDelete => {
+            if row.kind == OutboxKind::SavedSearchAdd {
+                let params = serde_json::from_str(&row.body).unwrap_or_default();
+                client.saved_search_add(&row.target, &params).await?;
+            } else {
+                client.saved_search_delete(parse_id(&row.target)?).await?;
+            }
+            store.finish_simple(row.id)?;
+            // The list the widget shows, right away (not at the next nav pull).
+            let saved = client.saved_searches().await?;
+            store.put_doc(acct, "saved_searches", &saved.to_string())?;
+        }
         OutboxKind::WidgetSlot => {
             // Applied to the hub's current layout, so edits made on the web
             // to other slots meanwhile survive.
@@ -373,6 +454,22 @@ fn collection_sent(
     Ok(())
 }
 
+/// A photo write went out: the cached albums and album lists are stale.
+fn photos_sent(store: &mut Store, acct: &Account, id: i64) -> Result<(), SyncError> {
+    store.finish_simple(id)?;
+    store.forget_docs(acct, "w:photos")?;
+    store.forget_docs(acct, "w:album:")?;
+    Ok(())
+}
+
+/// A wiki write went out: the cached wiki list, page lists and pages
+/// (`w:wikis`, `w:wiki:…`, `w:wikipage:…`) are stale.
+fn wiki_sent(store: &mut Store, acct: &Account, id: i64) -> Result<(), SyncError> {
+    store.finish_simple(id)?;
+    store.forget_docs(acct, "w:wiki")?;
+    Ok(())
+}
+
 /// Whether an event with this title already starts on the same day (a lost
 /// create that did land).
 async fn event_exists<A: AuthProvider>(
@@ -402,7 +499,12 @@ async fn find_post<A: AuthProvider>(
     acct: &Account,
     row: &OutboxRow,
 ) -> Result<Option<Item>, SyncError> {
-    let page = client.network(0, Order::Created).await?;
+    // The plain stream fences DMs out; they have their own.
+    let page = if row.target.is_empty() {
+        client.network(0, Order::Created).await?
+    } else {
+        client.direct(0, Order::Created).await?
+    };
     Ok(page.items.into_iter().find(|i| is_ours(i, acct, row)))
 }
 

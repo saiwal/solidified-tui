@@ -321,14 +321,23 @@ async fn serve(
 
         // A thread the TUI just opened: only that, then back to sleep.
         if let Some(uuid) = fetch_thread.take() {
+            // A top no account has cached (an article or card opened from its
+            // page) is fetched too, by the first account that can see it.
+            let cached = sessions
+                .iter()
+                .any(|s| matches!(store.item(&s.acct, &uuid), Ok(Some(_))));
+            let mut fetched = false;
             for s in &sessions {
-                let Ok(Some(top)) = store.item(&s.acct, &uuid) else {
-                    continue;
+                let top = match store.item(&s.acct, &uuid) {
+                    Ok(Some(top)) => Some(top),
+                    Ok(None) if !cached && !fetched => None,
+                    _ => continue,
                 };
-                match solidified_sync::pull_thread(&s.client, &mut store, &s.acct, &uuid, &top.mid)
+                match solidified_sync::pull_any_thread(&s.client, &mut store, &s.acct, &uuid, top)
                     .await
                 {
-                    Ok(_) => {
+                    Ok(top) => {
+                        fetched = true;
                         let _ = events.send(
                             json!({"v": 1, "event": "changed", "resource": "thread", "uuid": uuid})
                                 .to_string(),
@@ -364,8 +373,8 @@ async fn serve(
                 if got {
                     let _ = events
                         .send(json!({"v": 1, "event": "changed", "resource": "docs"}).to_string());
-                    // Their pictures (a profile's avatar and cover…), now rather
-                    // than at the next pull.
+                    // Their pictures (a profile's avatar and cover…, an album's
+                    // photos), now rather than at the next pull.
                     if let Some(dir) = &media_dir
                         && crate::media::prefetch(
                             &store,
@@ -376,6 +385,9 @@ async fn serve(
                         )
                         .await
                         .fetched
+                            + crate::media::prefetch_photos(&store, &s.client, &acct, dir, &docs)
+                                .await
+                                .fetched
                             > 0
                     {
                         let _ = events.send(
@@ -574,6 +586,13 @@ async fn deliver(
                 OutboxKind::CollCreate => "new article or card",
                 OutboxKind::CollEdit => "article or card change",
                 OutboxKind::CollDelete => "article or card deletion",
+                OutboxKind::WikiSave => "wiki page change",
+                OutboxKind::WikiDelete => "wiki page deletion",
+                OutboxKind::WikiCreate => "new wiki",
+                OutboxKind::PhotoEdit => "photo change",
+                OutboxKind::PhotoDelete => "photo deletion",
+                OutboxKind::SavedSearchAdd => "saved search",
+                OutboxKind::SavedSearchDelete => "saved search removal",
             };
             alerts.push(Alert {
                 summary: format!("Couldn't send your {what}"),

@@ -17,6 +17,13 @@ pub enum Action {
         title: String,
         body: String,
     },
+    /// A new direct message; `to` is the recipients' xchan hashes as a JSON
+    /// array. Queued as a `post` with `to` as its target, shown in "direct".
+    Dm {
+        to: String,
+        title: String,
+        body: String,
+    },
     /// `parent` is an item uuid, possibly the `local:` uuid of a queued post.
     Comment {
         parent: String,
@@ -96,6 +103,40 @@ pub enum Action {
         plural: String,
         uuid: String,
     },
+    /// A wiki page's new text (created if missing); `wiki` and `page` are url
+    /// names. Queued with `target` = `wiki/page`.
+    WikiSave {
+        wiki: String,
+        page: String,
+        content: String,
+    },
+    WikiDelete {
+        wiki: String,
+        page: String,
+    },
+    /// A new wiki by name.
+    WikiCreate {
+        name: String,
+    },
+    /// A photo's title or description (`field`); queued with `target` =
+    /// `<id>/<field>`, so the two coalesce separately.
+    PhotoEdit {
+        id: String,
+        field: String,
+        value: String,
+    },
+    PhotoDelete {
+        id: String,
+    },
+    /// Save a search under a label (`params` as JSON, the web's shape).
+    SavedSearchAdd {
+        label: String,
+        params: String,
+    },
+    /// Remove a saved search by its hub id.
+    SavedSearchDelete {
+        id: i64,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +161,13 @@ pub enum OutboxKind {
     CollCreate,
     CollEdit,
     CollDelete,
+    WikiSave,
+    WikiDelete,
+    WikiCreate,
+    PhotoEdit,
+    PhotoDelete,
+    SavedSearchAdd,
+    SavedSearchDelete,
 }
 
 impl OutboxKind {
@@ -145,6 +193,13 @@ impl OutboxKind {
             OutboxKind::CollCreate => "coll_create",
             OutboxKind::CollEdit => "coll_edit",
             OutboxKind::CollDelete => "coll_delete",
+            OutboxKind::WikiSave => "wiki_save",
+            OutboxKind::WikiDelete => "wiki_delete",
+            OutboxKind::WikiCreate => "wiki_create",
+            OutboxKind::PhotoEdit => "photo_edit",
+            OutboxKind::PhotoDelete => "photo_delete",
+            OutboxKind::SavedSearchAdd => "saved_search_add",
+            OutboxKind::SavedSearchDelete => "saved_search_delete",
         }
     }
 
@@ -169,6 +224,13 @@ impl OutboxKind {
             "coll_create" => OutboxKind::CollCreate,
             "coll_edit" => OutboxKind::CollEdit,
             "coll_delete" => OutboxKind::CollDelete,
+            "wiki_save" => OutboxKind::WikiSave,
+            "wiki_delete" => OutboxKind::WikiDelete,
+            "wiki_create" => OutboxKind::WikiCreate,
+            "photo_edit" => OutboxKind::PhotoEdit,
+            "photo_delete" => OutboxKind::PhotoDelete,
+            "saved_search_add" => OutboxKind::SavedSearchAdd,
+            "saved_search_delete" => OutboxKind::SavedSearchDelete,
             _ => OutboxKind::React,
         }
     }
@@ -184,6 +246,7 @@ impl OutboxKind {
                 | OutboxKind::TaskCreate
                 | OutboxKind::NoteCreate
                 | OutboxKind::CollCreate
+                | OutboxKind::WikiCreate
         )
     }
 }
@@ -278,6 +341,16 @@ fn new_key() -> String {
     format!("{ms:012x}-{rand:016x}")
 }
 
+/// Where a queued post shows: a DM (recipients in `to`) only among the DMs,
+/// as the hub fences them out of the other streams.
+fn post_streams(to: &str) -> &'static [&'static str] {
+    if to.is_empty() {
+        &["network", "channel"]
+    } else {
+        &["direct"]
+    }
+}
+
 /// Current UTC time in the hub's timestamp format.
 fn now_utc(tx: &Connection) -> Result<String, Error> {
     tx.query_row("SELECT datetime('now')", [], |r| r.get(0))
@@ -288,20 +361,26 @@ impl Store {
     pub fn enqueue(&mut self, acct: &Account, action: &Action) -> Result<i64, Error> {
         let tx = self.conn.transaction()?;
         let id = match action {
-            Action::Post { title, body } => {
+            Action::Post { .. } | Action::Dm { .. } => {
+                let (to, title, body) = match action {
+                    Action::Dm { to, title, body } => (to.as_str(), title, body),
+                    Action::Post { title, body } => ("", title, body),
+                    _ => unreachable!(),
+                };
                 let key = new_key();
                 let local = format!("local:{key}");
                 let row = local_item(&tx, acct, &local, title, body, "", "[\"thread_parent\"]")?;
                 upsert(&tx, acct, &row)?;
                 mark_local(&tx, acct, &local, "pending")?;
-                add_to_stream(&tx, acct, "network", &local)?;
-                add_to_stream(&tx, acct, "channel", &local)?;
+                for stream in post_streams(to) {
+                    add_to_stream(&tx, acct, stream, &local)?;
+                }
                 insert(
                     &tx,
                     acct,
                     &key,
                     OutboxKind::Post,
-                    "",
+                    to,
                     title,
                     body,
                     None,
@@ -627,6 +706,91 @@ impl Store {
                 page,
                 ..
             } => replace_or_insert(&tx, acct, OutboxKind::CollEdit, uuid, page, None)?,
+            Action::WikiSave {
+                wiki,
+                page,
+                content,
+            } => replace_or_insert(
+                &tx,
+                acct,
+                OutboxKind::WikiSave,
+                &format!("{wiki}/{page}"),
+                content,
+                None,
+            )?,
+            Action::WikiDelete { wiki, page } => {
+                let target = format!("{wiki}/{page}");
+                // Saves still queued for it are moot now.
+                tx.execute(
+                    "DELETE FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = 'wiki_save'
+                       AND target = ?3 AND state IN ('pending', 'retry_wait', 'failed')",
+                    params![acct.hub, acct.channel, target],
+                )?;
+                insert(
+                    &tx,
+                    acct,
+                    &new_key(),
+                    OutboxKind::WikiDelete,
+                    &target,
+                    "",
+                    "",
+                    None,
+                    None,
+                    "",
+                )?
+            }
+            Action::PhotoEdit { id, field, value } => replace_or_insert(
+                &tx,
+                acct,
+                OutboxKind::PhotoEdit,
+                &format!("{id}/{field}"),
+                value,
+                None,
+            )?,
+            Action::PhotoDelete { id } => {
+                // Edits still queued for it are moot now.
+                tx.execute(
+                    "DELETE FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = 'photo_edit'
+                       AND substr(target, 1, length(?3) + 1) = ?3 || '/'
+                       AND state IN ('pending', 'retry_wait', 'failed')",
+                    params![acct.hub, acct.channel, id],
+                )?;
+                insert(
+                    &tx,
+                    acct,
+                    &new_key(),
+                    OutboxKind::PhotoDelete,
+                    id,
+                    "",
+                    "",
+                    None,
+                    None,
+                    "",
+                )?
+            }
+            Action::SavedSearchAdd { label, params } => {
+                replace_or_insert(&tx, acct, OutboxKind::SavedSearchAdd, label, params, None)?
+            }
+            Action::SavedSearchDelete { id } => replace_or_insert(
+                &tx,
+                acct,
+                OutboxKind::SavedSearchDelete,
+                &id.to_string(),
+                "",
+                None,
+            )?,
+            Action::WikiCreate { name } => insert(
+                &tx,
+                acct,
+                &new_key(),
+                OutboxKind::WikiCreate,
+                "",
+                "",
+                name,
+                None,
+                None,
+                "",
+            )?,
             Action::NoteDelete { uuid } | Action::CollDelete { uuid, .. } => {
                 let (edit, kind, body) = match action {
                     Action::CollDelete { plural, .. } => {
@@ -735,10 +899,14 @@ impl Store {
             tx.query_row("SELECT local_uuid FROM outbox WHERE id = ?1", [id], |r| {
                 r.get(0)
             })?;
+        let to: String = tx.query_row("SELECT target FROM outbox WHERE id = ?1", [id], |r| {
+            r.get(0)
+        })?;
         delete_local(&tx, acct, &local)?;
         upsert(&tx, acct, server)?;
-        add_to_stream(&tx, acct, "network", &server.uuid)?;
-        add_to_stream(&tx, acct, "channel", &server.uuid)?;
+        for stream in post_streams(&to) {
+            add_to_stream(&tx, acct, stream, &server.uuid)?;
+        }
         tx.execute(
             "UPDATE outbox SET target = ?2 WHERE hub = ?3 AND channel = ?4 AND target = ?1",
             params![local, server.uuid, acct.hub, acct.channel],
@@ -1087,10 +1255,11 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
     match row.kind {
         OutboxKind::Post | OutboxKind::Comment => {
             // Never lose typed text: append to the draft for the same target.
-            let draft_target = if row.kind == OutboxKind::Post {
-                ""
-            } else {
-                row.target.as_str()
+            // A DM's composer slot is `dm:` + its recipients (`tui/recipients.rs`).
+            let draft_target = match row.kind {
+                OutboxKind::Post if row.target.is_empty() => String::new(),
+                OutboxKind::Post => format!("dm:{}", row.target),
+                _ => row.target.clone(),
             };
             let text = if row.title.is_empty() {
                 row.body.clone()
@@ -1145,7 +1314,14 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
         | OutboxKind::NoteDelete
         | OutboxKind::CollCreate
         | OutboxKind::CollEdit
-        | OutboxKind::CollDelete => {}
+        | OutboxKind::CollDelete
+        | OutboxKind::WikiSave
+        | OutboxKind::WikiDelete
+        | OutboxKind::WikiCreate
+        | OutboxKind::PhotoEdit
+        | OutboxKind::PhotoDelete
+        | OutboxKind::SavedSearchAdd
+        | OutboxKind::SavedSearchDelete => {}
     }
     tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
     Ok(true)
@@ -1238,6 +1414,66 @@ mod tests {
         assert_eq!(open[2].body, "articles");
         assert!(!OutboxKind::CollCreate.is_idempotent());
         assert_eq!(OutboxKind::parse("coll_edit"), OutboxKind::CollEdit);
+    }
+
+    #[test]
+    fn wiki_saves_coalesce_and_a_delete_drops_them() {
+        let mut s = store_with_post();
+        let a = acct();
+        let save = |c: &str| Action::WikiSave {
+            wiki: "w".into(),
+            page: "P".into(),
+            content: c.into(),
+        };
+        let e = s.enqueue(&a, &save("a")).unwrap();
+        assert_eq!(s.enqueue(&a, &save("b")).unwrap(), e);
+        s.enqueue(
+            &a,
+            &Action::WikiDelete {
+                wiki: "w".into(),
+                page: "P".into(),
+            },
+        )
+        .unwrap();
+        let open = s.outbox_open(&a).unwrap();
+        assert_eq!(open.len(), 1);
+        assert_eq!(
+            (open[0].kind, open[0].target.as_str()),
+            (OutboxKind::WikiDelete, "w/P")
+        );
+        assert!(OutboxKind::WikiSave.is_idempotent() && !OutboxKind::WikiCreate.is_idempotent());
+    }
+
+    #[test]
+    fn photo_edits_coalesce_per_field_and_a_delete_drops_them() {
+        let mut s = store_with_post();
+        let a = acct();
+        let edit = |f: &str, v: &str| Action::PhotoEdit {
+            id: "p1".into(),
+            field: f.into(),
+            value: v.into(),
+        };
+        let t = s.enqueue(&a, &edit("title", "a")).unwrap();
+        assert_eq!(s.enqueue(&a, &edit("title", "b")).unwrap(), t);
+        s.enqueue(&a, &edit("description", "d")).unwrap();
+        let other = Action::PhotoEdit {
+            id: "p10".into(),
+            field: "title".into(),
+            value: "x".into(),
+        };
+        s.enqueue(&a, &other).unwrap();
+        assert_eq!(s.outbox_open(&a).unwrap().len(), 3);
+        s.enqueue(&a, &Action::PhotoDelete { id: "p1".into() })
+            .unwrap();
+        let open = s.outbox_open(&a).unwrap();
+        let t: Vec<_> = open.iter().map(|r| (r.kind, r.target.as_str())).collect();
+        assert_eq!(
+            t,
+            [
+                (OutboxKind::PhotoEdit, "p10/title"),
+                (OutboxKind::PhotoDelete, "p1")
+            ]
+        );
     }
 
     #[test]

@@ -6,7 +6,9 @@ mod error;
 mod models;
 
 pub use auth::{AuthProvider, Cookies, Credentials, Hub, SessionAuth};
-pub use client::{Client, Created, LikeResult, Order, http_client};
+pub use client::{
+    Client, Created, LikeResult, Order, http_client, photo_id, wiki_name_decode, wiki_name_encode,
+};
 pub use error::ApiError;
 pub use models::{
     ChatMessage, ChatPage, ChatPresence, ChatRoom, Connection, Item, Notification, Page, PageMeta,

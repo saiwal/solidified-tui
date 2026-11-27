@@ -612,6 +612,12 @@ fn rows_of(app: &App, p: &Placed) -> Vec<Row> {
                     "New post".to_owned()
                 } else if target.starts_with(super::notepad::SLOT) {
                     "Note".to_owned()
+                } else if super::wiki::of_slot(&target).is_some() {
+                    "Wiki page".to_owned()
+                } else if let Some((c, _)) = super::collection::of_slot(&target) {
+                    c.label().trim_end_matches('s').to_owned()
+                } else if super::recipients::of_slot(&target).is_some() {
+                    format!("Message to {}", super::recipients::names(s, a, &target))
                 } else {
                     match s.item(a, &target).ok().flatten() {
                         Some(it) => format!("Reply to {}", it.author_name),

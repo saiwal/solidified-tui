@@ -159,8 +159,26 @@ and blinking or reversed text for anything but the terminal theme's selection.
 - Popups (⋯ menu, links, confirmations) are small, titled, and list their key
   letter first. Their selection is the same `▌` + `raised` as everywhere. A destructive choice asks first and its safe answer is the
   default selection.
+- Messages after an action ("Approving Amy.", "Draft saved.", errors that
+  aren't outbox failures) are toasts (the web's `ToastContainer`): set
+  `App::notice`; it shows bottom right over everything (≤ 48 columns, 4
+  lines, `raised` with an accent `▌` bar) for 4 s, longer for long text, then
+  clears itself. One at a time, the newest wins. Never put lasting state in a
+  toast: that belongs on the status line, an empty state, or the banner.
 - Widgets are regions: border + title, rows on the same grid (avatar optional).
   A widget the terminal can't draw is a one-line `· web only` stub.
+
+## Page headers
+
+- A page with top-level halves (Connections: All / Pending / Forums;
+  Directory: Everyone / Suggested / a search) shows them as a switcher on the
+  first row inside its border, then a blank line (`draw::switcher`, the web's
+  segmented `<Tabs>` in the header widget). The border title names the page
+  only. The selected half is accent + bold + reversed, so it reads with
+  `NO_COLOR`; a count follows a label when non-zero (`Pending 2`); a muted
+  note may sit at the right. ←/→ switch (the old letter key stays as an alias).
+- Only real halves get a switcher. Web switchers for views the terminal
+  lacks (board/kanban, map, week/day) are not mirrored as dead segments.
 
 ## Empty, loading, offline
 
@@ -169,6 +187,10 @@ and blinking or reversed text for anything but the terminal theme's selection.
   to sync, or c to write one."*
 - Not fetched yet: *"Not fetched yet (the daemon fetches it while it's shown)."*
 - No spinners. The status line carries online / offline / syncing.
+- Offline or without a daemon, a one-line banner spans the top of the screen
+  (the web's `Layout.tsx` offline banner): warning colour, bold, reversed, the
+  text centred, saying what still works (cached content, queued writes) and,
+  for a missing daemon, how to start it. It goes away by itself once online.
 
 ## Glyphs
 

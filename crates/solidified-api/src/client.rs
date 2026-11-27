@@ -217,6 +217,24 @@ impl<A: AuthProvider> Client<A> {
         .await
     }
 
+    /// `GET /spa/pubstream?page=N&limit=20`: the hub's public stream, thread
+    /// tops only (`Handlers/Pubstream.php`; `{posts, page, has_more}` instead
+    /// of the paged envelope). Pages count from 1; `start` is the offset.
+    pub async fn pubstream(&self, start: u32) -> Result<Page<Item>, ApiError> {
+        const LIMIT: u32 = 20;
+        let path = format!("/spa/pubstream?page={}&limit={LIMIT}", start / LIMIT + 1);
+        let v = self.get_data(&path).await?;
+        let raw: Vec<Value> = field(v.clone(), "/posts")?;
+        let items: Vec<Item> = raw.into_iter().map(item_from).collect::<Result<_, _>>()?;
+        let meta = PageMeta {
+            offset: start,
+            limit: LIMIT,
+            root_count: items.len() as u32,
+            has_more: v["has_more"].as_bool().unwrap_or(false),
+        };
+        Ok(Page { items, meta })
+    }
+
     async fn page(&self, path: &str) -> Result<Page<Item>, ApiError> {
         let v = self.request(Method::GET, path, None).await?;
         let meta: PageMeta = field(v.clone(), "/meta")?;
@@ -236,6 +254,33 @@ impl<A: AuthProvider> Client<A> {
             .request(Method::GET, &format!("/spa/item/{}", item_id(uuid)?), None)
             .await?;
         item_from(field(v, "/item")?)
+    }
+
+    /// `GET /spa/{articles|cards}/:nick?uuid=`: an article or card and all
+    /// its comments (`ItemCollection.php` getSingle, `{article|card,
+    /// comments}`). The item routes answer "Item not found" for the item and
+    /// leave its comments out (SERVER-GAPS G13).
+    pub async fn collection_thread(
+        &self,
+        plural: &str,
+        nick: &str,
+        uuid: &str,
+    ) -> Result<(Item, Vec<Item>), ApiError> {
+        let one = match plural {
+            "articles" => "article",
+            "cards" => "card",
+            _ => return Err(ApiError::Invalid(format!("not a collection: {plural:?}"))),
+        };
+        let path = format!("/spa/{plural}/{}?uuid={}", nick_seg(nick)?, item_id(uuid)?);
+        let v = self.get_data(&path).await?;
+        let comments: Vec<Value> = field(v.clone(), "/comments").unwrap_or_default();
+        Ok((
+            item_from(field(v, &format!("/{one}"))?)?,
+            comments
+                .into_iter()
+                .map(item_from)
+                .collect::<Result<_, _>>()?,
+        ))
     }
 
     /// `GET /spa/item/:uuid/comments`: every comment of a thread, flat
@@ -504,6 +549,101 @@ impl<A: AuthProvider> Client<A> {
             .map(drop)
     }
 
+    /// `POST /spa/wiki/:nick/:wiki/:page {content}`: saves (or creates) a
+    /// page in the wiki's own format (`Handlers/Wiki.php` post; `mime_type`
+    /// left out). Names are url names (`wiki_name_encode`). Idempotent.
+    pub async fn wiki_save(
+        &self,
+        nick: &str,
+        wiki: &str,
+        page: &str,
+        content: &str,
+    ) -> Result<(), ApiError> {
+        let path = format!(
+            "/spa/wiki/{}/{}/{}",
+            nick_seg(nick)?,
+            wiki_seg(wiki)?,
+            wiki_seg(page)?
+        );
+        let b = json!({"content": content});
+        self.request(Method::POST, &path, Some(&b)).await.map(drop)
+    }
+
+    /// `DELETE /spa/wiki/:nick/:wiki/:page`. A wiki already gone counts as done.
+    pub async fn wiki_delete(&self, nick: &str, wiki: &str, page: &str) -> Result<(), ApiError> {
+        let path = format!(
+            "/spa/wiki/{}/{}/{}",
+            nick_seg(nick)?,
+            wiki_seg(wiki)?,
+            wiki_seg(page)?
+        );
+        match self.request(Method::DELETE, &path, Some(&json!({}))).await {
+            Ok(_) | Err(ApiError::Rejected { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `POST /spa/wiki/:nick {name}`: a new wiki with its Home page, in the
+    /// hub's default format (BBCode) and the channel's default audience
+    /// (no ACL sent: `AccessList($owner)`). Not idempotent.
+    pub async fn wiki_create(&self, nick: &str, name: &str) -> Result<(), ApiError> {
+        let path = format!("/spa/wiki/{}", nick_seg(nick)?);
+        let b = json!({"name": name});
+        self.request(Method::POST, &path, Some(&b)).await.map(drop)
+    }
+
+    /// `POST /spa/photos/:nick/image/:id/{title|description}` with that field
+    /// (`Handlers/Photos.php` updateTitle / updateDescription). Idempotent.
+    pub async fn photo_set(
+        &self,
+        nick: &str,
+        id: &str,
+        field: &str,
+        value: &str,
+    ) -> Result<(), ApiError> {
+        if !matches!(field, "title" | "description") {
+            return Err(ApiError::Invalid(format!("not a photo field: {field:?}")));
+        }
+        let path = format!(
+            "/spa/photos/{}/image/{}/{field}",
+            nick_seg(nick)?,
+            photo_id(id)?
+        );
+        let b = json!({ field: value });
+        self.request(Method::POST, &path, Some(&b)).await.map(drop)
+    }
+
+    /// `DELETE /spa/photos/:nick/image/:id` (all its sizes and its file).
+    /// Already gone (404) counts as done.
+    pub async fn photo_delete(&self, nick: &str, id: &str) -> Result<(), ApiError> {
+        let path = format!("/spa/photos/{}/image/{}", nick_seg(nick)?, photo_id(id)?);
+        match self.request(Method::DELETE, &path, Some(&json!({}))).await {
+            Ok(_) | Err(ApiError::Rejected { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `POST /spa/saved-searches {label, params}` (`Handlers/SavedSearches.php`).
+    /// A search with that label already saved (409) counts as done.
+    pub async fn saved_search_add(&self, label: &str, params: &Value) -> Result<(), ApiError> {
+        let b = json!({"label": label, "params": params});
+        match self
+            .request(Method::POST, "/spa/saved-searches", Some(&b))
+            .await
+        {
+            Ok(_) | Err(ApiError::Rejected { status: 409, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `DELETE /spa/saved-searches/:id`. Idempotent.
+    pub async fn saved_search_delete(&self, id: i64) -> Result<(), ApiError> {
+        let path = format!("/spa/saved-searches/{id}");
+        self.request(Method::DELETE, &path, Some(&json!({})))
+            .await
+            .map(drop)
+    }
+
     /// `POST /spa/item/:uuid/delete`. Already gone counts as done (the hub
     /// answers `{"error": "Item not found"}` with HTTP 200).
     pub async fn item_delete(&self, uuid: &str) -> Result<(), ApiError> {
@@ -550,6 +690,45 @@ impl<A: AuthProvider> Client<A> {
         item_from(field(v, "/data/post")?)
     }
 
+    /// `POST /spa/item` with only `contact_allow`: a new direct message
+    /// (`Handlers/Item.php` coreAclFields "custom"; core stores a post whose
+    /// ACL is people only as `item_private = 2`, as the web's `NewDmPane`).
+    pub async fn create_dm(
+        &self,
+        to: &[String],
+        title: &str,
+        body: &str,
+        key: &str,
+    ) -> Result<Item, ApiError> {
+        let req = json!({"title": title, "body": body, "mimetype": "text/bbcode",
+            "scope": "custom", "contact_allow": to, "group_allow": [],
+            "contact_deny": [], "group_deny": []});
+        let v = self
+            .request_with_key(Method::POST, "/spa/item", Some(&req), Some(key))
+            .await?;
+        item_from(field(v, "/data/post")?)
+    }
+
+    /// `GET /acl?type=m` (core's `Module/Acl.php`, not `/spa`): the
+    /// connections that granted us `post_mail`, i.e. who a new DM can reach;
+    /// the recipient's hub drops it silently for anyone else. As
+    /// `[{name, xid, link, photo}]`, with core's urlencoding of `xid` undone.
+    pub async fn dm_recipients(&self) -> Result<Value, ApiError> {
+        let v = self
+            .request(Method::GET, "/acl?type=m&count=500", None)
+            .await?;
+        let list = v["items"].as_array().cloned().unwrap_or_default();
+        Ok(Value::Array(
+            list.into_iter()
+                .filter(|c| c["type"] == "c" && c["self"] != "abook-self")
+                .map(|c| {
+                    json!({"name": c["name"], "xid": form_decode(c["xid"].as_str().unwrap_or("")),
+                           "link": c["link"], "photo": c["photo"]})
+                })
+                .collect(),
+        ))
+    }
+
     /// `POST /spa/item/:uuid/comment` → the new comment's `(uuid, mid)`.
     pub async fn comment(&self, parent: &str, body: &str, key: &str) -> Result<Created, ApiError> {
         let path = format!("/spa/item/{}/comment", item_id(parent)?);
@@ -593,6 +772,86 @@ impl LikeResult {
 }
 
 /// A channel nick as one path segment.
+/// A wiki's or page's url name as the wiki addon makes it
+/// (`NativeWiki::name_encode`): every character but `A-Za-z0-9-_.~` becomes
+/// `(` + the hex of its UTF-8 bytes + `)`, so it's safe in a path.
+pub fn wiki_name_encode(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~') {
+                c.to_string()
+            } else {
+                let mut b = [0; 4];
+                let hex: String = c
+                    .encode_utf8(&mut b)
+                    .bytes()
+                    .map(|x| format!("{x:02x}"))
+                    .collect();
+                format!("({hex})")
+            }
+        })
+        .collect()
+}
+
+/// The reverse of `wiki_name_encode` (`NativeWiki::name_decode`).
+/// PHP `urldecode` (`+` is a space).
+fn form_decode(s: &str) -> String {
+    reqwest::Url::parse(&format!("http://x/?v={s}"))
+        .ok()
+        .and_then(|u| u.query_pairs().next().map(|(_, v)| v.into_owned()))
+        .unwrap_or_else(|| s.to_owned())
+}
+
+pub fn wiki_name_decode(url: &str) -> String {
+    let mut out = Vec::new();
+    let mut rest = url;
+    while let Some(i) = rest.find('(') {
+        out.extend_from_slice(&rest.as_bytes()[..i]);
+        let tail = &rest[i + 1..];
+        let hex = tail.split(')').next().unwrap_or("");
+        let bytes: Option<Vec<u8>> = (hex.len().is_multiple_of(2) && tail.contains(')'))
+            .then(|| {
+                (0..hex.len())
+                    .step_by(2)
+                    .map(|j| u8::from_str_radix(&hex[j..j + 2], 16).ok())
+                    .collect()
+            })
+            .flatten();
+        match bytes {
+            Some(b) if !b.is_empty() => {
+                out.extend(b);
+                rest = &tail[hex.len() + 1..];
+            }
+            _ => {
+                out.push(b'(');
+                rest = tail;
+            }
+        }
+    }
+    out.extend_from_slice(rest.as_bytes());
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A photo resource id or album (folder) hash: hex, maybe with dashes.
+pub fn photo_id(id: &str) -> Result<&str, ApiError> {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(ApiError::Invalid(format!("not a photo id: {id:?}")));
+    }
+    Ok(id)
+}
+
+/// A url name in a path: only what `wiki_name_encode` produces.
+fn wiki_seg(name: &str) -> Result<&str, ApiError> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.~()".contains(c))
+    {
+        return Err(ApiError::Invalid(format!("not a wiki url name: {name:?}")));
+    }
+    Ok(name)
+}
+
 fn nick_seg(nick: &str) -> Result<&str, ApiError> {
     if nick.is_empty()
         || !nick
@@ -635,6 +894,16 @@ mod tests {
     fn fixture(name: &str) -> Value {
         let p = format!("{}/../../fixtures/api/{name}", env!("CARGO_MANIFEST_DIR"));
         serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn acl_hashes_lose_phps_urlencoding() {
+        // zot6 hashes are base64url (unchanged); an ActivityPub hash is a URL.
+        assert_eq!(form_decode("aB-_9"), "aB-_9");
+        assert_eq!(
+            form_decode("https%3A%2F%2Fm.example%2Fu%2Fa+b"),
+            "https://m.example/u/a b"
+        );
     }
 
     #[test]
@@ -687,6 +956,15 @@ mod tests {
         assert_eq!(since.messages.len(), 1, "strictly after the given time");
         let l: LikeResult = serde_json::from_value(fixture("item-like.json")).unwrap();
         assert!(l.liked() && l.like_count == 1);
+    }
+
+    #[test]
+    fn wiki_names_round_trip() {
+        assert_eq!(wiki_name_encode("My page é"), "My(20)page(20)(c3a9)");
+        assert_eq!(wiki_name_decode("My(20)page(20)(c3a9)"), "My page é");
+        assert_eq!(wiki_name_decode("a(b"), "a(b");
+        assert!(wiki_seg(&wiki_name_encode("a/b c")).is_ok());
+        assert!(wiki_seg("a/b").is_err());
     }
 
     #[test]

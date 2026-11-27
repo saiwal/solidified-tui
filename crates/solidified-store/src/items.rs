@@ -243,6 +243,45 @@ impl Store {
         Ok(changed)
     }
 
+    /// Drops from `stream` the synced items the hub no longer lists there: a
+    /// fresh first page (`listed`, by last activity) is complete for activity
+    /// after its oldest entry, so anything newer that it lacks was deleted or
+    /// left the stream (a thread no longer a DM, say). `newer_than` None: the
+    /// page was the whole stream. Ties with the boundary and queued (local)
+    /// items stay. The items themselves stay cached. Returns how many left.
+    pub fn prune_stream(
+        &mut self,
+        acct: &Account,
+        stream: &str,
+        listed: &[String],
+        newer_than: Option<&str>,
+    ) -> Result<usize, Error> {
+        let tx = self.conn.transaction()?;
+        let gone: Vec<String> = {
+            let mut st = tx.prepare(
+                "SELECT s.uuid FROM streams s JOIN items i
+                   ON i.hub = s.hub AND i.channel = s.channel AND i.uuid = s.uuid
+                 WHERE s.hub = ?1 AND s.channel = ?2 AND s.stream = ?3
+                   AND i.local_state = 'synced' AND (?4 IS NULL OR i.commented > ?4)",
+            )?;
+            st.query_map(params![acct.hub, acct.channel, stream, newer_than], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .filter(|u| !listed.contains(u))
+            .collect()
+        };
+        for u in &gone {
+            tx.execute(
+                "DELETE FROM streams WHERE hub = ?1 AND channel = ?2 AND stream = ?3 AND uuid = ?4",
+                params![acct.hub, acct.channel, stream, u],
+            )?;
+        }
+        tx.commit()?;
+        Ok(gone.len())
+    }
+
     /// The comments of a thread, oldest first: items whose `parent_mid` is the
     /// thread top, the top itself excluded. Queued replies included.
     pub fn thread(&self, acct: &Account, root_mid: &str) -> Result<Vec<ItemRow>, Error> {
@@ -367,6 +406,50 @@ pub(crate) mod tests {
             local_state: "synced".into(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn prune_drops_only_unlisted_synced_items_inside_the_window() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = acct();
+        let local = item("q", "2026-01-09 00:00:00", 0);
+        s.upsert_stream(
+            &a,
+            "direct",
+            &[
+                item("new", "2026-01-08 00:00:00", 0),
+                item("gone", "2026-01-07 00:00:00", 0),
+                item("edge", "2026-01-05 00:00:00", 0),
+                item("old", "2026-01-01 00:00:00", 0),
+                local,
+            ],
+        )
+        .unwrap();
+        // A queued post, as the outbox marks it.
+        s.conn
+            .execute(
+                "UPDATE items SET local_state = 'pending' WHERE uuid = 'q'",
+                [],
+            )
+            .unwrap();
+        // The hub's first page: "new" and one entry at 01-05; "gone" is missing.
+        let listed = vec!["new".to_owned(), "other".to_owned()];
+        let n = s
+            .prune_stream(&a, "direct", &listed, Some("2026-01-05 00:00:00"))
+            .unwrap();
+        assert_eq!(n, 1);
+        let left: Vec<String> = s
+            .stream(&a, "direct", 10, 0)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.uuid)
+            .collect();
+        assert!(left.contains(&"edge".to_owned()) && left.contains(&"old".to_owned()));
+        assert!(left.contains(&"q".to_owned()) && !left.contains(&"gone".to_owned()));
+        // Still cached, just not in that stream.
+        assert!(s.item(&a, "gone").unwrap().is_some());
+        // The whole stream on one page: everything unlisted goes.
+        assert_eq!(s.prune_stream(&a, "direct", &listed, None).unwrap(), 2);
     }
 
     fn comment(uuid: &str, root: &str, thr: &str, created: &str) -> ItemRow {

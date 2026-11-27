@@ -99,6 +99,8 @@ pub async fn prefetch<A: AuthProvider>(
     for p in &posts {
         items.extend(store.thread(acct, &p.mid).unwrap_or_default());
     }
+    // The public stream's authors, once it has been shown.
+    items.extend(store.stream(acct, "pubstream", 20, 0).unwrap_or_default());
     let urls: Vec<String> = widget_urls(store, acct)
         .into_iter()
         .chain(items.iter().filter_map(|i| author_photo(&i.raw_json)))
@@ -111,6 +113,44 @@ pub async fn prefetch<A: AuthProvider>(
         )
         .collect();
     fetch_all(client, acct, dir, urls, limit).await
+}
+
+/// Photos per album fetch: the 640 px copies (`imgscale` 2, ~100 KB each)
+/// the photos page shows, newest first.
+pub const PHOTOS_PER_FETCH: usize = 40;
+
+/// The pictures of fetched photo docs (`photos`: album covers, `album:…`:
+/// its photos), right after the daemon fetched them.
+pub async fn prefetch_photos<A: AuthProvider>(
+    store: &Store,
+    client: &Client<A>,
+    acct: &Account,
+    dir: &Path,
+    docs: &[String],
+) -> Prefetched {
+    let mut urls = Vec::new();
+    for d in docs
+        .iter()
+        .filter(|d| *d == "photos" || d.starts_with("album:"))
+    {
+        let v: serde_json::Value = store
+            .doc(acct, &format!("w:{d}"))
+            .ok()
+            .flatten()
+            .and_then(|(v, _)| serde_json::from_str(&v).ok())
+            .unwrap_or_default();
+        for p in v.as_array().map(Vec::as_slice).unwrap_or_default() {
+            for k in ["thumb", "src"] {
+                if let Some(u) = p[k].as_str().filter(|u| !u.is_empty()) {
+                    urls.push(u.to_owned());
+                }
+            }
+        }
+    }
+    if urls.is_empty() {
+        return Prefetched::default();
+    }
+    fetch_all(client, acct, dir, urls, PHOTOS_PER_FETCH).await
 }
 
 /// The authors' pictures of one thread (opened in the TUI, maybe older than
@@ -196,7 +236,13 @@ fn widget_urls(store: &Store, acct: &Account) -> Vec<String> {
                 .map(|c| c.photo),
         )
         .collect();
-    for doc in ["w:profile", "w:popular", "w:birthdays"] {
+    for doc in [
+        "w:profile",
+        "w:popular",
+        "w:birthdays",
+        "w:directory",
+        "w:dir_suggest",
+    ] {
         if let Some((v, _)) = store.doc(acct, doc).ok().flatten() {
             picture_fields(&serde_json::from_str(&v).unwrap_or_default(), &mut urls);
         }
@@ -206,7 +252,8 @@ fn widget_urls(store: &Store, acct: &Account) -> Vec<String> {
 }
 
 /// Keys whose string values are pictures, in `Handlers/Profile.php`,
-/// `StreamWidgets.php` (popular) and `Connections.php` (birthdays).
+/// `StreamWidgets.php` (popular), `Connections.php` (birthdays) and
+/// `Directory.php` (`photo`).
 const PICTURE_KEYS: [&str; 4] = ["channel_photo_l", "channel_cover", "authorAvatar", "photo"];
 
 fn picture_fields(v: &serde_json::Value, out: &mut Vec<String>) {
