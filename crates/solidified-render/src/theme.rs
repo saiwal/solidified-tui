@@ -114,6 +114,9 @@ pub struct Theme {
     pub danger: Style,
     pub success: Style,
     pub warning: Style,
+    /// Laid over the page under a modal or popup (the web's backdrop): one
+    /// faint colour, flat background, no emphasis.
+    pub backdrop: Style,
     /// Post body styles.
     pub body: Styles,
     /// Colours for decorative frames (LCARS pills): accent first.
@@ -165,6 +168,11 @@ impl Theme {
             danger: Style::new().add_modifier(Modifier::BOLD),
             success: r,
             warning: Style::new().add_modifier(Modifier::BOLD),
+            // The terminal's own dark grey; with NO_COLOR only the modifiers.
+            backdrop: flat(match mode {
+                ColorMode::None => Style::new(),
+                _ => Style::new().fg(Color::DarkGray).bg(Color::Reset),
+            }),
             body: Styles::default(),
             frame: vec![Color::Reset],
             frame_fg: Color::Reset,
@@ -215,6 +223,7 @@ impl Theme {
             danger: fg(&p.danger)?.add_modifier(Modifier::BOLD),
             success: fg(&p.success)?,
             warning: fg(&p.warning)?,
+            backdrop: flat(Style::new().fg(c(&p.rim_strong)?).bg(base_bg)),
             body,
             // LCARS order for Stardate: orange, peach, lavender, violet, tan.
             frame: vec![
@@ -228,6 +237,13 @@ impl Theme {
             palette: Some(p),
         })
     }
+}
+
+/// `s` faint with every emphasis removed, so nothing under it stands out.
+fn flat(s: Style) -> Style {
+    s.add_modifier(Modifier::DIM).remove_modifier(
+        Modifier::BOLD | Modifier::REVERSED | Modifier::UNDERLINED | Modifier::ITALIC,
+    )
 }
 
 fn parse_hex(s: &str) -> Option<(u8, u8, u8)> {

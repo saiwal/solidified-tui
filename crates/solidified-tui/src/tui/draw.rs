@@ -782,6 +782,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         draw_pills(f, app, pill_row);
     }
     if app.popup.is_some() {
+        dim(f, app, body);
         draw_popup(f, app, body);
     }
     draw_toast(f, app, body);
@@ -835,6 +836,12 @@ fn draw_toast(f: &mut Frame, app: &App, body: Rect) {
     );
 }
 
+/// Fades everything drawn so far under a modal or popup (the web's backdrop,
+/// `Theme::backdrop`). With `NO_COLOR` it is the dim modifier alone.
+fn dim(f: &mut Frame, app: &App, area: Rect) {
+    f.buffer_mut().set_style(area, app.theme.backdrop);
+}
+
 /// Opened posts and composers, bottom to top: page windows over the main
 /// column, docks along the bottom right (newest rightmost), modals centred.
 fn draw_windows(f: &mut Frame, app: &mut App, main: Rect, body: Rect) {
@@ -875,6 +882,9 @@ fn draw_windows(f: &mut Frame, app: &mut App, main: Rect, body: Rect) {
                 }
             }
         };
+        if mode == WinMode::Modal {
+            dim(f, app, body);
+        }
         f.render_widget(Clear, area);
         let focused = active == Some(i);
         if app.windows[i].typing() {

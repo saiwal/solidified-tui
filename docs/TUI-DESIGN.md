@@ -168,8 +168,8 @@ Mirrors the web's `PostCard` (`hubzilla-spa/src/shared/stream/components/PostCar
 
 ## Windows, popups, widgets
 
-- Modal windows: centred, at most 100 × 90 % of the body. Docked windows 72
-  columns wide. A window's title says what it holds (`Post · 3 comments`).
+- Modal windows: centred, at most 100 × 90 % of the body, over a dimmed page
+  (popups dim it too). Docked windows 72 columns wide. A window's title says what it holds (`Post · 3 comments`).
 - Popups (⋯ menu, links, confirmations) are small, titled, and list their key
   letter first. Their selection is the same `▌` + `raised` as everywhere. A destructive choice asks first and its safe answer is the
   default selection.
