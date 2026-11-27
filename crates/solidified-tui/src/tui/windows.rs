@@ -9,7 +9,7 @@ use anyhow::Result;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
 use serde_json::Value;
-use solidified_store::{Action, ItemRow};
+use solidified_store::{Action, ItemRow, Verb};
 
 use super::widgets::{self, EDIT_SLOTS};
 
@@ -164,6 +164,7 @@ pub enum MenuAct {
     Open(Box<ItemRow>),
     Reply(String, String),
     Like(String, bool),
+    React(String, Verb, bool),
     Links,
     Reveal,
     Author(String, String),
@@ -188,7 +189,8 @@ pub enum MenuAct {
 }
 
 /// The ⋯ menu of a post or comment (the web's "more actions" plus the action bar).
-pub fn post_menu(it: &ItemRow, in_window: bool) -> Popup {
+/// `dislike`: the channel's dislike feature is on.
+pub fn post_menu(it: &ItemRow, in_window: bool, dislike: bool) -> Popup {
     let mut items = Vec::new();
     if !in_window {
         items.push((
@@ -209,6 +211,32 @@ pub fn post_menu(it: &ItemRow, in_window: bool) -> Popup {
             if it.viewer_liked { "Unlike" } else { "Like" }.to_owned(),
             MenuAct::Like(it.uuid.clone(), !it.viewer_liked),
         ));
+        let x = super::post::reactions(&it.raw_json);
+        if dislike {
+            items.push((
+                'd',
+                if x.viewer_disliked {
+                    "Undo dislike"
+                } else {
+                    "Dislike"
+                }
+                .to_owned(),
+                MenuAct::React(it.uuid.clone(), Verb::Dislike, !x.viewer_disliked),
+            ));
+        }
+        // The hub refuses to repeat a private post (`Item.php` toggleReaction).
+        if !it.flags.contains("\"private\"") {
+            items.push((
+                'b',
+                if x.viewer_repeated {
+                    "Undo repeat"
+                } else {
+                    "Repeat"
+                }
+                .to_owned(),
+                MenuAct::React(it.uuid.clone(), Verb::Repeat, !x.viewer_repeated),
+            ));
+        }
     }
     items.push(('L', "Links in this post".to_owned(), MenuAct::Links));
     items.push(('v', "Show/hide spoilers".to_owned(), MenuAct::Reveal));
@@ -475,7 +503,7 @@ impl App {
             KeyCode::Char('_') => self.minimise(i),
             KeyCode::Char('.') => {
                 if let Some(it) = picked {
-                    self.popup = Some(post_menu(&it, true));
+                    self.popup = Some(post_menu(&it, true, self.dislike));
                 }
             }
             KeyCode::Char(c) => {
@@ -511,6 +539,27 @@ impl App {
                     self.enqueue(Action::React {
                         target: it.uuid.clone(),
                         like: !it.viewer_liked,
+                    })?;
+                }
+            }
+            'd' | 'b' => {
+                let x = super::post::reactions(&it.raw_json);
+                let (verb, on) = if c == 'd' {
+                    (Verb::Dislike, !x.viewer_disliked)
+                } else {
+                    (Verb::Repeat, !x.viewer_repeated)
+                };
+                if it.uuid.starts_with("local:") {
+                    self.notice = Some("Not posted yet; react once it's on the hub.".into());
+                } else if verb == Verb::Dislike && !self.dislike {
+                    self.notice = Some("Dislikes are off for this channel (hub feature).".into());
+                } else if verb == Verb::Repeat && it.flags.contains("\"private\"") {
+                    self.notice = Some("Private posts can't be repeated.".into());
+                } else {
+                    self.enqueue(Action::Reaction {
+                        target: it.uuid.clone(),
+                        verb,
+                        on,
                     })?;
                 }
             }
@@ -838,6 +887,9 @@ impl App {
             MenuAct::Open(it) => self.open_thread(*it)?,
             MenuAct::Reply(uuid, who) => self.compose(Some((uuid, who)))?,
             MenuAct::Like(target, like) => self.enqueue(Action::React { target, like })?,
+            MenuAct::React(target, verb, on) => {
+                self.enqueue(Action::Reaction { target, verb, on })?
+            }
             MenuAct::Links => self.show_links(),
             MenuAct::Reveal => self.reveal = !self.reveal,
             MenuAct::Author(addr, name) => {
@@ -907,12 +959,18 @@ mod tests {
             Popup::Menu { items, .. } => items.iter().map(|i| i.0).collect::<String>(),
             _ => String::new(),
         };
-        assert_eq!(keys(&post_menu(&it, false)), "oLvaw");
+        assert_eq!(keys(&post_menu(&it, false, true)), "oLvaw");
         it.uuid = "u1".into();
         assert_eq!(
-            keys(&post_menu(&it, true)),
-            "rlLvaw",
+            keys(&post_menu(&it, true, true)),
+            "rldbLvaw",
             "no 'open' inside the post"
+        );
+        it.flags = r#"["private"]"#.into();
+        assert_eq!(
+            keys(&post_menu(&it, true, false)),
+            "rlLvaw",
+            "no repeat of a private post, no dislike while the feature is off"
         );
     }
 }

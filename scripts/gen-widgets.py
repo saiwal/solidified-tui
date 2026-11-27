@@ -75,7 +75,7 @@ def main():
     rows = []
     for index in sorted((SPA / "src/modules").glob("*/index.ts")):
         src = strip_comments(index.read_text())
-        m = re.search(r'registerModule\(\{\s*id:\s*"([^"]+)"', src)
+        m = re.search(r'''registerModule\(\{\s*id:\s*["']([^"']+)["']''', src)
         if not m:
             continue
         module = m.group(1)

@@ -39,10 +39,11 @@ same columns, so the eye finds the same things in the same place:
 
 ```
 col 0  1  2 …5  6  7  8 …
-    ▌  ·  AVAT  ·  ·  Name · 3h · 🔒
-    ▌  ·  AVAT  ·  ·  Title or first line of text
-    ▌  ·  ·  ·  ·  ·  more text, wrapped at the measure
-    ▌  ·  ·  ·  ·  ·  ♥ 2  💬 5
+    ▌  ·  AVAT  ·  ·  🔒 Name                     ★  ✎  3h
+    ▌  ·  AVAT  ·  ·  name@hub.example
+    ▌  ·  ·  ·  ·  ·  Title, then text wrapped at the measure
+    ▌  ·  ·  ·  ·  ·  ──────────────────────────────────
+    ▌  ·  ·  ·  ·  ·  👍 2   👎   ↻   💬 5
 ```
 
 - **Selection gutter** (cols 0–1): `▌` in the accent on every line of the
@@ -80,17 +81,24 @@ Avoid: all-caps labels (the nav group titles are the one exception), long
 `A · B · C · D` meta strings (three parts at most), underlines other than links,
 and blinking or reversed text for anything but the terminal theme's selection.
 
-## Meta line
+## Header and action bar (posts and comments)
 
-`Name · when · privacy · state`, in that order, parts left out when default:
+Mirrors the web's `PostCard` (`hubzilla-spa/src/shared/stream/components/PostCard.tsx`):
 
+- **Line 1:** `🔒` for restricted, then the name (bold) on the left; on the
+  right, at the measure: badges (`✉ direct`, `📌`, `★`, `● new`, `queued`,
+  `FAILED`), `✎` when edited, then **when**.
+- **Line 2:** the author's address (muted), plus `↳ Name` / `↳ comment` context.
 - **When** is relative and short: `now`, `5m`, `3h`, `2d`, then `24 Nov`, and
   `24 Nov 2025` for other years (`post::when`). Lists sorted by activity show
   the last activity; everything else shows when it was written.
-- **Privacy:** nothing for public, `🔒` for restricted, `✉ direct` for a direct
-  message (the word matters there).
-- **Counts** go on the action line under the text, only when non-zero:
-  `♥ 2  💬 5  🔗 1`; your own like is `♥ 2 (you)` in the accent.
+- **Action bar**, under the text: `👍 likes`, `👎 dislikes` (only while the
+  channel's `dislike` feature is on), `↻ repeats` (not on private posts),
+  `💬 replies`. On a thread top it sits under a rule and every reaction shows,
+  a bare icon at zero, like the web's buttons; on a comment only non-zero
+  counts show. Your own reaction adds `(you)` in the accent. Keys (feed and post
+  window, also in the ⋯ menu): `l` like, `d` dislike, `b` repeat (only on public posts). Link counts are
+  not shown here (they read as repeats); `L` lists links.
 
 ## Avatars
 
@@ -108,21 +116,27 @@ and blinking or reversed text for anything but the terminal theme's selection.
 ## Threads (the post window)
 
 ```
-  AV  Ann · 2d · 🔒
-  AV  Title of the post
+  AV  🔒 Ann                              2d
+  AV  ann@hub.example
+      Title of the post
       Body at the measure, wrapping …
-      ♥ 3 (you)  💬 3
+      ──────────────────────────────────────
+      👍 3 (you)   ↻   💬 3
 
   ─────────────── 3 comments ───────────────
 
-  AV  Bob · 2d
-  AV  First reply
+  AV  Bob                                2d
+  AV  bob@hub.example
+      First reply
    │
-   │  AV  Ann · 1d
-   │  AV  Reply to Bob
+   │  AV  Ann                          1d
+   │  AV  ann@hub.example
+   │      Reply to Bob
    │
-  AV  Cy · 5h  ♥ 1
-  AV  Another first-level reply
+  AV  Cy                                 5h
+  AV  cy@hub.example
+      Another first-level reply
+      👍 1
 ```
 
 - The top post is the **hero**: full text, its action line, then the rule.
@@ -205,7 +219,7 @@ and blinking or reversed text for anything but the terminal theme's selection.
 | `📌` | pinned |
 | `★` | starred |
 | `●` | new / unread |
-| `♥` `💬` `🔗` | likes, comments, links |
+| `👍` `👎` `↻` `💬` | likes, dislikes, repeats, comments (`♥` on articles/cards) |
 | `↳` | reply to someone not shown directly above |
 | `↗` | opens in the browser |
 | `…` | text continues |

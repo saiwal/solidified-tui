@@ -36,6 +36,9 @@ Dispatch: `spa/src/mod/spa.php` → `Router::dispatch()` (`Router.php:96`). `arg
 | GET | `/spa/csrf` | `{token}` — session-scoped CSRF token, required as `X-CSRF-Token` on writes | `Handlers/Csrf.php` |
 | GET | `/spa/nav` | Viewer identity (`viewer.uid` = 0 when anonymous; never absent), channels list, apps | `Handlers/Nav.php:37-131` |
 | GET | `/spa/pconfig[?channel=nick]` | Per-user SPA prefs; Android client uses it to confirm login | `Handlers/Pconfig.php`; `hubzilla-android/.../AuthRepository.kt` |
+| GET | `/spa/settings/features` | `{features:[{name, label, enabled, locked, …}]}`; the TUI keeps the enabled names (doc `features`) to show dislikes only with `dislike` on | `Handlers/Settings.php` getFeaturesSettings |
+| GET | `/spa/webpages/:nick[?iid=N]` | List `{data:[{iid, mid, title, pagelink, mimetype, created, edited, is_private, view_url, edit_url}]}` (no body, no uuid); `?iid=` → one page with `uuid, body, summary, slug, …` (write_pages) | `Handlers/Webpages.php` get, formatDetail |
+| POST | `/spa/webpages[/:nick]` | `{action:"create"\|"update"\|"delete", nick, …}`; create → `{iid, uuid, mid}`; `pagetitle` is the slug (empty → the uuid); update without `scope` keeps the ACL but rewrites `summary`/`mimetype` | `Handlers/Webpages.php` post |
 | GET/POST | `/spa/manage` | Switch channel within the account | `Handlers/Manage.php` |
 
 ### Stream / feed

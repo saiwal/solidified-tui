@@ -258,6 +258,7 @@ pub async fn sync_account<A: AuthProvider>(
     if store
         .doc(acct, "nav")?
         .is_none_or(|(_, age)| age > HUB_DOCS_EVERY)
+        || store.doc(acct, "features")?.is_none()
     {
         pull_nav(client, store, acct).await?;
     }
@@ -324,7 +325,8 @@ pub const HUB_DOCS_EVERY: i64 = 30 * 60;
 /// Caches the hub documents the TUI's layout needs, in `hub_docs`: the parts
 /// of `/spa/nav` the nav column uses (`"nav"`), the shared widget layout
 /// (`"widget_layout"`, `""` when never customised), the post/composer window
-/// modes (`"spa_prefs"`) and the saved searches (`"saved_searches"`).
+/// modes (`"spa_prefs"`), the saved searches (`"saved_searches"`) and the
+/// names of the channel's enabled features (`"features"`, e.g. `dislike`).
 pub async fn pull_nav<A: AuthProvider>(
     client: &Client<A>,
     store: &mut Store,
@@ -358,6 +360,16 @@ pub async fn pull_nav<A: AuthProvider>(
     store.put_doc(acct, "spa_prefs", &modes.to_string())?;
     let saved = client.saved_searches().await?;
     store.put_doc(acct, "saved_searches", &saved.to_string())?;
+    // `Handlers/Settings.php` getFeaturesSettings: `{features:[{name, enabled, …}]}`.
+    let f = client.get_data("/spa/settings/features").await?;
+    let on: Vec<serde_json::Value> = f["features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|x| x["enabled"].as_bool() == Some(true))
+        .map(|x| x["name"].clone())
+        .collect();
+    store.put_doc(acct, "features", &serde_json::Value::Array(on).to_string())?;
     Ok(())
 }
 
@@ -389,6 +401,13 @@ pub fn widget_doc_path(name: &str, nick: &str) -> Option<String> {
         // The articles / cards pages (`Concerns/ItemCollection.php` getList;
         // `pull_widget_doc` walks the pages) and their widgets.
         "articles" | "cards" => format!("/spa/{name}/{nick}"),
+        // The webpages page (`Handlers/Webpages.php` get): the list (no
+        // text), and one page by item id (`webpage:<iid>`, owner only).
+        "webpages" => format!("/spa/webpages/{nick}"),
+        w if w.starts_with("webpage:") => {
+            let iid: u64 = w[8..].parse().ok()?;
+            format!("/spa/webpages/{nick}?iid={iid}")
+        }
         "article_tags" | "article_categories" | "article_archive" | "card_tags"
         | "card_categories" | "card_archive" => {
             let (kind, w) = name.split_once('_')?;
@@ -749,6 +768,15 @@ mod tests {
             "/spa/cal/me?start=2026-12-01&end=2027-01-01"
         );
         assert_eq!(widget_doc_path("cal:2026-13", "me"), None);
+        assert_eq!(
+            widget_doc_path("webpage:42", "me").unwrap(),
+            "/spa/webpages/me?iid=42"
+        );
+        assert_eq!(widget_doc_path("webpage:42&x=1", "me"), None);
+        assert_eq!(
+            widget_doc_path("webpages", "me").unwrap(),
+            "/spa/webpages/me"
+        );
         assert_eq!(
             widget_doc_path("card_tags", "me").unwrap(),
             "/spa/stream-widgets/tags?type=cards&channel_nick=me"

@@ -533,14 +533,16 @@ impl<A: AuthProvider> Client<A> {
 
     /// `POST /spa/{articles|cards}/:nick` without `post_id`: a new article or
     /// card (`Handlers/Articles.php`, `Cards.php` post). `page` is the request
-    /// body as the web's composers build it. Not idempotent.
+    /// body as the web's composers build it. Not idempotent. A webpage goes
+    /// the same way with `action: "create"` and `nick` in the body
+    /// (`Handlers/Webpages.php` post reads both from there).
     pub async fn collection_create(
         &self,
         plural: &str,
         nick: &str,
         page: &Value,
     ) -> Result<(), ApiError> {
-        if !matches!(plural, "articles" | "cards") {
+        if !matches!(plural, "articles" | "cards" | "webpages") {
             return Err(ApiError::Invalid(format!("not a collection: {plural:?}")));
         }
         let path = format!("/spa/{plural}/{}", nick_seg(nick)?);
@@ -742,11 +744,23 @@ impl<A: AuthProvider> Client<A> {
     /// `POST /spa/item/:uuid/like`. A **toggle** on the server: callers check
     /// `viewer_liked` first and send only when it differs (SYNC-DESIGN A3).
     pub async fn toggle_like(&self, uuid: &str, key: &str) -> Result<LikeResult, ApiError> {
-        let path = format!("/spa/item/{}/like", item_id(uuid)?);
+        self.toggle_reaction(uuid, "like", key).await
+    }
+
+    /// `POST /spa/item/:uuid/{like,dislike,repeat}` (`Item.php` toggleReaction):
+    /// a toggle like `toggle_like`; the response carries all fresh counts. A
+    /// repeat of a private post is refused ("Cannot repeat a private post").
+    pub async fn toggle_reaction(
+        &self,
+        uuid: &str,
+        verb: &str,
+        key: &str,
+    ) -> Result<LikeResult, ApiError> {
+        let path = format!("/spa/item/{}/{verb}", item_id(uuid)?);
         let v = self
             .request_with_key(Method::POST, &path, Some(&json!({})), Some(key))
             .await?;
-        serde_json::from_value(v).map_err(|e| ApiError::Decode(format!("like: {e}")))
+        serde_json::from_value(v).map_err(|e| ApiError::Decode(format!("{verb}: {e}")))
     }
 }
 
@@ -757,12 +771,16 @@ pub struct Created {
     pub mid: String,
 }
 
-/// Response of `POST /spa/item/:uuid/like`.
+/// Response of `POST /spa/item/:uuid/{like,dislike,repeat}`.
 #[derive(Debug, Clone, serde::Deserialize)]
 pub struct LikeResult {
     /// `"added"` or `"removed"`.
     pub state: String,
     pub like_count: u32,
+    #[serde(default)]
+    pub dislike_count: u32,
+    #[serde(default)]
+    pub announce_count: u32,
 }
 
 impl LikeResult {

@@ -59,6 +59,21 @@ pub fn initials(name: &str) -> String {
     }
 }
 
+/// Repeat and dislike state from the hub's item JSON (`FormatsItems.php`
+/// formatItem); likes have their own columns.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct Reactions {
+    pub announce_count: u32,
+    pub dislike_count: u32,
+    pub viewer_repeated: bool,
+    pub viewer_disliked: bool,
+}
+
+pub fn reactions(raw_json: &str) -> Reactions {
+    serde_json::from_str(raw_json).unwrap_or_default()
+}
+
 /// The author's picture URL (`author.photo.src` in the hub's item JSON).
 pub fn photo_of(raw_json: &str) -> Option<String> {
     crate::media::author_photo(raw_json)
@@ -205,56 +220,65 @@ impl App {
         let reveal = self.reveal && o.selected;
         let rendered = self.rendered(r, bw, reveal);
         let now = Utc::now().naive_utc();
-        let sep = || Span::styled(" · ", t.rule);
+        let has = |f: &str| r.flags.contains(&format!("\"{f}\""));
+        let top = r.parent_mid.is_empty() || r.parent_mid == r.mid;
 
-        // Meta line: Name · when · privacy · state.
-        let mut meta = vec![Span::styled(
+        // Header, as the web's card: padlock and name on the left; badges,
+        // edited mark and time on the right; the address under the name.
+        let mut left = Vec::new();
+        if has("private") && !has("direct_message") {
+            left.push(Span::styled("🔒 ", t.muted));
+        }
+        left.push(Span::styled(
             r.author_name.clone(),
             t.base.add_modifier(Modifier::BOLD),
-        )];
-        meta.push(sep());
+        ));
+        let mut right: Vec<Span<'static>> = Vec::new();
+        let mut badge = |s: &str, style: Style| {
+            right.push(Span::styled(format!("{s}  "), style));
+        };
+        if has("direct_message") {
+            badge("✉ direct", t.accent);
+        }
+        if has("pinned") {
+            badge("📌", t.accent);
+        }
+        if has("starred") {
+            badge("★", t.accent);
+        }
+        if has("unseen") {
+            badge("● new", t.accent.add_modifier(Modifier::BOLD));
+        }
+        match r.local_state.as_str() {
+            "pending" => badge("queued", t.warning.add_modifier(Modifier::ITALIC)),
+            "failed" => badge("FAILED", t.danger),
+            _ => {}
+        }
+        if !r.edited.is_empty() && r.edited != r.created {
+            badge("✎", t.muted);
+        }
         let ts = if o.use_commented {
             &r.commented
         } else {
             &r.created
         };
-        meta.push(Span::styled(when(ts, now), t.muted));
-        let has = |f: &str| r.flags.contains(&format!("\"{f}\""));
-        if has("direct_message") {
-            meta.push(sep());
-            meta.push(Span::styled("✉ direct", t.accent));
-        } else if has("private") {
-            meta.push(Span::styled("  🔒", t.muted));
+        right.push(Span::styled(when(ts, now), t.muted));
+        let mut sub = Vec::new();
+        if !r.author_addr.is_empty() {
+            sub.push(Span::styled(r.author_addr.clone(), t.muted));
         }
         if let Some(who) = &o.reply_to {
-            meta.push(Span::styled(format!("  ↳ {who}"), t.muted));
+            sub.push(Span::styled(format!("  ↳ {who}"), t.muted));
         }
-        if o.mark_comment && !r.parent_mid.is_empty() && r.parent_mid != r.mid {
-            meta.push(Span::styled("  ↳ comment", t.muted));
-        }
-        if has("pinned") {
-            meta.push(Span::styled("  📌", t.accent));
-        }
-        if has("starred") {
-            meta.push(Span::styled("  ★", t.accent));
-        }
-        if has("unseen") {
-            meta.push(Span::styled(
-                "  ● new",
-                t.accent.add_modifier(Modifier::BOLD),
-            ));
-        }
-        match r.local_state.as_str() {
-            "pending" => meta.push(Span::styled(
-                "  queued",
-                t.warning.add_modifier(Modifier::ITALIC),
-            )),
-            "failed" => meta.push(Span::styled("  FAILED", t.danger)),
-            _ => {}
+        if o.mark_comment && !top {
+            sub.push(Span::styled("  ↳ comment", t.muted));
         }
 
-        // Content: title, body (cut), action line.
-        let mut content: Vec<Line<'static>> = vec![Line::from(meta)];
+        // Content: header, title, body (cut), action bar.
+        let mut content: Vec<Line<'static>> = vec![spread(left, right, bw)];
+        if !sub.is_empty() {
+            content.push(Line::from(sub));
+        }
         if !r.title.is_empty() {
             content.push(Line::from(Span::styled(r.title.clone(), t.body.heading)));
         }
@@ -263,28 +287,41 @@ impl App {
         if rendered.lines.len() > max {
             content.push(Line::from(Span::styled("… more", t.muted)));
         }
-        let mut counts: Vec<Span<'static>> = Vec::new();
-        if r.like_count > 0 || r.viewer_liked {
-            let you = if r.viewer_liked { " (you)" } else { "" };
-            let style = if r.viewer_liked { t.accent } else { t.muted };
-            counts.push(Span::styled(format!("♥ {}{you}", r.like_count), style));
+        // The web's action bar: on a thread top every reaction shows (bare
+        // icon at zero) under a rule; on a comment only non-zero counts.
+        let x = reactions(&r.raw_json);
+        let mut bar: Vec<Span<'static>> = Vec::new();
+        let mut act = |icon: &str, n: u32, me: bool, always: bool| {
+            if !(always || n > 0 || me) {
+                return;
+            }
+            if !bar.is_empty() {
+                bar.push(Span::raw("   "));
+            }
+            let mut s = icon.to_owned();
+            if n > 0 {
+                s += &format!(" {n}");
+            }
+            if me {
+                s += " (you)";
+            }
+            bar.push(Span::styled(s, if me { t.accent } else { t.muted }));
+        };
+        act("👍", r.like_count, r.viewer_liked, top);
+        if self.dislike {
+            act("👎", x.dislike_count, x.viewer_disliked, top);
         }
-        if r.comment_count > 0 {
-            counts.push(Span::styled(format!("💬 {}", r.comment_count), t.muted));
-        }
-        if !rendered.links.is_empty() {
-            counts.push(Span::styled(
-                format!("🔗 {}", rendered.links.len()),
-                t.muted,
-            ));
-        }
-        if !counts.is_empty() {
-            let mut bar = Vec::new();
-            for (i, c) in counts.into_iter().enumerate() {
-                if i > 0 {
-                    bar.push(Span::raw("  "));
-                }
-                bar.push(c);
+        // Private posts can't be repeated (the web hides the button).
+        act(
+            "↻",
+            x.announce_count,
+            x.viewer_repeated,
+            top && !has("private"),
+        );
+        act("💬", r.comment_count, false, false);
+        if !bar.is_empty() {
+            if top {
+                content.push(Line::from(Span::styled("─".repeat(bw as usize), t.rule)));
             }
             content.push(Line::from(bar));
         }
@@ -346,6 +383,15 @@ impl App {
             Span::styled("─".repeat(side), t.rule),
         ])
     }
+}
+
+/// `left` and `right` on one line `width` wide, at least two cells apart.
+fn spread(mut left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: u16) -> Line<'static> {
+    let used: usize = left.iter().chain(&right).map(Span::width).sum();
+    let pad = (width as usize).saturating_sub(used).max(2);
+    left.push(Span::raw(" ".repeat(pad)));
+    left.extend(right);
+    Line::from(left)
 }
 
 /// The selected entry's lines get the `raised` background, padded to the

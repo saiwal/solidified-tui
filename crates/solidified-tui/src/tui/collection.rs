@@ -1,9 +1,11 @@
-//! The articles and cards pages (the web's `articles` / `cards` modules): the
-//! channel's own long-form items from `GET /spa/{articles|cards}/:nick` (hub
-//! docs `articles` / `cards`, fetched by the daemon while the page shows),
-//! with queued changes shown from the outbox until they're sent. New and
-//! edited ones are written in the post composer (`articles:` / `cards:` draft
-//! slots, with a title).
+//! The articles, cards and webpages pages (the web's `articles` / `cards` /
+//! `webpages` modules): the channel's own items from
+//! `GET /spa/{articles|cards|webpages}/:nick` (hub docs of the same names,
+//! fetched by the daemon while the page shows), with queued changes shown
+//! from the outbox until they're sent. New and edited ones are written in the
+//! post composer (`articles:` / `cards:` / `webpages:` draft slots, with a
+//! title). The webpage list carries no text: the selected page's comes from
+//! `?iid=` (doc `webpage:<iid>`, `Handlers/Webpages.php` formatDetail).
 
 use anyhow::Result;
 use ratatui::Frame;
@@ -23,6 +25,7 @@ use super::{App, Mode};
 pub enum Coll {
     Articles,
     Cards,
+    Webpages,
 }
 
 impl Coll {
@@ -31,6 +34,7 @@ impl Coll {
         match self {
             Coll::Articles => "articles",
             Coll::Cards => "cards",
+            Coll::Webpages => "webpages",
         }
     }
 
@@ -38,6 +42,7 @@ impl Coll {
         match self {
             Coll::Articles => "article",
             Coll::Cards => "card",
+            Coll::Webpages => "webpage",
         }
     }
 
@@ -45,6 +50,7 @@ impl Coll {
         match self {
             Coll::Articles => "Articles",
             Coll::Cards => "Cards",
+            Coll::Webpages => "Webpages",
         }
     }
 
@@ -53,6 +59,7 @@ impl Coll {
         match self {
             Coll::Articles => "series",
             Coll::Cards => "deck",
+            Coll::Webpages => "",
         }
     }
 
@@ -64,11 +71,13 @@ impl Coll {
 
 /// The page a composer slot writes, and the item (`""` for a new one).
 pub fn of_slot(slot: &str) -> Option<(Coll, &str)> {
-    [Coll::Articles, Coll::Cards].into_iter().find_map(|c| {
-        slot.strip_prefix(c.plural())
-            .and_then(|r| r.strip_prefix(':'))
-            .map(|u| (c, u))
-    })
+    [Coll::Articles, Coll::Cards, Coll::Webpages]
+        .into_iter()
+        .find_map(|c| {
+            slot.strip_prefix(c.plural())
+                .and_then(|r| r.strip_prefix(':'))
+                .map(|u| (c, u))
+        })
 }
 
 /// An item shown, and its pending state ("" when synced).
@@ -103,7 +112,11 @@ impl Page {
         plain_text(self.s("body"))
             .lines()
             .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
+            .unwrap_or(if self.v.get("pagelink").is_some() {
+                "Untitled"
+            } else {
+                ""
+            })
             .trim()
             .to_owned()
     }
@@ -119,11 +132,18 @@ impl Page {
                 .any(|n| n.to_lowercase() == q)
     }
 
-    /// Only BBCode is edited here (the composer writes BBCode).
+    /// Only BBCode is edited here (the composer writes BBCode), and only
+    /// once its text is here (a webpage's comes with its own fetch).
     fn editable(&self) -> bool {
         !self.uuid().is_empty()
             && self.note != "deleting"
+            && self.v.get("body").is_some()
             && matches!(self.s("mimetype"), "" | "text/bbcode")
+    }
+
+    /// A webpage's item id (its text is fetched by it).
+    fn iid(&self) -> Option<i64> {
+        self.v["iid"].as_i64()
     }
 }
 
@@ -146,7 +166,11 @@ pub fn pages(app: &App, c: Coll) -> Vec<Page> {
         .unwrap_or_default()
         .iter()
         .map(|v| Page {
-            v: v.clone(),
+            v: if c == Coll::Webpages {
+                webpage(app, a, v)
+            } else {
+                v.clone()
+            },
             note: "",
         })
         .collect();
@@ -180,6 +204,50 @@ pub fn pages(app: &App, c: Coll) -> Vec<Page> {
         new.retain(|n| n.matches(q));
     }
     new
+}
+
+/// A webpage list entry in the shape the page uses: `uuid` from its `mid`
+/// (`Webpages.php` makes it `<hub>/item/<uuid>`; the list has no uuid),
+/// `item_private` from `is_private`, and its text and summary once fetched.
+fn webpage(app: &App, a: &solidified_store::Account, v: &Value) -> Value {
+    let mut v = v.clone();
+    let mid = v["mid"].as_str().unwrap_or("");
+    v["uuid"] = mid.rsplit('/').next().unwrap_or("").into();
+    v["item_private"] = i64::from(v["is_private"].as_bool().unwrap_or(false)).into();
+    let doc = v["iid"]
+        .as_i64()
+        .and_then(|i| app.store.doc(a, &format!("w:webpage:{i}")).ok().flatten())
+        .and_then(|(d, _)| serde_json::from_str::<Value>(&d).ok());
+    if let Some(d) = doc {
+        for k in ["uuid", "body", "summary", "mimetype"] {
+            if !d[k].is_null() {
+                v[k] = d[k].clone();
+            }
+        }
+    }
+    v
+}
+
+/// The hub doc with the selected webpage's text, while it isn't here.
+pub fn webpage_doc(app: &App, sel: usize) -> Option<String> {
+    let p = pages(app, Coll::Webpages).into_iter().nth(sel)?;
+    (p.v.get("body").is_none())
+        .then(|| p.iid().map(|i| format!("webpage:{i}")))
+        .flatten()
+}
+
+/// `My page` → `my-page`: a webpage's address (`/page/<nick>/<slug>`). The web
+/// asks for one with SlugField's ↻; without one the hub uses the uuid.
+pub fn slug(title: &str) -> String {
+    let mut out = String::new();
+    for ch in title.trim().to_lowercase().chars() {
+        if ch.is_alphanumeric() {
+            out.push(ch);
+        } else if !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+    }
+    out.trim_end_matches('-').chars().take(60).collect()
 }
 
 /// An item as a thread top for the post window (`ItemCollection.php`
@@ -219,6 +287,20 @@ pub fn create_body(app: &App, c: Coll, title: &str, body: &str) -> String {
         .and_then(|(v, _)| serde_json::from_str(&v).ok())
         .unwrap_or_default();
     let public = nav["viewer"]["default_scope"] == "public";
+    // `WebpageComposer.tsx`: one POST with an action, the audience as a scope.
+    if c == Coll::Webpages {
+        return json!({
+            "action": "create",
+            "nick": app.acct().map_or("", |a| a.channel.as_str()),
+            "title": title,
+            "summary": "",
+            "body": body,
+            "mimetype": "text/bbcode",
+            "pagetitle": slug(title),
+            "scope": if public { "public" } else { "connections" },
+        })
+        .to_string();
+    }
     let mut b = json!({
         "title": title,
         "summary": "",
@@ -233,6 +315,7 @@ pub fn create_body(app: &App, c: Coll, title: &str, body: &str) -> String {
             b["lang"] = lang.unwrap_or("en").into();
         }
         Coll::Cards => b["template"] = "freeform".into(),
+        Coll::Webpages => {}
     }
     b.to_string()
 }
@@ -295,6 +378,9 @@ impl App {
                     self.notice = Some("Not sent yet: edit it once it's on the hub.".into())
                 }
                 Some(p) if p.note == "deleting" => {}
+                Some(p) if p.v.get("body").is_none() => {
+                    self.notice = Some("Still fetching its text.".into())
+                }
                 Some(p) => {
                     self.notice = Some(format!(
                         "Written as {} on the web: edit it there.",
@@ -309,6 +395,18 @@ impl App {
                 }
             }
             // With its comments, in the post window (reply and like there).
+            // A webpage is a page of the channel's site: the web shows it.
+            KeyCode::Char('o') | KeyCode::Char('w') if coll == Coll::Webpages => match &cur {
+                Some(p) if !p.s("view_url").is_empty() => {
+                    let url = p.s("view_url").to_owned();
+                    self.notice = Some(match super::open_url(&url) {
+                        Ok(()) => format!("Opened {url}"),
+                        Err(e) => format!("Couldn't open {url}: {e}"),
+                    });
+                }
+                Some(_) => self.notice = Some("Not sent yet.".into()),
+                None => {}
+            },
             KeyCode::Char('o') => match &cur {
                 Some(p) if !p.uuid().is_empty() => self.open_thread(as_item(p))?,
                 Some(_) => self.notice = Some("Not sent yet.".into()),
@@ -436,6 +534,12 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         )));
     }
     lines.push(Line::raw(""));
+    if p.v.get("body").is_none() {
+        lines.push(Line::from(Span::styled(
+            "Fetching the page\u{2026}",
+            t.muted,
+        )));
+    }
     let mime = match p.s("mimetype") {
         "" => "text/bbcode",
         m => m,
@@ -480,7 +584,14 @@ fn meta(
     p: &Page,
     now: chrono::NaiveDateTime,
 ) -> Vec<Span<'static>> {
-    let mut parts = vec![super::post::when(p.s("created"), now)];
+    let mut parts = vec![super::post::when(
+        if c == Coll::Webpages && !p.s("edited").is_empty() {
+            p.s("edited")
+        } else {
+            p.s("created")
+        },
+        now,
+    )];
     if p.v["item_private"].as_i64().unwrap_or(0) > 0 {
         parts.push("🔒".into());
     }
@@ -490,6 +601,9 @@ fn meta(
             Some(o) if o > 0 => format!("{name} #{o}"),
             _ => name.to_owned(),
         });
+    }
+    if !p.s("pagelink").is_empty() {
+        parts.push(format!("/{}", p.s("pagelink")));
     }
     let cats = p.strs("categories");
     if !cats.is_empty() {
@@ -529,5 +643,8 @@ mod tests {
         };
         assert!(p.matches("hell") && p.matches("rust") && !p.matches("rus"));
         assert!(!p.editable());
+        assert_eq!(of_slot("webpages:"), Some((Coll::Webpages, "")));
+        assert_eq!(slug("  My  Home Page! "), "my-home-page");
+        assert_eq!(slug("Über uns"), "über-uns");
     }
 }

@@ -371,6 +371,8 @@ struct App {
     pomodoro: HashMap<String, Pomo>,
     /// Saved searches by id (for saved-search post widgets): (id, label).
     saved_ids: Vec<(i64, String)>,
+    /// The hub's `dislike` feature is on: dislike counts are shown.
+    dislike: bool,
     /// Opened posts and composers, bottom to top.
     windows: Vec<Win>,
     next_win: u64,
@@ -429,6 +431,9 @@ impl App {
                 .and_then(|(v, _)| serde_json::from_str::<Value>(&v).ok()))
         };
         self.layout = doc("widget_layout")?;
+        self.dislike = doc("features")?
+            .and_then(|v| Some(v.as_array()?.iter().any(|f| f == "dislike")))
+            .unwrap_or(false);
         let saved = doc("saved_searches")?;
         self.saved = widgets::saved_searches(saved.as_ref());
         self.saved_ids = saved
@@ -602,6 +607,13 @@ impl App {
         match &self.mode {
             Mode::Calendar(c) => vec![c.doc()],
             Mode::Notepad { .. } => vec!["notes".into()],
+            Mode::Collection {
+                coll: collection::Coll::Webpages,
+                sel,
+                ..
+            } => std::iter::once("webpages".to_owned())
+                .chain(collection::webpage_doc(self, *sel))
+                .collect(),
             Mode::Collection { coll, .. } => vec![coll.plural().into()],
             Mode::Wiki(v) => v.docs(self),
             Mode::Directory(d) => vec![d.doc()],
@@ -987,6 +999,10 @@ impl App {
                 coll: collection::Coll::Articles,
                 ..
             } => Module::Articles,
+            Mode::Collection {
+                coll: collection::Coll::Webpages,
+                ..
+            } => Module::Webpages,
             Mode::Collection { .. } => Module::Cards,
             Mode::Wiki(_) => Module::Wiki,
             Mode::Directory(_) => Module::Directory,
@@ -1076,11 +1092,11 @@ impl App {
                     self.mode = Mode::Wiki(wiki::Wiki::new());
                 }
             }
-            Module::Articles | Module::Cards => {
-                let coll = if m == Module::Articles {
-                    collection::Coll::Articles
-                } else {
-                    collection::Coll::Cards
+            Module::Articles | Module::Cards | Module::Webpages => {
+                let coll = match m {
+                    Module::Articles => collection::Coll::Articles,
+                    Module::Cards => collection::Coll::Cards,
+                    _ => collection::Coll::Webpages,
                 };
                 if !matches!(self.mode, Mode::Collection { coll: c, .. } if c == coll) {
                     self.search = None;
@@ -1227,6 +1243,7 @@ pub fn run(
         wstate: HashMap::new(),
         pomodoro: HashMap::new(),
         saved_ids: Vec::new(),
+        dislike: false,
         windows: Vec::new(),
         next_win: 0,
         post_mode: WinMode::Modal,
@@ -1743,10 +1760,10 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                 KeyCode::Char('K') => app.scroll = app.scroll.saturating_sub(3),
                 KeyCode::Char('.') => {
                     if let Some(it) = app.selected() {
-                        app.popup = Some(windows::post_menu(it, false));
+                        app.popup = Some(windows::post_menu(it, false, app.dislike));
                     }
                 }
-                KeyCode::Char(c @ ('v' | 'L' | 'r' | 'l' | '1'..='9')) => {
+                KeyCode::Char(c @ ('v' | 'L' | 'r' | 'l' | 'd' | 'b' | '1'..='9')) => {
                     if let Some(it) = app.selected().cloned() {
                         app.post_key(c, &it)?;
                     } else if c == 'L' {

@@ -34,6 +34,12 @@ pub enum Action {
         target: String,
         like: bool,
     },
+    /// Dislike or repeat (`on`) or take it back. Desired state, like `React`.
+    Reaction {
+        target: String,
+        verb: Verb,
+        on: bool,
+    },
     /// Mark one hub notification (and its siblings about the same post) seen.
     NotifySeen {
         notify_id: i64,
@@ -139,11 +145,78 @@ pub enum Action {
     },
 }
 
+/// Reactions besides like. Their state lives in the item's JSON (no columns):
+/// `Handlers/Item.php` toggleReaction, `FormatsItems.php` formatItem.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verb {
+    Dislike,
+    Repeat,
+}
+
+impl Verb {
+    pub const ALL: [Verb; 2] = [Verb::Dislike, Verb::Repeat];
+
+    /// The outbox kind, and the last segment of `POST /spa/item/:uuid/<verb>`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verb::Dislike => "dislike",
+            Verb::Repeat => "repeat",
+        }
+    }
+
+    pub fn kind(self) -> OutboxKind {
+        match self {
+            Verb::Dislike => OutboxKind::Dislike,
+            Verb::Repeat => OutboxKind::Repeat,
+        }
+    }
+
+    /// The viewer's flag in the item JSON.
+    pub fn flag(self) -> &'static str {
+        match self {
+            Verb::Dislike => "viewer_disliked",
+            Verb::Repeat => "viewer_repeated",
+        }
+    }
+
+    /// The count in the item JSON and in the toggle's response.
+    pub fn count(self) -> &'static str {
+        match self {
+            Verb::Dislike => "dislike_count",
+            Verb::Repeat => "announce_count",
+        }
+    }
+}
+
+/// Sets the viewer's `verb` flag on a cached item and moves its count with it;
+/// nothing when the flag already says `on`.
+pub(crate) fn set_reaction(
+    tx: &Connection,
+    acct: &Account,
+    target: &str,
+    verb: Verb,
+    on: bool,
+) -> Result<(), Error> {
+    let (flag, count) = (format!("$.{}", verb.flag()), format!("$.{}", verb.count()));
+    tx.execute(
+        "UPDATE items SET raw_json = json_set(raw_json,
+             ?4, json(CASE WHEN ?6 THEN 'true' ELSE 'false' END),
+             ?5, MAX(0, COALESCE(json_extract(raw_json, ?5), 0) + CASE WHEN ?6 THEN 1 ELSE -1 END))
+         WHERE hub = ?1 AND channel = ?2 AND uuid = ?3
+           AND json_valid(raw_json)
+           AND COALESCE(json_extract(raw_json, ?4), 0) != ?6",
+        params![acct.hub, acct.channel, target, flag, count, on],
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxKind {
     Post,
     Comment,
     React,
+    Dislike,
+    Repeat,
     NotifySeen,
     NotifyAllSeen,
     Connect,
@@ -176,6 +249,8 @@ impl OutboxKind {
             OutboxKind::Post => "post",
             OutboxKind::Comment => "comment",
             OutboxKind::React => "react",
+            OutboxKind::Dislike => "dislike",
+            OutboxKind::Repeat => "repeat",
             OutboxKind::NotifySeen => "notify_seen",
             OutboxKind::NotifyAllSeen => "notify_all_seen",
             OutboxKind::Connect => "connect",
@@ -207,6 +282,8 @@ impl OutboxKind {
         match s {
             "post" => OutboxKind::Post,
             "comment" => OutboxKind::Comment,
+            "dislike" => OutboxKind::Dislike,
+            "repeat" => OutboxKind::Repeat,
             "notify_seen" => OutboxKind::NotifySeen,
             "notify_all_seen" => OutboxKind::NotifyAllSeen,
             "connect" => OutboxKind::Connect,
@@ -232,6 +309,15 @@ impl OutboxKind {
             "saved_search_add" => OutboxKind::SavedSearchAdd,
             "saved_search_delete" => OutboxKind::SavedSearchDelete,
             _ => OutboxKind::React,
+        }
+    }
+
+    /// The reaction verb of a dislike/repeat row.
+    pub fn verb(self) -> Option<Verb> {
+        match self {
+            OutboxKind::Dislike => Some(Verb::Dislike),
+            OutboxKind::Repeat => Some(Verb::Repeat),
+            _ => None,
         }
     }
 
@@ -476,6 +562,41 @@ impl Store {
                         "",
                         "",
                         Some(*like),
+                        None,
+                        "",
+                    )?,
+                }
+            }
+            Action::Reaction { target, verb, on } => {
+                set_reaction(&tx, acct, target, *verb, *on)?;
+                // Coalesce with one of the same verb that hasn't been sent yet.
+                let queued: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = ?4
+                           AND target = ?3 AND state IN ('pending', 'retry_wait', 'failed')
+                         ORDER BY id DESC LIMIT 1",
+                        params![acct.hub, acct.channel, target, verb.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match queued {
+                    Some(id) => {
+                        tx.execute(
+                            "UPDATE outbox SET desired = ?2, state = 'pending', attempts = 0,
+                                next_attempt_at = 0, last_error = '' WHERE id = ?1",
+                            params![id, on],
+                        )?;
+                        id
+                    }
+                    None => insert(
+                        &tx,
+                        acct,
+                        &new_key(),
+                        verb.kind(),
+                        target,
+                        "",
+                        "",
+                        Some(*on),
                         None,
                         "",
                     )?,
@@ -957,6 +1078,36 @@ impl Store {
         tx.commit()
     }
 
+    /// A dislike or repeat is in the desired state on the server; `count` is
+    /// the hub's fresh count.
+    pub fn finish_reaction(
+        &mut self,
+        acct: &Account,
+        id: i64,
+        verb: Verb,
+        on: bool,
+        count: u32,
+    ) -> Result<(), Error> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE items SET raw_json = json_set(raw_json,
+                 ?3, json(CASE WHEN ?5 THEN 'true' ELSE 'false' END), ?4, ?6)
+             WHERE hub = ?1 AND channel = ?2 AND json_valid(raw_json)
+               AND uuid = (SELECT target FROM outbox WHERE id = ?7)",
+            params![
+                acct.hub,
+                acct.channel,
+                format!("$.{}", verb.flag()),
+                format!("$.{}", verb.count()),
+                on,
+                count,
+                id
+            ],
+        )?;
+        sent(&tx, id, "")?;
+        tx.commit()
+    }
+
     /// An action with nothing to reconcile locally (mark-seen kinds) reached the hub.
     pub fn finish_simple(&mut self, id: i64) -> Result<(), Error> {
         let tx = self.conn.transaction()?;
@@ -1295,6 +1446,11 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
                      WHERE hub = ?1 AND channel = ?2 AND uuid = ?3 AND viewer_liked = ?5",
                     params![acct.hub, acct.channel, row.target, !want, want],
                 )?;
+            }
+        }
+        OutboxKind::Dislike | OutboxKind::Repeat => {
+            if let (Some(want), Some(verb)) = (row.desired, row.kind.verb()) {
+                set_reaction(tx, acct, &row.target, verb, !want)?;
             }
         }
         // The next poll / refresh restores the hub's state.
@@ -1676,6 +1832,52 @@ mod tests {
         s.finish_react(&a, id, true, 5).unwrap();
         let p = s.item(&a, "p1").unwrap().unwrap();
         assert_eq!((p.viewer_liked, p.like_count), (true, 5));
+    }
+
+    #[test]
+    fn dislikes_and_repeats_live_in_the_item_json() {
+        let mut s = store_with_post();
+        let a = acct();
+        let state = |s: &Store| -> (Option<bool>, Option<i64>) {
+            s.conn
+                .query_row(
+                    "SELECT json_extract(raw_json, '$.viewer_repeated'),
+                            json_extract(raw_json, '$.announce_count')
+                     FROM items WHERE uuid = 'p1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        let rep = |on| Action::Reaction {
+            target: "p1".into(),
+            verb: Verb::Repeat,
+            on,
+        };
+        let id = s.enqueue(&a, &rep(true)).unwrap();
+        assert_eq!(state(&s), (Some(true), Some(1)));
+        // A dislike is its own row; a second repeat coalesces.
+        let d = Action::Reaction {
+            target: "p1".into(),
+            verb: Verb::Dislike,
+            on: true,
+        };
+        assert_ne!(s.enqueue(&a, &d).unwrap(), id);
+        assert_eq!(s.enqueue(&a, &rep(true)).unwrap(), id);
+        assert_eq!(state(&s), (Some(true), Some(1)), "already on: no change");
+
+        // A pull before the flush keeps it.
+        s.upsert_stream(&a, "network", &[item("p1", "2026-01-01 00:00:00", 0)])
+            .unwrap();
+        assert_eq!(state(&s), (Some(true), Some(1)));
+
+        assert!(s.discard(&a, id).unwrap());
+        assert_eq!(state(&s), (Some(false), Some(0)), "discard undoes it");
+
+        let id = s.enqueue(&a, &rep(true)).unwrap();
+        assert!(s.claim(id).unwrap());
+        s.finish_reaction(&a, id, Verb::Repeat, true, 4).unwrap();
+        assert_eq!(state(&s), (Some(true), Some(4)), "the hub's count wins");
     }
 
     #[test]

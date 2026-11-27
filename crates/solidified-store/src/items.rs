@@ -149,7 +149,7 @@ impl Store {
     /// Inserts or updates server items and adds them to `stream`, in one transaction.
     /// Returns how many were new or changed, which drives the pull stop rule
     /// (SYNC-DESIGN A1). A reaction still queued in the outbox keeps its local
-    /// like state, so a pull doesn't undo what the user just did.
+    /// like (dislike, repeat) state, so a pull doesn't undo what the user just did.
     pub fn upsert_stream(
         &mut self,
         acct: &Account,
@@ -179,6 +179,19 @@ impl Store {
                 };
             }
             changed += usize::from(upsert(&tx, acct, &it)?);
+            for verb in crate::Verb::ALL {
+                let pending: Option<bool> = tx
+                    .query_row(
+                        "SELECT desired FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = ?4
+                           AND target = ?3 AND state != 'sent' ORDER BY id DESC LIMIT 1",
+                        params![acct.hub, acct.channel, it.uuid, verb.as_str()],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(on) = pending {
+                    crate::outbox::set_reaction(&tx, acct, &it.uuid, verb, on)?;
+                }
+            }
             add_to_stream(&tx, acct, stream, &it.uuid)?;
         }
         tx.commit()?;

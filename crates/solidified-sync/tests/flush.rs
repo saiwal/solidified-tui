@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use solidified_api::{Client, Cookies, Hub, SessionAuth};
-use solidified_store::{Account, Action, OutboxState, Store};
+use solidified_store::{Account, Action, OutboxState, Store, Verb};
 use solidified_sync::{UNKNOWN_DELAY, flush_outbox};
 use wiremock::matchers::{header_exists, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -318,6 +318,60 @@ async fn like_reads_state_first_and_never_toggles_blindly() {
     assert_eq!(r.sent, 1);
     let it = h.store.item(&h.acct, "p1").unwrap().unwrap();
     assert_eq!((it.viewer_liked, it.like_count), (false, 2));
+}
+
+#[tokio::test]
+async fn repeat_toggles_once_and_keeps_the_hubs_count() {
+    let mut h = setup(Duration::from_secs(5)).await;
+    let a = addr(&h);
+    let p = solidified_store::ItemRow {
+        uuid: "p1".into(),
+        created: "2026-01-01 00:00:00".into(),
+        commented: "2026-01-01 00:00:00".into(),
+        flags: "[]".into(),
+        raw_json: "{}".into(),
+        local_state: "synced".into(),
+        ..Default::default()
+    };
+    h.store.upsert_stream(&h.acct, "network", &[p]).unwrap();
+    let mut it = server_item("p1", "x", "2026-01-01 00:00:00", &a, false, 0);
+    it["viewer_repeated"] = json!(false);
+    it["announce_count"] = json!(1);
+    Mock::given(method("GET"))
+        .and(path("/spa/item/p1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "item": it })))
+        .mount(&h.server)
+        .await;
+    // `Item.php` toggleReaction answers with every fresh count.
+    Mock::given(method("POST"))
+        .and(path("/spa/item/p1/repeat"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true, "state": "added", "like_count": 0,
+            "dislike_count": 0, "announce_count": 2
+        })))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    h.store
+        .enqueue(
+            &h.acct,
+            &Action::Reaction {
+                target: "p1".into(),
+                verb: Verb::Repeat,
+                on: true,
+            },
+        )
+        .unwrap();
+    let r = flush_outbox(&h.client, &mut h.store, &h.acct, NOW)
+        .await
+        .unwrap();
+    assert_eq!(r.sent, 1);
+    let v: Value =
+        serde_json::from_str(&h.store.item(&h.acct, "p1").unwrap().unwrap().raw_json).unwrap();
+    assert_eq!(
+        (v["viewer_repeated"].as_bool(), v["announce_count"].as_u64()),
+        (Some(true), Some(2))
+    );
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@ use std::hash::BuildHasher;
 
 use solidified_api::{ApiError, AuthProvider, Client, Item, Order};
 use solidified_render::plain_text;
-use solidified_store::{Account, OutboxKind, OutboxRow, OutboxState, Store};
+use solidified_store::{Account, OutboxKind, OutboxRow, OutboxState, Store, Verb};
 
 use crate::{SyncError, item_row};
 
@@ -121,26 +121,7 @@ async fn send<A: AuthProvider>(
         OutboxKind::React => {
             // The endpoint toggles, so read first and only send on a difference.
             let want = row.desired.unwrap_or(true);
-            let item = match client.item(&row.target).await {
-                Ok(it) => it,
-                // An article or card (SERVER-GAPS G13): read it from its route.
-                Err(ApiError::Rejected { .. }) => {
-                    match client
-                        .collection_thread("articles", &acct.channel, &row.target)
-                        .await
-                    {
-                        Ok((it, _)) => it,
-                        Err(ApiError::Rejected { .. }) => {
-                            client
-                                .collection_thread("cards", &acct.channel, &row.target)
-                                .await?
-                                .0
-                        }
-                        Err(e) => return Err(e.into()),
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            };
+            let item = read_item(client, acct, &row.target).await?;
             if item.viewer_liked == want {
                 store.finish_react(acct, row.id, want, item.like_count)?;
             } else {
@@ -154,6 +135,32 @@ async fn send<A: AuthProvider>(
                     .into());
                 }
                 store.finish_react(acct, row.id, r.liked(), r.like_count)?;
+            }
+        }
+        OutboxKind::Dislike | OutboxKind::Repeat => {
+            // Same toggle as a like; the state is in the item's JSON.
+            let verb = row.kind.verb().expect("reaction kind");
+            let want = row.desired.unwrap_or(true);
+            let item = read_item(client, acct, &row.target).await?;
+            let count = |v: &serde_json::Value| v[verb.count()].as_u64().unwrap_or(0) as u32;
+            if item.raw[verb.flag()].as_bool().unwrap_or(false) == want {
+                store.finish_reaction(acct, row.id, verb, want, count(&item.raw))?;
+            } else {
+                let r = client
+                    .toggle_reaction(&row.target, verb.as_str(), key)
+                    .await?;
+                if r.liked() != want {
+                    return Err(ApiError::Server {
+                        status: 409,
+                        message: format!("{} state changed concurrently", verb.as_str()),
+                    }
+                    .into());
+                }
+                let n = match verb {
+                    Verb::Dislike => r.dislike_count,
+                    Verb::Repeat => r.announce_count,
+                };
+                store.finish_reaction(acct, row.id, verb, want, n)?;
             }
         }
         OutboxKind::NotifySeen => {
@@ -317,8 +324,15 @@ async fn send<A: AuthProvider>(
                     .is_some_and(|l| {
                         l.iter().any(|p| {
                             p["title"] == page["title"]
-                                && fingerprint(p["body"].as_str().unwrap_or(""))
-                                    == fingerprint(page["body"].as_str().unwrap_or(""))
+                                && if row.target == "webpages" {
+                                    // The list has no text; the address tells them apart.
+                                    page["pagetitle"]
+                                        .as_str()
+                                        .is_some_and(|s| !s.is_empty() && p["pagelink"] == s)
+                                } else {
+                                    fingerprint(p["body"].as_str().unwrap_or(""))
+                                        == fingerprint(page["body"].as_str().unwrap_or(""))
+                                }
                         })
                     }),
                 _ => false,
@@ -446,9 +460,11 @@ fn collection_sent(
     match plural {
         "articles" => store.forget_docs(acct, "w:article")?,
         "cards" => store.forget_docs(acct, "w:card")?,
+        "webpages" => store.forget_docs(acct, "w:webpage")?,
         _ => {
             store.forget_docs(acct, "w:article")?;
             store.forget_docs(acct, "w:card")?;
+            store.forget_docs(acct, "w:webpage")?;
         }
     }
     Ok(())
@@ -574,6 +590,32 @@ fn backoff(attempts: u32) -> i64 {
         .min(900);
     let r = RandomState::new().hash_one(attempts) as i64;
     1 + r.rem_euclid(cap)
+}
+
+/// An item for its reaction state: posts and comments from the item route,
+/// articles and cards from theirs (SERVER-GAPS G13).
+async fn read_item<A: AuthProvider>(
+    client: &Client<A>,
+    acct: &Account,
+    uuid: &str,
+) -> Result<Item, SyncError> {
+    match client.item(uuid).await {
+        Ok(it) => Ok(it),
+        Err(ApiError::Rejected { .. }) => {
+            match client
+                .collection_thread("articles", &acct.channel, uuid)
+                .await
+            {
+                Ok((it, _)) => Ok(it),
+                Err(ApiError::Rejected { .. }) => Ok(client
+                    .collection_thread("cards", &acct.channel, uuid)
+                    .await?
+                    .0),
+                Err(e) => Err(e.into()),
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
 }
 
 #[cfg(test)]

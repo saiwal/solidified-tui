@@ -528,7 +528,8 @@ pub(super) fn key_hint(app: &App) -> String {
         let w = &app.windows[i];
         return match &w.kind {
             WinKind::Thread { .. } => format!(
-                " j/k select  r reply  l like  . actions  J/K scroll  v reveal  L links  m modal/dock/page  _ minimise  Esc close{restore}"
+                " j/k select  r reply  l like{}  b repeat  . actions  J/K scroll  v reveal  L links  m modal/dock/page  _ minimise  Esc close{restore}",
+                if app.dislike { "  d dislike" } else { "" }
             ),
             WinKind::Compose { target, .. } => format!(
                 " Ctrl+S send  Esc close (keeps a draft){}  Ctrl+P preview  Ctrl+T modal/dock/page  Ctrl+↓ minimise",
@@ -582,8 +583,11 @@ fn main_hint(app: &App) -> String {
     match &app.mode {
         Mode::Feed if app.search_input.is_some() => " Enter search cached posts  Esc cancel".into(),
         Mode::Feed => {
-            let mut k = " Enter open  c post  r reply  l like  . actions  / search  s sync  J/K scroll  v reveal  L links  S sort  V cards/list  t theme  q quit"
+            let mut k = " Enter open  c post  r reply  l like  d dislike  b repeat  . actions  / search  s sync  J/K scroll  v reveal  L links  S sort  V cards/list  t theme  q quit"
                 .to_owned();
+            if !app.dislike {
+                k = k.replace("  d dislike", "");
+            }
             if app.stream == "direct" {
                 k = k.replace("c post", "c new message");
             }
@@ -625,6 +629,13 @@ fn main_hint(app: &App) -> String {
         }
         Mode::Wiki(_) => {
             " j/k page  J/K scroll  Enter/e edit  n new page  d delete  s sync  Esc wikis  q quit"
+                .into()
+        }
+        Mode::Collection {
+            coll: super::collection::Coll::Webpages,
+            ..
+        } => {
+            " j/k select  J/K scroll  o view on the web  n new  Enter/e edit  d delete  s sync  Esc back (or show all)  q quit"
                 .into()
         }
         Mode::Collection { .. } => {
@@ -1327,6 +1338,23 @@ fn draw_feed(f: &mut Frame, app: &mut App, body: Rect) {
             style,
         );
     }
+    let x = post::reactions(&r.raw_json);
+    if app.dislike && (x.dislike_count > 0 || x.viewer_disliked) {
+        let you = if x.viewer_disliked { " (you)" } else { "" };
+        let style = if x.viewer_disliked { t.accent } else { t.muted };
+        add(
+            format!("{}{you}", count(x.dislike_count, "dislike", "dislikes")),
+            style,
+        );
+    }
+    if x.announce_count > 0 || x.viewer_repeated {
+        let you = if x.viewer_repeated { " (you)" } else { "" };
+        let style = if x.viewer_repeated { t.accent } else { t.muted };
+        add(
+            format!("{}{you}", count(x.announce_count, "repeat", "repeats")),
+            style,
+        );
+    }
     if !rendered.links.is_empty() {
         add(
             format!(
@@ -1962,6 +1990,10 @@ fn outbox_what(r: &solidified_store::OutboxRow) -> String {
         OutboxKind::Comment => format!("reply: {}", plain_text(&r.body)),
         OutboxKind::React if r.desired == Some(false) => "unlike".into(),
         OutboxKind::React => "like".into(),
+        OutboxKind::Dislike if r.desired == Some(false) => "undo dislike".into(),
+        OutboxKind::Dislike => "dislike".into(),
+        OutboxKind::Repeat if r.desired == Some(false) => "undo repeat".into(),
+        OutboxKind::Repeat => "repeat".into(),
         OutboxKind::NotifySeen => "mark notification read".into(),
         OutboxKind::NotifyAllSeen => "mark all notifications read".into(),
         OutboxKind::Connect => format!("connect to {}", r.target),
@@ -1990,11 +2022,16 @@ fn outbox_what(r: &solidified_store::OutboxRow) -> String {
             let what = match r.target.as_str() {
                 "articles" => "new article",
                 "cards" => "new card",
+                "webpages" => "new webpage",
                 _ => "edit",
             };
             format!("{what}: {}", p["title"].as_str().unwrap_or(""))
         }
-        OutboxKind::CollDelete => "delete an article or card".into(),
+        OutboxKind::CollDelete => match r.body.as_str() {
+            "webpages" => "delete a webpage".into(),
+            "cards" => "delete a card".into(),
+            _ => "delete an article".into(),
+        },
         OutboxKind::WikiSave | OutboxKind::WikiDelete => {
             let (wiki, page) = r.target.split_once('/').unwrap_or(("", &r.target));
             let what = if r.kind == OutboxKind::WikiSave {

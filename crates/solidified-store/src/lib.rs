@@ -19,7 +19,7 @@ pub use connections::ConnectionRow;
 pub use files::{FileState, RootStatus};
 pub use items::{ItemRow, Sort};
 pub use notifications::{NotificationRow, notify_key, outbox_failed_key};
-pub use outbox::{Action, OutboxKind, OutboxRow, OutboxState};
+pub use outbox::{Action, OutboxKind, OutboxRow, OutboxState, Verb};
 pub use rusqlite::Error;
 
 /// Schema migrations, applied in order; `PRAGMA user_version` = number applied.
