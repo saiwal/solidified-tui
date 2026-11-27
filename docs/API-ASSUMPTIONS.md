@@ -89,6 +89,15 @@ Verified on ddev (fixtures `chat-*.json`): the room list is 403 "Chatrooms app n
 
 ---
 
+### Jellyfin now playing
+
+`GET /spa/jellyfin-nowplaying` (no `channel`: own audience, `{data:{audience}}`),
+`POST {audience}` and `POST {track:{title,artist,album,cover}|null, paused}`
+(`Handlers/JellyfinNowPlaying.php`): the hub stores nothing while the audience
+is `off` (answers `{stored:false}`), and drops a state older than 1200 s
+(`STALE_SECONDS`), so pushes need a heartbeat. Jellyfin itself is never
+reached through the hub (`src/modules/jellyfin/api.ts` header).
+
 ## 2. Envelope, pagination, errors
 
 Four shapes coexist; the client must parse all of them on every call.

@@ -143,6 +143,10 @@ pub enum Action {
     SavedSearchDelete {
         id: i64,
     },
+    /// Who sees the Jellyfin "now playing" on the profile (off|self|connections|public).
+    NpAudience {
+        audience: String,
+    },
 }
 
 /// Reactions besides like. Their state lives in the item's JSON (no columns):
@@ -241,6 +245,7 @@ pub enum OutboxKind {
     PhotoDelete,
     SavedSearchAdd,
     SavedSearchDelete,
+    NpAudience,
 }
 
 impl OutboxKind {
@@ -275,6 +280,7 @@ impl OutboxKind {
             OutboxKind::PhotoDelete => "photo_delete",
             OutboxKind::SavedSearchAdd => "saved_search_add",
             OutboxKind::SavedSearchDelete => "saved_search_delete",
+            OutboxKind::NpAudience => "np_audience",
         }
     }
 
@@ -308,6 +314,7 @@ impl OutboxKind {
             "photo_delete" => OutboxKind::PhotoDelete,
             "saved_search_add" => OutboxKind::SavedSearchAdd,
             "saved_search_delete" => OutboxKind::SavedSearchDelete,
+            "np_audience" => OutboxKind::NpAudience,
             _ => OutboxKind::React,
         }
     }
@@ -900,6 +907,14 @@ impl Store {
                 "",
                 None,
             )?,
+            Action::NpAudience { audience } => replace_or_insert(
+                &tx,
+                acct,
+                OutboxKind::NpAudience,
+                "audience",
+                audience,
+                None,
+            )?,
             Action::WikiCreate { name } => insert(
                 &tx,
                 acct,
@@ -1477,7 +1492,8 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
         | OutboxKind::PhotoEdit
         | OutboxKind::PhotoDelete
         | OutboxKind::SavedSearchAdd
-        | OutboxKind::SavedSearchDelete => {}
+        | OutboxKind::SavedSearchDelete
+        | OutboxKind::NpAudience => {}
     }
     tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
     Ok(true)

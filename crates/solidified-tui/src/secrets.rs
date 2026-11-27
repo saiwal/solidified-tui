@@ -56,3 +56,28 @@ pub fn delete(acct: &Account, kind: Kind) -> Result<()> {
         Err(e) => Err(e).context("cannot delete from the OS keyring"),
     }
 }
+
+/// The Jellyfin sign-in (`JfSession` as JSON, it holds the token): one server,
+/// independent of hub accounts. `None`: not signed in.
+pub fn jellyfin_load() -> Result<Option<String>> {
+    let e = Entry::new(SERVICE, "jellyfin/session").context("cannot open the OS keyring")?;
+    match e.get_password() {
+        Ok(v) => Ok(Some(v)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e).context("cannot read the Jellyfin session from the OS keyring"),
+    }
+}
+
+/// Stores the Jellyfin session; `None` deletes it.
+pub fn jellyfin_save(value: Option<&str>) -> Result<()> {
+    let e = Entry::new(SERVICE, "jellyfin/session").context("cannot open the OS keyring")?;
+    match value {
+        Some(v) => e
+            .set_password(v)
+            .context("cannot store the Jellyfin session in the OS keyring"),
+        None => match e.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e).context("cannot delete from the OS keyring"),
+        },
+    }
+}

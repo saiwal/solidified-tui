@@ -545,7 +545,8 @@ pub(super) fn key_hint(app: &App) -> String {
         || matches!(app.mode, Mode::Connections { input: Some(_), .. })
         || matches!(&app.mode, Mode::Wiki(v) if v.input.is_some() && app.focus == Focus::Main)
         || matches!(&app.mode, Mode::Directory(d) if d.input.is_some() && app.focus == Focus::Main)
-        || matches!(&app.mode, Mode::Photos(p) if p.input.is_some() && app.focus == Focus::Main);
+        || matches!(&app.mode, Mode::Photos(p) if p.input.is_some() && app.focus == Focus::Main)
+        || matches!(&app.mode, Mode::Jellyfin(j) if j.typing() && app.focus == Focus::Main);
     if !typing {
         match app.focus {
             Focus::Nav => {
@@ -615,6 +616,11 @@ fn main_hint(app: &App) -> String {
         Mode::Wiki(v) if v.input.is_some() => " Enter ok  Esc cancel".into(),
         Mode::Directory(d) if d.input.is_some() => " Enter search  Esc cancel".into(),
         Mode::Photos(p) if p.input.is_some() => " Enter save  Esc cancel".into(),
+        Mode::Jellyfin(j) if j.typing() => " Enter search  Esc cancel".into(),
+        Mode::Jellyfin(_) => {
+            " Enter open/play  ←/→ tabs  / search  i mix  Space pause  </> prev/next  [/] seek  +/- vol  x stop  * fav  l lyrics  P share  A profile  Esc back"
+                .into()
+        }
         Mode::Photos(p) if p.album.is_none() => {
             " j/k album  Enter open  s sync  Esc back  q quit".into()
         }
@@ -2063,6 +2069,7 @@ fn outbox_what(r: &solidified_store::OutboxRow) -> String {
         OutboxKind::PhotoDelete => "delete a photo".into(),
         OutboxKind::SavedSearchAdd => format!("save the search \u{201c}{}\u{201d}", r.target),
         OutboxKind::SavedSearchDelete => "remove a saved search".into(),
+        OutboxKind::NpAudience => format!("show now playing to: {}", r.body),
     }
 }
 
@@ -2189,6 +2196,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App, main: Rect) {
         Mode::Wiki(_) => super::wiki::draw(f, app, main),
         Mode::Directory(_) => super::directory::draw(f, app, main),
         Mode::Photos(_) => super::photos::draw(f, app, main),
+        Mode::Jellyfin(_) => super::jellyfin::draw(f, app, main),
         Mode::Connections { .. } => draw_connections(f, app, main),
         Mode::Chat { .. } => draw_chat_rooms(f, app, main),
         Mode::ChatRoom { .. } => draw_chat_room(f, app, main),

@@ -399,6 +399,15 @@ async fn send<A: AuthProvider>(
             client.photo_delete(&acct.channel, &row.target).await?;
             photos_sent(store, acct, row.id)?;
         }
+        OutboxKind::NpAudience => {
+            client.set_np_audience(&row.body).await?;
+            store.finish_simple(row.id)?;
+            store.put_doc(
+                acct,
+                "w:jf_np",
+                &serde_json::json!({ "audience": row.body }).to_string(),
+            )?;
+        }
         OutboxKind::SavedSearchAdd | OutboxKind::SavedSearchDelete => {
             if row.kind == OutboxKind::SavedSearchAdd {
                 let params = serde_json::from_str(&row.body).unwrap_or_default();

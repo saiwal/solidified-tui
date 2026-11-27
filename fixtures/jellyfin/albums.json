@@ -1,0 +1,56 @@
+{
+    "Items": [
+        {
+            "Name": "Test Album",
+            "ServerId": "4ec6c40b3c144c85ab4e12fbce2283a5",
+            "Id": "d3bb6369ccddebc82c87f80dbac29021",
+            "PremiereDate": "2024-01-01T00:00:00.0000000Z",
+            "ChannelId": null,
+            "RunTimeTicks": 600000000,
+            "ProductionYear": 2024,
+            "IsFolder": true,
+            "Type": "MusicAlbum",
+            "UserData": {
+                "PlaybackPositionTicks": 0,
+                "PlayCount": 0,
+                "IsFavorite": false,
+                "Played": false,
+                "Key": "Test Artist-Test Album",
+                "ItemId": "d3bb6369ccddebc82c87f80dbac29021"
+            },
+            "Artists": [
+                "Test Artist"
+            ],
+            "ArtistItems": [
+                {
+                    "Name": "Test Artist",
+                    "Id": "aeaf27d875ba46b275fb73ed578f15e1"
+                }
+            ],
+            "AlbumArtist": "Test Artist",
+            "AlbumArtists": [
+                {
+                    "Name": "Test Artist",
+                    "Id": "aeaf27d875ba46b275fb73ed578f15e1"
+                },
+                {
+                    "Name": "MusicBrainz Test Artist",
+                    "Id": "39d63c85b067c03f3f213117df62bd2f"
+                }
+            ],
+            "ImageTags": {
+                "Primary": "4d5daa2d04619fa91039fe00a925a8c7"
+            },
+            "BackdropImageTags": [],
+            "ImageBlurHashes": {
+                "Primary": {
+                    "4d5daa2d04619fa91039fe00a925a8c7": "e9SPX|D+8|%K-n~oxCavjIM|nPaxV@t6jGkDMyt7oJt6n$W;s:R+a}"
+                }
+            },
+            "LocationType": "FileSystem",
+            "MediaType": "Unknown"
+        }
+    ],
+    "TotalRecordCount": 1,
+    "StartIndex": 0
+}

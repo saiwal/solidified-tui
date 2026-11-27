@@ -196,7 +196,36 @@ async fn serve(
     let (events, _) = broadcast::channel::<String>(64);
     let (status_tx, status_rx) =
         watch::channel(json!({"online": null, "last_sync": null, "error": null}));
-    tokio::spawn(accept_loop(listener, cmd_tx, events.clone(), status_rx));
+    // The Jellyfin player (crate::player): its own task, fed over IPC.
+    let (ptx, prx) = mpsc::unbounded_channel::<crate::player::PCmd>();
+    let (pstate_tx, pstate_rx) = watch::channel(Value::Null);
+    let (clients_tx, clients_rx) = watch::channel(Vec::new());
+    // Desktop media keys / player widgets (MPRIS).
+    #[cfg(all(unix, not(target_os = "macos")))]
+    tokio::spawn(crate::mpris::serve(
+        ptx.clone(),
+        pstate_rx.clone(),
+        media_dir.clone(),
+    ));
+    tokio::spawn(crate::player::run(
+        data_dir.join("solidified-tui.db"),
+        media_dir.clone(),
+        socket.with_extension("mpv"),
+        prx,
+        events.clone(),
+        pstate_tx,
+        clients_rx,
+    ));
+    tokio::spawn(accept_loop(
+        listener,
+        cmd_tx,
+        events.clone(),
+        status_rx,
+        Player {
+            tx: ptx,
+            state: pstate_rx,
+        },
+    ));
 
     let mut sigterm = signal(SignalKind::terminate())?;
     let http = solidified_api::http_client()?;
@@ -402,6 +431,12 @@ async fn serve(
         let pulling = Instant::now() >= next_pull;
         if pulling || sessions.is_empty() {
             sessions = load_sessions(&store, sessions, &http, &ntx, &watched).await?;
+            clients_tx.send_replace(
+                sessions
+                    .iter()
+                    .map(|s| (s.acct.clone(), s.client.clone()))
+                    .collect(),
+            );
         }
         let mut changed = false;
         let mut offline = false;
@@ -595,6 +630,7 @@ async fn deliver(
                 OutboxKind::PhotoDelete => "photo deletion",
                 OutboxKind::SavedSearchAdd => "saved search",
                 OutboxKind::SavedSearchDelete => "saved search removal",
+                OutboxKind::NpAudience => "now-playing visibility",
             };
             alerts.push(Alert {
                 summary: format!("Couldn't send your {what}"),
@@ -657,18 +693,32 @@ async fn load_sessions(
     Ok(have)
 }
 
+/// The IPC side of the Jellyfin player.
+#[derive(Clone)]
+struct Player {
+    tx: tokio::sync::mpsc::UnboundedSender<crate::player::PCmd>,
+    state: tokio::sync::watch::Receiver<Value>,
+}
+
 #[cfg(unix)]
 async fn accept_loop(
     listener: tokio::net::UnixListener,
     cmds: tokio::sync::mpsc::UnboundedSender<Cmd>,
     events: tokio::sync::broadcast::Sender<String>,
     status: tokio::sync::watch::Receiver<Value>,
+    player: Player,
 ) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
-        tokio::spawn(handle(stream, cmds.clone(), events.clone(), status.clone()));
+        tokio::spawn(handle(
+            stream,
+            cmds.clone(),
+            events.clone(),
+            status.clone(),
+            player.clone(),
+        ));
     }
 }
 
@@ -678,7 +728,9 @@ async fn handle(
     cmds: tokio::sync::mpsc::UnboundedSender<Cmd>,
     events: tokio::sync::broadcast::Sender<String>,
     status: tokio::sync::watch::Receiver<Value>,
+    player: Player,
 ) -> Result<()> {
+    use crate::player::PCmd;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let (r, mut w) = stream.into_split();
@@ -770,6 +822,42 @@ async fn handle(
                     reply(true, Value::Null)
                 }
                 _ => reply(false, json!("fetch_docs needs hub, channel and docs")),
+            },
+            // Jellyfin player (crate::player). Library docs: {"doc"}; play:
+            // {"items": [BaseItemDto…], "index"}; control: {"cmd"}.
+            "jf_state" => reply(true, player.state.borrow().clone()),
+            "jf_reload" => {
+                let _ = player.tx.send(PCmd::Reload);
+                reply(true, Value::Null)
+            }
+            "jf_fetch" => match req["doc"].as_str() {
+                Some(d) if !d.is_empty() && d.len() <= 200 => {
+                    let _ = player.tx.send(PCmd::Fetch(d.to_owned()));
+                    reply(true, Value::Null)
+                }
+                _ => reply(false, json!("jf_fetch needs a doc")),
+            },
+            "jf_play" => match (
+                serde_json::from_value::<Vec<solidified_api::jellyfin::JfItem>>(
+                    req["items"].clone(),
+                ),
+                req["index"].as_u64(),
+            ) {
+                (Ok(items), Some(i)) if (i as usize) < items.len() => {
+                    let _ = player.tx.send(PCmd::Play(items, i as usize));
+                    reply(true, Value::Null)
+                }
+                _ => reply(false, json!("jf_play needs items and an index")),
+            },
+            "jf_ctl" => match req["cmd"].as_str() {
+                Some(
+                    c @ ("toggle" | "next" | "prev" | "stop" | "fwd" | "back" | "fav" | "vol+"
+                    | "vol-"),
+                ) => {
+                    let _ = player.tx.send(PCmd::Ctl(c.to_owned()));
+                    reply(true, Value::Null)
+                }
+                _ => reply(false, json!("unknown player command")),
             },
             "subscribe_events" => {
                 w.write_all(reply(true, Value::Null).as_bytes()).await?;

@@ -3,7 +3,10 @@ mod daemon;
 mod files;
 mod ipc;
 mod media;
+#[cfg(all(unix, not(target_os = "macos")))]
+mod mpris;
 mod notify;
+mod player;
 mod secrets;
 mod tui;
 
@@ -67,6 +70,28 @@ enum Cmd {
     },
     /// List the colour themes for `[ui] theme` in config.toml
     Themes,
+    /// Jellyfin: `jf login [server]`, `jf logout`
+    Jf {
+        #[command(subcommand)]
+        action: JfCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum JfCmd {
+    /// Sign in to a Jellyfin server; the token goes to the OS keyring (the
+    /// password is used once and not stored). Replaces an earlier sign-in.
+    Login {
+        /// Server address, e.g. jellyfin.lan:8096 (https:// unless given)
+        server: Option<String>,
+        #[arg(long)]
+        user: Option<String>,
+        /// Read the password from the first line of stdin instead of prompting
+        #[arg(long)]
+        password_stdin: bool,
+    },
+    /// Sign out: ends the session on the server and forgets the token
+    Logout,
 }
 
 #[derive(Subcommand)]
@@ -134,7 +159,89 @@ fn main() -> Result<()> {
         Cmd::Files {
             action: Some(FilesCmd::Sync { confirm_deletes }),
         } => files_sync(confirm_deletes),
+        Cmd::Jf {
+            action:
+                JfCmd::Login {
+                    server,
+                    user,
+                    password_stdin,
+                },
+        } => jf_login(server, user, password_stdin),
+        Cmd::Jf {
+            action: JfCmd::Logout,
+        } => jf_logout(),
     }
+}
+
+/// The password from stdin (piped or `--password-stdin`) or a hidden prompt.
+fn read_password(from_stdin: bool) -> Result<String> {
+    Ok(if from_stdin || !std::io::stdin().is_terminal() {
+        let mut s = String::new();
+        std::io::stdin().lock().read_line(&mut s)?;
+        s.trim_end_matches(['\r', '\n']).to_owned()
+    } else {
+        rpassword::prompt_password("Password: ")?
+    })
+}
+
+fn jf_login(server: Option<String>, user: Option<String>, password_stdin: bool) -> Result<()> {
+    use std::hash::{BuildHasher, Hasher};
+    let server = match server {
+        Some(s) => s,
+        None => prompt("Jellyfin server")?,
+    };
+    let user = match user {
+        Some(u) => u,
+        None => prompt("User")?,
+    };
+    let password = read_password(password_stdin)?;
+    if server.is_empty() || user.is_empty() {
+        bail!("server and user are required");
+    }
+    // One device id per sign-in: Jellyfin keys sessions (and SyncPlay) by it.
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos(),
+    );
+    let device_id = format!("solidified-tui-{:016x}", h.finish());
+    let http = http_client()?;
+    let s = runtime()?.block_on(solidified_api::jellyfin::authenticate(
+        &http,
+        &server,
+        &user,
+        &password,
+        &device_id,
+        "solidified-tui",
+    ))?;
+    // Replacing a sign-in: end the old session on its server (best effort).
+    if let Ok(Some(old)) = secrets::jellyfin_load()
+        && let Ok(old) = serde_json::from_str(&old)
+    {
+        let _ = runtime()?.block_on(solidified_api::jellyfin::Jellyfin::new(http, old).logout());
+    }
+    secrets::jellyfin_save(Some(&serde_json::to_string(&s)?))?;
+    let _ = ipc::call(&ipc::socket_path(&ensure_data_dir()?), "jf_reload");
+    println!("Signed in to {} ({}) as {}.", s.name, s.server, s.user_name);
+    Ok(())
+}
+
+fn jf_logout() -> Result<()> {
+    let Some(raw) = secrets::jellyfin_load()? else {
+        println!("Not signed in to Jellyfin.");
+        return Ok(());
+    };
+    if let Ok(s) = serde_json::from_str(&raw) {
+        let jf = solidified_api::jellyfin::Jellyfin::new(http_client()?, s);
+        if let Err(e) = runtime()?.block_on(jf.logout()) {
+            eprintln!("Couldn't end the session on the server ({e}); forgetting it here anyway.");
+        }
+    }
+    secrets::jellyfin_save(None)?;
+    let _ = ipc::call(&ipc::socket_path(&ensure_data_dir()?), "jf_reload");
+    println!("Signed out of Jellyfin.");
+    Ok(())
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -180,13 +287,7 @@ fn login(hub: Option<String>, user: Option<String>, password_stdin: bool) -> Res
         Some(u) => u,
         None => prompt("Email or channel")?,
     };
-    let password = if password_stdin || !std::io::stdin().is_terminal() {
-        let mut s = String::new();
-        std::io::stdin().lock().read_line(&mut s)?;
-        s.trim_end_matches(['\r', '\n']).to_owned()
-    } else {
-        rpassword::prompt_password("Password: ")?
-    };
+    let password = read_password(password_stdin)?;
     if username.is_empty() || password.is_empty() {
         bail!("username and password are required");
     }

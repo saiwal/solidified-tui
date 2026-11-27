@@ -6,6 +6,7 @@ mod collection;
 mod directory;
 mod draw;
 mod editor;
+mod jellyfin;
 mod nav;
 mod notepad;
 mod palette;
@@ -174,6 +175,7 @@ enum Mode {
     Wiki(wiki::Wiki),
     Directory(directory::Dir),
     Photos(photos::Photos),
+    Jellyfin(jellyfin::Jf),
     /// The articles or cards page: selected item, reader scroll.
     Collection {
         coll: collection::Coll,
@@ -382,6 +384,8 @@ struct App {
     popup: Option<Popup>,
     /// Widget documents asked of the daemon, and when (rate limit).
     asked: HashMap<String, Instant>,
+    /// The daemon's Jellyfin player state (`player` events, `crate::player`).
+    player: Value,
 }
 
 impl App {
@@ -423,7 +427,13 @@ impl App {
             .store
             .doc(&a, "nav")?
             .and_then(|(v, _)| serde_json::from_str::<Value>(&v).ok());
-        self.nav = nav::build(doc.as_ref(), &a.hub);
+        let overrides = self
+            .store
+            .doc(&a, "spa_prefs")?
+            .and_then(|(v, _)| serde_json::from_str::<Value>(&v).ok())
+            .map(|p| nav::frontend_overrides(&p["disabled_frontend_modules"]))
+            .unwrap_or_default();
+        self.nav = nav::build(doc.as_ref(), &a.hub, &overrides);
         let doc = |k: &str| -> Result<Option<Value>> {
             Ok(self
                 .store
@@ -618,6 +628,7 @@ impl App {
             Mode::Wiki(v) => v.docs(self),
             Mode::Directory(d) => vec![d.doc()],
             Mode::Photos(p) => vec![p.doc()],
+            Mode::Jellyfin(_) => vec!["jf_np".into()],
             Mode::Feed if self.stream == "pubstream" => vec!["pubstream".into()],
             Mode::Feed if self.stream == "direct" => vec!["dm_recipients".into()],
             _ => Vec::new(),
@@ -760,6 +771,7 @@ impl App {
         })
         .is_ok();
         if ok {
+            self.player = ipc::call(&self.socket, "jf_state").unwrap_or_default();
             self.daemon = Daemon::Running {
                 online: None,
                 last_sync: None,
@@ -1007,6 +1019,7 @@ impl App {
             Mode::Wiki(_) => Module::Wiki,
             Mode::Directory(_) => Module::Directory,
             Mode::Photos(_) => Module::Photos,
+            Mode::Jellyfin(_) => Module::Jellyfin,
             Mode::Notifications { .. } => Module::Notifications,
             Mode::Outbox { .. } => Module::Outbox,
             Mode::Chat { .. } | Mode::ChatRoom { .. } => Module::Chat,
@@ -1076,6 +1089,12 @@ impl App {
                     self.search = None;
                     self.mode = Mode::Notepad { sel: 0 };
                 }
+            }
+            Module::Jellyfin => {
+                if !matches!(self.mode, Mode::Jellyfin(_)) {
+                    self.mode = Mode::Jellyfin(jellyfin::Jf::new());
+                }
+                self.jf_want();
             }
             Module::Photos => {
                 if !matches!(self.mode, Mode::Photos(_)) {
@@ -1250,6 +1269,7 @@ pub fn run(
         composer_mode: WinMode::Modal,
         popup: None,
         asked: HashMap::new(),
+        player: Value::Null,
     };
     app.reload()?;
     app.connect_daemon();
@@ -1327,7 +1347,16 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>)
             }
             Msg::Input(_) => {} // resize: just redraw
             Msg::Daemon(v) => match v["event"].as_str() {
-                Some("changed") => app.reload()?,
+                Some("changed") => {
+                    app.reload()?;
+                    if v["resource"] == "jellyfin" {
+                        app.jf_want();
+                    }
+                }
+                Some("player") => {
+                    app.player = v["data"].clone();
+                    app.jf_want();
+                }
                 Some("status") => {
                     let d = &v["data"];
                     app.daemon = Daemon::Running {
@@ -1381,7 +1410,8 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
         || matches!(app.mode, Mode::Connections { input: Some(_), .. })
         || matches!(&app.mode, Mode::Wiki(v) if v.input.is_some() && app.focus == Focus::Main)
         || matches!(&app.mode, Mode::Directory(d) if d.input.is_some() && app.focus == Focus::Main)
-        || matches!(&app.mode, Mode::Photos(p) if p.input.is_some() && app.focus == Focus::Main);
+        || matches!(&app.mode, Mode::Photos(p) if p.input.is_some() && app.focus == Focus::Main)
+        || matches!(&app.mode, Mode::Jellyfin(j) if j.typing() && app.focus == Focus::Main);
     // E: edit this page's widgets (the web's pencil), from anywhere not typing.
     let chat_line = app.focus == Focus::Main && matches!(app.mode, Mode::ChatRoom { .. });
     // Ctrl+K: the palette (in a line being typed it deletes to the end).
@@ -1690,6 +1720,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
         Mode::Wiki(_) => return app.wiki_key(key),
         Mode::Directory(_) => return app.directory_key(key),
         Mode::Photos(_) => return app.photos_key(key),
+        Mode::Jellyfin(_) => return app.jellyfin_key(key),
         Mode::Feed => {
             app.notice = None;
             if let Some(ed) = &mut app.search_input {

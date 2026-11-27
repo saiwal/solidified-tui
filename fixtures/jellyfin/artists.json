@@ -1,0 +1,55 @@
+{
+    "Items": [
+        {
+            "Name": "MusicBrainz Test Artist",
+            "ServerId": "4ec6c40b3c144c85ab4e12fbce2283a5",
+            "Id": "39d63c85b067c03f3f213117df62bd2f",
+            "PremiereDate": "0999-01-01T00:00:00.0000000Z",
+            "ChannelId": null,
+            "RunTimeTicks": 0,
+            "ProductionYear": 999,
+            "Type": "MusicArtist",
+            "UserData": {
+                "PlaybackPositionTicks": 0,
+                "PlayCount": 0,
+                "IsFavorite": false,
+                "Played": false,
+                "Key": "Artist-MusicBrainz Test Artist",
+                "ItemId": "39d63c85b067c03f3f213117df62bd2f"
+            },
+            "ImageTags": {},
+            "BackdropImageTags": [],
+            "ImageBlurHashes": {},
+            "LocationType": "FileSystem",
+            "MediaType": "Unknown",
+            "EndDate": "1099-12-31T00:00:00.0000000Z"
+        },
+        {
+            "Name": "Test Artist",
+            "ServerId": "4ec6c40b3c144c85ab4e12fbce2283a5",
+            "Id": "aeaf27d875ba46b275fb73ed578f15e1",
+            "PremiereDate": "0999-01-01T00:00:00.0000000Z",
+            "ChannelId": null,
+            "RunTimeTicks": 0,
+            "ProductionYear": 999,
+            "IsFolder": true,
+            "Type": "MusicArtist",
+            "UserData": {
+                "PlaybackPositionTicks": 0,
+                "PlayCount": 0,
+                "IsFavorite": false,
+                "Played": false,
+                "Key": "Artist-Test Artist",
+                "ItemId": "aeaf27d875ba46b275fb73ed578f15e1"
+            },
+            "ImageTags": {},
+            "BackdropImageTags": [],
+            "ImageBlurHashes": {},
+            "LocationType": "FileSystem",
+            "MediaType": "Unknown",
+            "EndDate": "1099-12-31T00:00:00.0000000Z"
+        }
+    ],
+    "TotalRecordCount": 2,
+    "StartIndex": 0
+}

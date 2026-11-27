@@ -11,7 +11,7 @@ solidified-store.workspace = true
 solidified-sync.workspace = true
 solidified-dav.workspace = true
 solidified-render.workspace = true
-tokio = { workspace = true, features = ["net", "sync", "time", "io-util", "signal"] }
+tokio = { workspace = true, features = ["net", "sync", "time", "io-util", "signal", "process"] }
 serde_json.workspace = true
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }

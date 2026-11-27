@@ -1,0 +1,156 @@
+{
+    "Items": [
+        {
+            "Name": "Tone 1",
+            "ServerId": "4ec6c40b3c144c85ab4e12fbce2283a5",
+            "Id": "d9dcf2239dde8fc276871a9142373670",
+            "HasLyrics": false,
+            "Container": "mp3",
+            "PremiereDate": "2024-01-01T00:00:00.0000000Z",
+            "ChannelId": null,
+            "RunTimeTicks": 200000000,
+            "ProductionYear": 2024,
+            "IndexNumber": 1,
+            "IsFolder": false,
+            "Type": "Audio",
+            "UserData": {
+                "PlaybackPositionTicks": 0,
+                "PlayCount": 0,
+                "IsFavorite": false,
+                "Played": false,
+                "Key": "Test Artist-Test Album-0001Tone 1",
+                "ItemId": "d9dcf2239dde8fc276871a9142373670"
+            },
+            "Artists": [
+                "Test Artist"
+            ],
+            "ArtistItems": [
+                {
+                    "Name": "Test Artist",
+                    "Id": "aeaf27d875ba46b275fb73ed578f15e1"
+                }
+            ],
+            "Album": "Test Album",
+            "AlbumId": "d3bb6369ccddebc82c87f80dbac29021",
+            "AlbumPrimaryImageTag": "4d5daa2d04619fa91039fe00a925a8c7",
+            "AlbumArtist": "Test Artist",
+            "AlbumArtists": [
+                {
+                    "Name": "Test Artist",
+                    "Id": "aeaf27d875ba46b275fb73ed578f15e1"
+                }
+            ],
+            "ImageTags": {},
+            "BackdropImageTags": [],
+            "ImageBlurHashes": {
+                "Primary": {
+                    "4d5daa2d04619fa91039fe00a925a8c7": "e9SPX|D+8|%K-n~oxCavjIM|nPaxV@t6jGkDMyt7oJt6n$W;s:R+a}"
+                }
+            },
+            "LocationType": "FileSystem",
+            "MediaType": "Audio"
+        },
+        {
+            "Name": "Tone 2",
+            "ServerId": "4ec6c40b3c144c85ab4e12fbce2283a5",
+            "Id": "0a46553d87cc745969e2ef28cecc1bf0",
+            "HasLyrics": false,
+            "Container": "mp3",
+            "PremiereDate": "2024-01-01T00:00:00.0000000Z",
+            "ChannelId": null,
+            "RunTimeTicks": 200000000,
+            "ProductionYear": 2024,
+            "IndexNumber": 2,
+            "IsFolder": false,
+            "Type": "Audio",
+            "UserData": {
+                "PlaybackPositionTicks": 0,
+                "PlayCount": 0,
+                "IsFavorite": false,
+                "Played": false,
+                "Key": "Test Artist-Test Album-0002Tone 2",
+                "ItemId": "0a46553d87cc745969e2ef28cecc1bf0"
+            },
+            "Artists": [
+                "Test Artist"
+            ],
+            "ArtistItems": [
+                {
+                    "Name": "Test Artist",
+                    "Id": "aeaf27d875ba46b275fb73ed578f15e1"
+                }
+            ],
+            "Album": "Test Album",
+            "AlbumId": "d3bb6369ccddebc82c87f80dbac29021",
+            "AlbumPrimaryImageTag": "4d5daa2d04619fa91039fe00a925a8c7",
+            "AlbumArtist": "Test Artist",
+            "AlbumArtists": [
+                {
+                    "Name": "Test Artist",
+                    "Id": "aeaf27d875ba46b275fb73ed578f15e1"
+                }
+            ],
+            "ImageTags": {},
+            "BackdropImageTags": [],
+            "ImageBlurHashes": {
+                "Primary": {
+                    "4d5daa2d04619fa91039fe00a925a8c7": "e9SPX|D+8|%K-n~oxCavjIM|nPaxV@t6jGkDMyt7oJt6n$W;s:R+a}"
+                }
+            },
+            "LocationType": "FileSystem",
+            "MediaType": "Audio"
+        },
+        {
+            "Name": "Tone 3",
+            "ServerId": "4ec6c40b3c144c85ab4e12fbce2283a5",
+            "Id": "9a27a5c480ec46147a7b176599ee3c44",
+            "HasLyrics": false,
+            "Container": "mp3",
+            "PremiereDate": "2024-01-01T00:00:00.0000000Z",
+            "ChannelId": null,
+            "RunTimeTicks": 200000000,
+            "ProductionYear": 2024,
+            "IndexNumber": 3,
+            "IsFolder": false,
+            "Type": "Audio",
+            "UserData": {
+                "PlaybackPositionTicks": 0,
+                "PlayCount": 0,
+                "IsFavorite": false,
+                "Played": false,
+                "Key": "Test Artist-Test Album-0003Tone 3",
+                "ItemId": "9a27a5c480ec46147a7b176599ee3c44"
+            },
+            "Artists": [
+                "Test Artist"
+            ],
+            "ArtistItems": [
+                {
+                    "Name": "Test Artist",
+                    "Id": "aeaf27d875ba46b275fb73ed578f15e1"
+                }
+            ],
+            "Album": "Test Album",
+            "AlbumId": "d3bb6369ccddebc82c87f80dbac29021",
+            "AlbumPrimaryImageTag": "4d5daa2d04619fa91039fe00a925a8c7",
+            "AlbumArtist": "Test Artist",
+            "AlbumArtists": [
+                {
+                    "Name": "Test Artist",
+                    "Id": "aeaf27d875ba46b275fb73ed578f15e1"
+                }
+            ],
+            "ImageTags": {},
+            "BackdropImageTags": [],
+            "ImageBlurHashes": {
+                "Primary": {
+                    "4d5daa2d04619fa91039fe00a925a8c7": "e9SPX|D+8|%K-n~oxCavjIM|nPaxV@t6jGkDMyt7oJt6n$W;s:R+a}"
+                }
+            },
+            "LocationType": "FileSystem",
+            "MediaType": "Audio"
+        }
+    ],
+    "TotalRecordCount": 3,
+    "StartIndex": 0
+}

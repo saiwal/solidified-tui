@@ -27,6 +27,7 @@ pub enum Module {
     Pubstream,
     Directory,
     Photos,
+    Jellyfin,
 }
 
 impl Module {
@@ -50,6 +51,7 @@ impl Module {
             Module::Pubstream => "Public stream",
             Module::Directory => "Directory",
             Module::Photos => "Photos",
+            Module::Jellyfin => "Jellyfin",
         }
     }
 
@@ -76,6 +78,7 @@ impl Module {
             // The web's /directory pages, like Connections.
             Module::Directory => "directory",
             Module::Photos => "photos",
+            Module::Jellyfin => "jellyfin",
         }
     }
 
@@ -100,6 +103,7 @@ impl Module {
             "pubstream" => Module::Pubstream,
             "directory" => Module::Directory,
             "photos" => Module::Photos,
+            "jellyfin" => Module::Jellyfin,
             "cdav" if path.trim_start_matches('/').starts_with("cdav/calendar") => Module::Calendar,
             _ => return None,
         })
@@ -178,6 +182,32 @@ const ALWAYS: [(Module, &str); 7] = [
     (Module::Outbox, "/outbox"),
 ];
 
+/// Frontend-only web modules that are off unless switched on (Settings →
+/// Integrations): listed only then, like the web (`frontendFeature` with
+/// `defaultEnabled: false`, e.g. `modules/jellyfin/index.ts`).
+const DEFAULT_OFF: [(Module, &str, &str); 1] = [(Module::Jellyfin, "jellyfin", "/jellyfin")];
+
+/// The ids in pconfig `spa/disabled_frontend_modules`: modules switched away
+/// from their default. A JSON string or an array (`parseIds` on the web).
+pub fn frontend_overrides(raw: &Value) -> Vec<String> {
+    let parsed;
+    let v = match raw.as_str() {
+        Some(s) => {
+            parsed = serde_json::from_str::<Value>(s).unwrap_or_default();
+            &parsed
+        }
+        None => raw,
+    };
+    v.as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn entry(label: &str, path: &str, url: &str) -> Entry {
     Entry {
         label: label.to_owned(),
@@ -189,7 +219,8 @@ fn entry(label: &str, path: &str, url: &str) -> Entry {
 }
 
 /// Builds the nav from the cached `/spa/nav` document (`None`: never synced).
-pub fn build(doc: Option<&Value>, hub: &str) -> Vec<Group> {
+/// `overrides`: see [`frontend_overrides`].
+pub fn build(doc: Option<&Value>, hub: &str, overrides: &[String]) -> Vec<Group> {
     let apps = |k: &str| -> Vec<Value> {
         doc.and_then(|d| d[k].as_array())
             .cloned()
@@ -226,7 +257,11 @@ pub fn build(doc: Option<&Value>, hub: &str) -> Vec<Group> {
         groups[category(&path)].push(entry(label, &path, url.split(',').next().unwrap_or("")));
         seen.push(path);
     }
-    for (m, path) in ALWAYS {
+    let on = DEFAULT_OFF
+        .into_iter()
+        .filter(|(_, id, _)| overrides.iter().any(|o| o == id))
+        .map(|(m, _, p)| (m, p));
+    for (m, path) in ALWAYS.into_iter().chain(on) {
         let listed = |e: &Entry| e.target == Target::Module(m);
         if !favorites.iter().any(listed) && !groups.iter().flatten().any(listed) {
             groups[category(path)].push(entry(m.label(), path, ""));
@@ -261,7 +296,7 @@ mod tests {
     fn mirrors_the_hub_nav() {
         let raw = include_str!("../../../../fixtures/api/nav.json");
         let doc: Value = serde_json::from_str(raw).unwrap();
-        let nav = build(Some(&doc["data"]), "https://hz-ddev.ddev.site");
+        let nav = build(Some(&doc["data"]), "https://hz-ddev.ddev.site", &[]);
         let titles: Vec<_> = nav.iter().map(|g| g.title).collect();
         assert_eq!(titles, ["Favorites", "Social", "Productivity", "System"]);
         assert_eq!(labels(&nav[0]), ["HQ"]);
@@ -286,8 +321,24 @@ mod tests {
     }
 
     #[test]
+    fn default_off_modules_follow_the_web_toggle() {
+        let has = |nav: &[Group]| {
+            nav.iter()
+                .flat_map(|g| &g.entries)
+                .any(|e| e.target == Target::Module(Module::Jellyfin))
+        };
+        assert!(!has(&build(None, "https://hub", &[])));
+        let on = frontend_overrides(&Value::String(r#"["games","jellyfin"]"#.into()));
+        let nav = build(None, "https://hub", &on);
+        assert!(has(&nav));
+        assert!(nav.iter().any(|g| g.title == "Entertainment"));
+        assert_eq!(frontend_overrides(&serde_json::json!(["x"])), ["x"]);
+        assert!(frontend_overrides(&Value::Null).is_empty());
+    }
+
+    #[test]
     fn unsynced_nav_still_lists_the_tui_views() {
-        let nav = build(None, "https://hub");
+        let nav = build(None, "https://hub", &[]);
         let n: usize = nav.iter().map(|g| g.entries.len()).sum();
         assert_eq!(n, ALWAYS.len());
         assert_eq!(

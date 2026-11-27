@@ -1,0 +1,30 @@
+{
+    "Metadata": {},
+    "Lyrics": [
+        {
+            "Text": "First line of tone three",
+            "Start": 5000000,
+            "Cues": []
+        },
+        {
+            "Text": "Second line rising",
+            "Start": 40000000,
+            "Cues": []
+        },
+        {
+            "Text": "Third line",
+            "Start": 80000000,
+            "Cues": []
+        },
+        {
+            "Text": "Fourth line falling",
+            "Start": 120000000,
+            "Cues": []
+        },
+        {
+            "Text": "Last line",
+            "Start": 160000000,
+            "Cues": []
+        }
+    ]
+}

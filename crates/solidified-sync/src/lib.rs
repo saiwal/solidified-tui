@@ -259,6 +259,10 @@ pub async fn sync_account<A: AuthProvider>(
         .doc(acct, "nav")?
         .is_none_or(|(_, age)| age > HUB_DOCS_EVERY)
         || store.doc(acct, "features")?.is_none()
+        // Cached by an older build, before it kept the frontend-module toggles.
+        || store
+            .doc(acct, "spa_prefs")?
+            .is_none_or(|(v, _)| !v.contains("disabled_frontend_modules"))
     {
         pull_nav(client, store, acct).await?;
     }
@@ -356,6 +360,9 @@ pub async fn pull_nav<A: AuthProvider>(
     let modes = serde_json::json!({
         "post_mode": spa["post_mode"],
         "composer_mode": spa["composer_mode"],
+        // Frontend-only modules switched away from their default (Settings →
+        // Integrations; `spa-core/src/store/disabled-frontend-modules.ts`).
+        "disabled_frontend_modules": spa["disabled_frontend_modules"],
     });
     store.put_doc(acct, "spa_prefs", &modes.to_string())?;
     let saved = client.saved_searches().await?;
@@ -395,6 +402,8 @@ pub fn widget_doc_path(name: &str, nick: &str) -> Option<String> {
         // The notepad page and its widgets (`Handlers/Notes.php`; notes are
         // owner-only, so no nick).
         "notes" => "/spa/notes?limit=50".into(),
+        // The Jellyfin page: who sees "now playing" (`Handlers/JellyfinNowPlaying.php`).
+        "jf_np" => "/spa/jellyfin-nowplaying".into(),
         "note_tags" | "note_categories" | "note_archive" => {
             format!("/spa/stream-widgets/{}?type=notes", &name[5..])
         }

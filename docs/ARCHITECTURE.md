@@ -181,3 +181,65 @@ Events say *what* changed, not the data; the TUI re-reads SQLite. Unknown ops ge
 
 - Whether TUI and daemon share one session or each log in (sharing is simpler; concurrent CSRF fetches on one session must be checked against `Csrf::generate()`, which reuses the existing token, so it looks safe).
 - KaTeX delimiters in bodies (API-ASSUMPTIONS §5).
+
+## Jellyfin player
+
+Mirrors the web module (`hubzilla-spa/src/modules/jellyfin/`): the client talks
+to the user's Jellyfin server directly, never through the hub (`api.ts` header
+explains why: a hub proxy would block home-LAN servers).
+
+- API: `solidified_api::jellyfin` (sign-in, artists/albums/tracks, playlists,
+  instant mix, search, favourites, movies/shows/episodes, lyrics, covers,
+  stream URL, playback reporting, logout). Fixtures in `fixtures/jellyfin/`
+  from `scripts/capture-jellyfin-fixtures.sh`; live test
+  `crates/solidified-api/tests/live_jellyfin.rs` (verified against Jellyfin
+  12.4.0 in a throwaway docker container, 2026-11-27).
+- Sign-in: `solidified-tui jf login [server]` / `jf logout`, separate per
+  device (user decision 2026-11-27), not the hub's encrypted vault. One server;
+  the `JfSession` (holds the token) is keyring entry `jellyfin/session` (not
+  per data dir: a test login replaces the real one). Login/logout tell a
+  running daemon (`jf_reload`).
+- Streams: `/Audio|Videos/{id}/stream?static=true&ApiKey=…`: mpv decodes
+  everything, so no server transcoding. `ApiKey`, not `api_key` (12.x).
+- Playback (`player.rs`): the **daemon** owns an `mpv --idle` child driven over
+  its JSON IPC socket (`<daemon socket>.mpv`), so music outlives the TUI
+  (process-model change approved by the user 2026-11-27). mpv runs only while
+  something plays: started on play, quit on stop and at the end of the queue.
+  Audio plays with `vid=no`; video opens mpv's own window. Position, duration
+  and volume are polled once a second while playing (no `time-pos` observer:
+  it fires per frame); pause is observed. Resume: `start=<PlaybackPositionTicks>`.
+  Reports start / progress (10 s) / stopped to Jellyfin (play counts, resume
+  points, dashboard). mpv is a runtime dependency, not linked.
+- IPC: `jf_state`, `jf_fetch {doc}`, `jf_play {items, index}`, `jf_ctl {cmd}`
+  (toggle next prev stop fwd back fav vol+ vol-), `jf_reload`; event `player`
+  (the state, 1/s while playing and on every change) and `changed` resource
+  `jellyfin` when a library doc arrived.
+- Library docs: `hub_docs` under the pseudo account (`jellyfin`, `library`),
+  keys `jf:<doc>` (`albums`, `artists`, `playlists`, `favorites`, `movies`,
+  `shows`, `artist:<id>`, `album:<id>`, `playlist:<id>`, `series:<id>`,
+  `mix:<id>`, `search:<q>`, `lyrics:<id>`); lists walk pages of 100, up to
+  5000. Covers (`cover:<id>`) go to the media cache as
+  `media::path_for(dir, "jellyfin:cover:<id>")`. Fetched on the TUI's ask,
+  stale after 30 min.
+- Hub side: "now playing" on the profile (`/spa/jellyfin-nowplaying`). The
+  audience is hub doc `w:jf_np`, changed through outbox kind `np_audience`
+  (`A` cycles off → self → connections → public). While it isn't off the
+  daemon pushes `{track, paused}` (audio only) on track and pause changes plus
+  a 5-minute heartbeat: ephemeral, sent directly like chat presence, not
+  queued. No cover thumbnail yet (the web sends a 96 px data: URL).
+- TUI page (`tui/jellyfin.rs`, in the nav under Entertainment when switched on in the web's Settings → Integrations, like the web: pconfig `spa/disabled_frontend_modules` lists it, kept in hub doc `spa_prefs` by `pull_nav`):
+  tabs (←/→), drill-down with breadcrumb (Enter opens artists, albums,
+  playlists, series; plays tracks, films, episodes with the rest of the list
+  as the queue), `/` search, `i` instant mix, beside it the cover, progress,
+  and the queue or synced lyrics (`l`). Player keys on the page: Space, `<`
+  `>`, `[` `]` seek 10 s, `+` `-`, `x` stop, `*` favourite. `P` shares what
+  plays (else the selection) as a new-post draft in the web's wording
+  (`share.tsx`). Not built: SyncPlay, remote control of / by other Jellyfin
+  sessions (both need Jellyfin's websocket), playlists editing, several
+  servers, player keys on other pages.
+- Media keys (Linux/BSD, `mpris.rs`): the daemon registers as an MPRIS player
+  (`org.mpris.MediaPlayer2.solidified_tui.instance<pid>`) while the queue isn't
+  empty, so laptop media keys, desktop player widgets and `playerctl` work.
+  Properties are read from the player's state; controls go in as `PCmd::Ctl`
+  (`seek <s>` / `seekto <s>` added for MPRIS). No `Seeked` signal, so a widget's
+  progress bar may lag after a seek until it re-reads `Position`. macOS/Windows: none.

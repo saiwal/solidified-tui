@@ -3,6 +3,7 @@
 mod auth;
 mod client;
 mod error;
+pub mod jellyfin;
 mod models;
 
 pub use auth::{AuthProvider, Cookies, Credentials, Hub, SessionAuth};

@@ -168,6 +168,37 @@ impl<A: AuthProvider> Client<A> {
             .map(drop)
     }
 
+    /// `GET /spa/jellyfin-nowplaying` (own channel, `Handlers/JellyfinNowPlaying.php`)
+    /// → who sees "now playing" on the profile: off|self|connections|public.
+    pub async fn np_audience(&self) -> Result<String, ApiError> {
+        let v = self
+            .request(Method::GET, "/spa/jellyfin-nowplaying", None)
+            .await?;
+        Ok(field::<String>(v, "/data/audience").unwrap_or_else(|_| "off".into()))
+    }
+
+    /// `POST /spa/jellyfin-nowplaying {audience}`. Idempotent.
+    pub async fn set_np_audience(&self, audience: &str) -> Result<(), ApiError> {
+        let body = json!({ "audience": audience });
+        self.request(Method::POST, "/spa/jellyfin-nowplaying", Some(&body))
+            .await
+            .map(drop)
+    }
+
+    /// `POST /spa/jellyfin-nowplaying {track: {title, artist, album, cover}|null, paused}`:
+    /// the profile's "now playing". The hub ignores it while the audience is off
+    /// and treats a state older than 20 minutes as stale (heartbeat).
+    pub async fn push_now_playing(
+        &self,
+        track: Option<&Value>,
+        paused: bool,
+    ) -> Result<(), ApiError> {
+        let body = json!({ "track": track, "paused": paused });
+        self.request(Method::POST, "/spa/jellyfin-nowplaying", Some(&body))
+            .await
+            .map(drop)
+    }
+
     /// `GET /spa/saved-searches` → `[{id, label, params}]` as-is.
     pub async fn saved_searches(&self) -> Result<Value, ApiError> {
         let v = self
