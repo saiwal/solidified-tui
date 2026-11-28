@@ -9,7 +9,6 @@
 
 use anyhow::Result;
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -149,6 +148,14 @@ impl Page {
 
 /// Cached items overlaid with queued changes (new ones first), limited to the
 /// search / tag / category picked in a widget.
+/// One item of `c` as listed (queued edits applied), by uuid.
+pub fn page_json(app: &App, c: Coll, uuid: &str) -> Option<Value> {
+    pages(app, c)
+        .into_iter()
+        .find(|p| p.uuid() == uuid)
+        .map(|p| p.v)
+}
+
 pub fn pages(app: &App, c: Coll) -> Vec<Page> {
     let Some(a) = app.acct() else {
         return Vec::new();
@@ -339,40 +346,35 @@ impl App {
         if let (Some(p), Some(a)) = (p, self.acct().cloned())
             && self.store.draft(&a, &slot)?.is_none_or(|d| d.is_empty())
         {
-            self.store.save_draft(&a, &slot, p.s("body"))?;
+            self.store.seed_draft(&a, &slot, p.s("body"))?;
             self.store
-                .save_draft(&a, &format!("{slot}{}", super::TITLE_DRAFT), p.s("title"))?;
+                .seed_draft(&a, &format!("{slot}{}", super::TITLE_DRAFT), p.s("title"))?;
         }
         self.compose(Some((slot, String::new())))
     }
 
     /// Keys of the articles / cards page.
-    pub(super) fn collection_key(&mut self, key: KeyEvent) -> Result<bool> {
+    pub(super) fn collection_act(&mut self, a: &str) -> Result<bool> {
         let Mode::Collection { coll, sel, scroll } = self.mode else {
-            return Ok(true);
+            return Ok(false);
         };
         let all = pages(self, coll);
         let last = all.len().saturating_sub(1);
         let cur = all.get(sel.min(last)).cloned();
         let (mut sel, mut scroll) = (sel, scroll);
-        match key.code {
-            KeyCode::Char('q') => return Ok(false),
-            KeyCode::Esc if self.search.is_some() => {
+        match a {
+            "back" if self.search.is_some() => {
                 self.search = None;
                 sel = 0;
             }
-            KeyCode::Esc => {
+            "back" => {
                 self.mode = Mode::Feed;
                 return Ok(true);
             }
-            KeyCode::Char('j') | KeyCode::Down => sel = (sel + 1).min(last),
-            KeyCode::Char('k') | KeyCode::Up => sel = sel.saturating_sub(1),
-            KeyCode::Char('g') | KeyCode::Home => sel = 0,
-            KeyCode::Char('G') | KeyCode::End => sel = last,
-            KeyCode::Char('J') | KeyCode::PageDown => scroll = scroll.saturating_add(10),
-            KeyCode::Char('K') | KeyCode::PageUp => scroll = scroll.saturating_sub(10),
-            KeyCode::Char('n') | KeyCode::Char('c') => self.compose_page(coll, None)?,
-            KeyCode::Enter | KeyCode::Char('e') => match &cur {
+            "scroll.down" => scroll = scroll.saturating_add(10),
+            "scroll.up" => scroll = scroll.saturating_sub(10),
+            "item.new" => self.compose_page(coll, None)?,
+            "open" | "item.edit" => match &cur {
                 Some(p) if p.editable() => self.compose_page(coll, Some(p))?,
                 Some(p) if p.uuid().is_empty() => {
                     self.notice = Some("Not sent yet: edit it once it's on the hub.".into())
@@ -389,14 +391,14 @@ impl App {
                 }
                 None => {}
             },
-            KeyCode::Char('d') => {
+            "item.delete" => {
                 if let Some(p) = cur.filter(|p| !p.uuid().is_empty() && p.note != "deleting") {
                     self.popup = Some(delete_confirm(coll, &p));
                 }
             }
             // With its comments, in the post window (reply and like there).
             // A webpage is a page of the channel's site: the web shows it.
-            KeyCode::Char('o') | KeyCode::Char('w') if coll == Coll::Webpages => match &cur {
+            "coll.open" if coll == Coll::Webpages => match &cur {
                 Some(p) if !p.s("view_url").is_empty() => {
                     let url = p.s("view_url").to_owned();
                     self.notice = Some(match super::open_url(&url) {
@@ -407,13 +409,13 @@ impl App {
                 Some(_) => self.notice = Some("Not sent yet.".into()),
                 None => {}
             },
-            KeyCode::Char('o') => match &cur {
+            "coll.open" => match &cur {
                 Some(p) if !p.uuid().is_empty() => self.open_thread(as_item(p))?,
                 Some(_) => self.notice = Some("Not sent yet.".into()),
                 None => {}
             },
-            KeyCode::Char('s') => self.sync_now(),
-            _ => {}
+            _ if super::sel_act(&mut sel, last, a) => {}
+            _ => return Ok(false),
         }
         if let Mode::Collection {
             sel: s, scroll: sc, ..

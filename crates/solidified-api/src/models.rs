@@ -137,6 +137,35 @@ pub struct Connection {
 }
 
 /// A chat room of a channel (`GET /spa/chat/:nick`, `Handlers/Chat.php`).
+/// A draft kept on the hub (`Handlers/Drafts.php` formatDraft): an
+/// unpublished item. `scope` says what it is for (`post:new`,
+/// `article:edit:<uuid>`, `wiki:<wiki>:<page>`, `dm:new`, …); `updated` is
+/// its last edit in ms. `extra` is the web composer's own bag (DM recipients,
+/// ACL, …), passed through untouched.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServerDraft {
+    pub server_mid: String,
+    #[serde(default)]
+    pub scope: String,
+    #[serde(default)]
+    pub updated: i64,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub extra: Value,
+    /// The composer's own fields beside `extra` (articles, cards, webpages,
+    /// posts).
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub slug: String,
+    #[serde(default)]
+    pub category: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ChatRoom {
     pub id: i64,

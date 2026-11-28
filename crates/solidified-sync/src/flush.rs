@@ -3,9 +3,10 @@
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 
+use serde_json::{Value, json};
 use solidified_api::{ApiError, AuthProvider, Client, Item, Order};
 use solidified_render::plain_text;
-use solidified_store::{Account, OutboxKind, OutboxRow, OutboxState, Store, Verb};
+use solidified_store::{Account, DRAFT_TYPES, OutboxKind, OutboxRow, OutboxState, Store, Verb};
 
 use crate::{SyncError, item_row};
 
@@ -89,8 +90,17 @@ async fn send<A: AuthProvider>(
             };
             let server = match server {
                 Some(s) => s,
-                None if row.target.is_empty() => {
-                    client.create_post(&row.title, &row.body, key).await?
+                // Target: "" a plain post, `{…}` a post with options
+                // (audience, poll, …), `[…]` a DM's recipients.
+                None if !row.target.starts_with('[') => {
+                    let opts: Value = match row.target.as_str() {
+                        "" => json!({}),
+                        t => serde_json::from_str(t)
+                            .map_err(|e| ApiError::Invalid(format!("post options: {e}")))?,
+                    };
+                    client
+                        .create_post(&row.title, &row.body, &opts, key)
+                        .await?
                 }
                 None => {
                     let to: Vec<String> = serde_json::from_str(&row.target)
@@ -274,7 +284,8 @@ async fn send<A: AuthProvider>(
                 None => {}
                 Some(t) if t["done"].as_bool() == Some(want) => {}
                 Some(_) => {
-                    if client.task_toggle(&r).await? != want {
+                    let now_done = client.task_toggle(&r).await?;
+                    if now_done != want {
                         return Err(ApiError::Server {
                             status: 409,
                             message: "task state changed concurrently".into(),
@@ -300,12 +311,17 @@ async fn send<A: AuthProvider>(
                 _ => false,
             };
             if !landed {
-                client.note_create(&row.body, "").await?;
+                // The title column carries `#<categories>` (notebooks).
+                let cat = row.title.strip_prefix('#').unwrap_or("");
+                client.note_create(&row.body, cat).await?;
             }
             notes_sent(store, acct, row.id)?;
         }
         OutboxKind::NoteEdit => {
-            client.item_edit(&row.target, &row.body, "", "").await?;
+            let cat = row.title.strip_prefix('#');
+            client
+                .item_edit(&row.target, &row.body, "", "", cat)
+                .await?;
             notes_sent(store, acct, row.id)?;
         }
         OutboxKind::NoteDelete => {
@@ -348,7 +364,13 @@ async fn send<A: AuthProvider>(
             let p: serde_json::Value = serde_json::from_str(&row.body).unwrap_or_default();
             let s = |k: &str| p[k].as_str().unwrap_or("").to_owned();
             client
-                .item_edit(&row.target, &s("body"), &s("title"), &s("summary"))
+                .item_edit(
+                    &row.target,
+                    &s("body"),
+                    &s("title"),
+                    &s("summary"),
+                    p["category"].as_str(),
+                )
                 .await?;
             collection_sent(store, acct, row.id, &s("plural"))?;
         }
@@ -363,7 +385,7 @@ async fn send<A: AuthProvider>(
                 .ok_or_else(|| ApiError::Invalid(format!("bad wiki page {:?}", row.target)))?;
             if row.kind == OutboxKind::WikiSave {
                 client
-                    .wiki_save(&acct.channel, wiki, page, &row.body)
+                    .wiki_save(&acct.channel, wiki, page, &row.body, &row.title)
                     .await?;
             } else {
                 client.wiki_delete(&acct.channel, wiki, page).await?;
@@ -399,6 +421,21 @@ async fn send<A: AuthProvider>(
             client.photo_delete(&acct.channel, &row.target).await?;
             photos_sent(store, acct, row.id)?;
         }
+        OutboxKind::BookmarkAdd | OutboxKind::BookmarkEdit | OutboxKind::BookmarkDelete => {
+            let body: serde_json::Value = serde_json::from_str(&row.body).unwrap_or_default();
+            match row.kind {
+                OutboxKind::BookmarkAdd => client.bookmark_add(&body).await?,
+                OutboxKind::BookmarkEdit => client.bookmark_edit(&row.target, &body).await?,
+                _ => client.bookmark_delete(&row.target).await?,
+            }
+            store.finish_simple(row.id)?;
+            store.forget_docs(acct, "w:bookmarks")?;
+        }
+        // Queued under the Matrix pseudo account, which no hub flush visits:
+        // the daemon's Matrix task sends these (solidified-tui `matrix.rs`).
+        OutboxKind::MxSend => {
+            store.set_failed(row.id, "a Matrix message in a hub's outbox")?;
+        }
         OutboxKind::NpAudience => {
             client.set_np_audience(&row.body).await?;
             store.finish_simple(row.id)?;
@@ -407,6 +444,13 @@ async fn send<A: AuthProvider>(
                 "w:jf_np",
                 &serde_json::json!({ "audience": row.body }).to_string(),
             )?;
+        }
+        OutboxKind::Setting => {
+            let section = row.target.split('/').next().unwrap_or_default();
+            let body = serde_json::from_str(&row.body).unwrap_or_default();
+            client.post_settings(section, &body).await?;
+            store.finish_simple(row.id)?;
+            store.forget_docs(acct, &format!("w:set_{section}"))?;
         }
         OutboxKind::SavedSearchAdd | OutboxKind::SavedSearchDelete => {
             if row.kind == OutboxKind::SavedSearchAdd {
@@ -419,6 +463,16 @@ async fn send<A: AuthProvider>(
             // The list the widget shows, right away (not at the next nav pull).
             let saved = client.saved_searches().await?;
             store.put_doc(acct, "saved_searches", &saved.to_string())?;
+        }
+        OutboxKind::DraftSave => draft_save(client, store, acct, row).await?,
+        OutboxKind::DraftDelete => {
+            match client.draft_delete(&row.target).await {
+                // Refused (not just gone): retrying won't help, and a stuck
+                // row would hold back the posts queued after it.
+                Ok(()) | Err(ApiError::Rejected { .. }) => {}
+                Err(e) => return Err(e.into()),
+            }
+            store.finish_simple(row.id)?;
         }
         OutboxKind::WidgetSlot => {
             // Applied to the hub's current layout, so edits made on the web
@@ -433,6 +487,100 @@ async fn send<A: AuthProvider>(
         }
     }
     Ok(())
+}
+
+/// Pushes a draft row as it is now: updates its hub copy, or creates one
+/// (again, when the hub dropped it). A refusal keeps it local only.
+async fn draft_save<A: AuthProvider>(
+    client: &Client<A>,
+    store: &mut Store,
+    acct: &Account,
+    row: &OutboxRow,
+) -> Result<(), SyncError> {
+    let Some(d) = store.draft_push(acct, &row.target)? else {
+        store.finish_simple(row.id)?;
+        return Ok(());
+    };
+    // A DM's recipients in the web's shape; any other extra (a post's
+    // audience, poll, … in `PostComposer`'s draft shape) as stored.
+    let extra = match dm_extra(store, acct, &row.target, &d.extra)? {
+        None => serde_json::from_str::<Value>(&d.extra)
+            .ok()
+            .filter(Value::is_object),
+        x => x,
+    };
+    let mut mid = (!d.mid.is_empty()).then(|| d.mid.clone());
+    if mid.is_none() && row.state == OutboxState::Unknown {
+        // After a lost response our create may have landed: adopt it.
+        mid = client
+            .drafts(DRAFT_TYPES)
+            .await?
+            .into_iter()
+            .find(|s| s.scope == d.scope && fingerprint(&s.body) == fingerprint(&d.body))
+            .map(|s| s.server_mid);
+    }
+    let (scope, title, body, x) = (&d.scope, &d.title, &d.body, extra.as_ref());
+    let r = match mid.as_deref() {
+        Some(m) => match client.draft_save(Some(m), scope, title, body, x).await {
+            // Deleted on the web meanwhile: the text lives on as a new draft.
+            Err(ApiError::Rejected { status: 404, .. }) => {
+                client.draft_save(None, scope, title, body, x).await
+            }
+            r => r,
+        },
+        None => client.draft_save(None, scope, title, body, x).await,
+    };
+    match r {
+        Ok(mid) => {
+            store.draft_pushed(acct, row.id, &row.target, &mid, &d.body)?;
+        }
+        Err(ApiError::Rejected { .. }) => store.finish_simple(row.id)?,
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+/// A DM draft's recipients in the web's shape (`extra.to`, whole ACL entries
+/// so the web shows names), its other extras kept. `None`: not a DM slot.
+fn dm_extra(
+    store: &Store,
+    acct: &Account,
+    target: &str,
+    stored: &str,
+) -> Result<Option<Value>, SyncError> {
+    let Some(xids) = target.strip_prefix("dm:") else {
+        return Ok(None);
+    };
+    let xids: Vec<String> = serde_json::from_str(xids).unwrap_or_default();
+    let mut extra: Value = serde_json::from_str(stored).unwrap_or(json!({}));
+    if !extra.is_object() {
+        extra = json!({});
+    }
+    let known: Vec<Value> = store
+        .doc(acct, "w:dm_recipients")?
+        .and_then(|(v, _)| serde_json::from_str(&v).ok())
+        .unwrap_or_default();
+    let old = extra["to"].as_array().cloned().unwrap_or_default();
+    let to: Vec<Value> = xids
+        .iter()
+        .map(|x| {
+            old.iter()
+                .chain(&known)
+                .find(|e| e["xid"] == x.as_str())
+                .cloned()
+                .map(|mut e| {
+                    if e["type"].is_null() {
+                        e["type"] = json!("c");
+                    }
+                    e
+                })
+                .unwrap_or_else(
+                    || json!({"type": "c", "xid": x, "id": x, "name": x, "nick": "", "link": ""}),
+                )
+        })
+        .collect();
+    extra["to"] = Value::Array(to);
+    Ok(Some(extra))
 }
 
 fn parse_id(s: &str) -> Result<i64, ApiError> {
@@ -525,7 +673,7 @@ async fn find_post<A: AuthProvider>(
     row: &OutboxRow,
 ) -> Result<Option<Item>, SyncError> {
     // The plain stream fences DMs out; they have their own.
-    let page = if row.target.is_empty() {
+    let page = if !row.target.starts_with('[') {
         client.network(0, Order::Created).await?
     } else {
         client.direct(0, Order::Created).await?

@@ -7,7 +7,6 @@
 
 use anyhow::Result;
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -16,7 +15,7 @@ use serde_json::Value;
 use solidified_store::{Action, OutboxKind};
 
 use super::windows::{MenuAct, Popup};
-use super::{App, Mode, edit_key, editor};
+use super::{App, Mode, editor};
 
 #[derive(Debug, Clone)]
 pub struct Photos {
@@ -90,9 +89,9 @@ fn name(v: &Value) -> String {
 
 impl App {
     /// Keys of the photos page.
-    pub(super) fn photos_key(&mut self, key: KeyEvent) -> Result<bool> {
+    pub(super) fn photos_act(&mut self, a: &str) -> Result<bool> {
         let Mode::Photos(p) = &self.mode else {
-            return Ok(true);
+            return Ok(false);
         };
         let mut p = p.clone();
         let list = rows(self, &p).unwrap_or_default();
@@ -100,9 +99,9 @@ impl App {
         let cur = list.get(p.sel.min(last)).cloned();
         let mut leave = false;
         if let Some((field, ed)) = &mut p.input {
-            match key.code {
-                KeyCode::Esc => p.input = None,
-                KeyCode::Enter => {
+            match a {
+                "back" => p.input = None,
+                "line.submit" => {
                     let (field, value) = (*field, ed.text().trim().to_owned());
                     p.input = None;
                     if let Some((v, _)) = &cur {
@@ -113,12 +112,11 @@ impl App {
                         })?;
                     }
                 }
-                _ => edit_key(ed, key),
+                _ => return Ok(false),
             }
         } else {
-            match key.code {
-                KeyCode::Char('q') => return Ok(false),
-                KeyCode::Esc => match p.album.take() {
+            match a {
+                "back" => match p.album.take() {
                     Some((h, _)) => {
                         let albums = rows(self, &Photos::new()).unwrap_or_default();
                         p.sel = albums
@@ -128,22 +126,17 @@ impl App {
                     }
                     None => leave = true,
                 },
-                KeyCode::Char('j') | KeyCode::Down => p.sel = (p.sel + 1).min(last),
-                KeyCode::Char('k') | KeyCode::Up => p.sel = p.sel.saturating_sub(1),
-                KeyCode::Char('g') | KeyCode::Home => p.sel = 0,
-                KeyCode::Char('G') | KeyCode::End => p.sel = last,
-                KeyCode::Char('s') => self.sync_now(),
-                KeyCode::Enter | KeyCode::Char('l') if p.album.is_none() => {
+                "open" if p.album.is_none() => {
                     if let Some((v, _)) = cur {
                         p.album = Some((s(&v, "folder").to_owned(), s(&v, "album").to_owned()));
                         p.sel = 0;
                     }
                 }
-                KeyCode::Char('t') | KeyCode::Char('D') if p.album.is_some() => {
+                "photo.title" | "photo.desc" if p.album.is_some() => {
                     if let Some((v, note)) = &cur
                         && *note != "deleting"
                     {
-                        let field = if key.code == KeyCode::Char('t') {
+                        let field = if a == "photo.title" {
                             "title"
                         } else {
                             "description"
@@ -151,14 +144,15 @@ impl App {
                         p.input = Some((field, editor::Editor::single_line(s(v, field))));
                     }
                 }
-                KeyCode::Char('d') if p.album.is_some() => {
+                "item.delete" if p.album.is_some() => {
                     if let Some((v, note)) = &cur
                         && *note != "deleting"
                     {
                         self.popup = Some(delete_confirm(v));
                     }
                 }
-                _ => {}
+                _ if super::sel_act(&mut p.sel, last, a) => {}
+                _ => return Ok(false),
             }
         }
         if leave {

@@ -4,6 +4,8 @@ mod flush;
 mod transport;
 
 pub use flush::{FlushReport, UNKNOWN_DELAY, flush_outbox};
+
+use solidified_store::{DRAFT_TYPES, DraftRow};
 pub use transport::{POLL_IDLE, POLL_WATCHED, PollingTransport, Transport, store_notifications};
 
 use solidified_api::{ApiError, AuthProvider, Client, Item, Order};
@@ -240,6 +242,7 @@ pub async fn sync_account<A: AuthProvider>(
 ) -> Result<(FlushReport, PullReport), SyncError> {
     let flushed = flush_outbox(client, store, acct, now).await?;
     let mut pulled = pull_network(client, store, acct).await?;
+    pulled.changed += pull_drafts(client, store, acct).await?;
     for r in [
         pull_direct(client, store, acct).await?,
         pull_channel(client, store, acct).await?,
@@ -267,6 +270,53 @@ pub async fn sync_account<A: AuthProvider>(
         pull_nav(client, store, acct).await?;
     }
     Ok((flushed, pulled))
+}
+
+/// Reconciles local drafts with the hub's (the web's drafts, `/spa/drafts`).
+/// A hub without the route (older theme) has none. Returns rows changed.
+pub async fn pull_drafts<A: AuthProvider>(
+    client: &Client<A>,
+    store: &mut Store,
+    acct: &Account,
+) -> Result<usize, SyncError> {
+    let list = match client.drafts(DRAFT_TYPES).await {
+        Ok(l) => l,
+        Err(ApiError::Rejected { status: 404, .. }) => return Ok(0),
+        Err(e) => return Err(e.into()),
+    };
+    let rows: Vec<DraftRow> = list
+        .into_iter()
+        .map(|d| DraftRow {
+            mid: d.server_mid,
+            scope: d.scope,
+            updated: d.updated,
+            title: d.title,
+            body: d.body,
+            // The draft's summary, slug and categories ride in `extra`
+            // locally (`Client::draft_save` lifts them out again).
+            extra: {
+                let mut x = d.extra;
+                for (k, v) in [
+                    ("summary", d.summary),
+                    ("slug", d.slug),
+                    ("category", d.category),
+                ] {
+                    if !v.is_empty() {
+                        if !x.is_object() {
+                            x = serde_json::json!({});
+                        }
+                        x[k] = v.into();
+                    }
+                }
+                if x.is_null() {
+                    String::new()
+                } else {
+                    x.to_string()
+                }
+            },
+        })
+        .collect();
+    Ok(store.merge_drafts(acct, &rows)?)
 }
 
 /// How old the cached connection list may get before a sync refreshes it (SYNC-DESIGN A1).
@@ -390,6 +440,12 @@ pub fn widget_doc_path(name: &str, nick: &str) -> Option<String> {
         "delivery" => "/spa/delivery".into(),
         "tasks" => "/spa/tasks".into(),
         "account" => "/spa/settings/account".into(),
+        // The settings and admin pages' sections (`Handlers/Settings.php`,
+        // `Handlers/Admin.php` get).
+        "set_notifications" | "set_features" => format!("/spa/settings/{}", &name[4..]),
+        "adm_summary" | "adm_inspect-queue" | "adm_queueworker" => {
+            format!("/spa/admin/{}", &name[4..])
+        }
         // core's datetime_convert takes relative times (`Handlers/Cal.php`).
         "events" => format!("/spa/cal/{nick}?start=now&end=%2B30%20days"),
         "activity" => format!("/spa/profile/{nick}/activity"),
@@ -425,6 +481,8 @@ pub fn widget_doc_path(name: &str, nick: &str) -> Option<String> {
         // The wiki page (`Handlers/Wiki.php` get): the wikis, one wiki's
         // pages (`wiki:<url name>`) and one page (`wikipage:<wiki>/<page>`).
         "wikis" => format!("/spa/wiki/{nick}"),
+        // The bookmarks page (`Handlers/Bookmarks.php` getAllBookmarks): `{menus}`.
+        "bookmarks" => "/spa/bookmarks".into(),
         // The photos page (`Handlers/Photos.php`): albums, one album's photos.
         "photos" => format!("/spa/photos/{nick}/albums"),
         a if a.starts_with("album:") => {
@@ -434,8 +492,17 @@ pub fn widget_doc_path(name: &str, nick: &str) -> Option<String> {
         // The public stream: pulled into stream "pubstream" (`pull_widget_doc`),
         // the doc only marks when.
         "pubstream" => "/spa/pubstream".into(),
+        // The network stream through the filter widget's params (`net?<query>`,
+        // pulled into stream "filtered" by `pull_widget_doc`) and the
+        // widget's lists: folders, recent languages, privacy groups.
+        q if q.starts_with("net?") => format!("/spa/network?{}", &q[4..]),
+        "folders" => "/spa/folders".into(),
+        "stream_langs" => "/spa/network/langs".into(),
+        "privacy_groups" => "/spa/privacy-groups".into(),
         // Who a new DM can go to (core's `Module/Acl.php`; `pull_widget_doc`).
         "dm_recipients" => "/acl?type=m&count=500".into(),
+        // Who a post's audience can name: groups and connections.
+        "acl" => "/acl?count=500".into(),
         // The directory (`Handlers/Directory.php`): first page, suggestions,
         // or a search (`dir:<text>`).
         "directory" => "/spa/directory".into(),
@@ -471,7 +538,7 @@ fn url_name(s: &str) -> Option<&str> {
 }
 
 /// Percent-encodes a query value (RFC 3986 unreserved characters kept).
-fn enc(s: &str) -> String {
+pub fn enc(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
@@ -597,14 +664,53 @@ pub async fn pull_widget_doc<A: AuthProvider>(
         store.put_doc(acct, "w:pubstream", "{}")?;
         return Ok(());
     }
+    if let Some(query) = name.strip_prefix("net?") {
+        pull_filtered(client, store, acct, query).await?;
+        // One filtered stream at a time: older answers no longer describe it.
+        store.forget_docs(acct, "w:net?")?;
+        store.put_doc(acct, &format!("w:{name}"), "{}")?;
+        return Ok(());
+    }
     let data = if matches!(name, "articles" | "cards") {
         collection_pages(client, &path).await?
     } else if name == "dm_recipients" {
         client.dm_recipients().await?
+    } else if name == "acl" {
+        client.acl_entries().await?
     } else {
         client.get_data(&path).await?
     };
     store.put_doc(acct, &format!("w:{name}"), &data.to_string())?;
+    Ok(())
+}
+
+/// Pages of a filtered stream kept (20 entries each).
+const FILTERED_PAGES: u32 = 3;
+
+/// The network stream through the web's filter params, into stream
+/// `"filtered"`: exactly what the hub listed (no thread pulls; opening a post
+/// fetches its comments).
+async fn pull_filtered<A: AuthProvider>(
+    client: &Client<A>,
+    store: &mut Store,
+    acct: &Account,
+    query: &str,
+) -> Result<(), SyncError> {
+    let mut listed = Vec::new();
+    let mut start = 0;
+    for _ in 0..FILTERED_PAGES {
+        let page = client
+            .network_filtered(start, Order::Commented, query)
+            .await?;
+        let rows: Vec<ItemRow> = page.items.iter().map(item_row).collect();
+        store.upsert_stream_changed(acct, "filtered", &rows)?;
+        listed.extend(page.items.iter().map(|i| i.uuid.clone()));
+        if !page.meta.has_more || page.items.is_empty() {
+            break;
+        }
+        start = page.meta.offset + page.meta.root_count;
+    }
+    store.prune_stream(acct, "filtered", &listed, None)?;
     Ok(())
 }
 

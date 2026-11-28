@@ -172,6 +172,9 @@ fn push_text(children: &mut Vec<Node>, s: String) {
 
 /// `name`, `name=value`, `name="v a l"`, `name key='v' key2="w"`.
 fn parse_open(inner: &str) -> Option<Tag> {
+    // Hubzilla stores tag arguments HTML-escaped (`alt=&quot;x&quot;`, `&amp;` in URLs).
+    let decoded = crate::layout::decode_entities(inner);
+    let inner = decoded.as_str();
     let end = inner.find(['=', ' ']).unwrap_or(inner.len());
     let name = inner[..end].to_ascii_lowercase();
     if !valid_name(&name) {
@@ -297,6 +300,10 @@ mod tests {
         assert_eq!(share.attr("author"), Some("A B"));
         assert_eq!(share.attr("profile"), Some("p"));
         assert_eq!(share.attr("link"), Some("l"));
+        let Node::Tag(img) = &parse("[zmg width='4' alt=&quot;a b&quot;]u[/zmg]")[0] else {
+            panic!()
+        };
+        assert_eq!(img.attr("alt"), Some("a b"));
         // Unclosed raw tag swallows the rest rather than parsing it.
         assert_eq!(
             parse("[code]x [b]y"),

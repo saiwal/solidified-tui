@@ -5,7 +5,7 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.89" # std::fs::File::try_lock (daemon single-instance lock)
+rust-version = "1.96" # matrix-sdk 0.20 (Messenger's Matrix tab)
 
 [workspace.dependencies]
 solidified-api = { path = "crates/solidified-api" }
@@ -18,7 +18,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 thiserror = "2.0.21"
 tokio = { version = "1.53.1", features = ["rt", "macros"] }
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.41.1", features = ["bundled"] }
 wiremock = "0.6.5"
 
 [workspace.lints.rust]

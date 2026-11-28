@@ -6,7 +6,7 @@
 use serde_json::Value;
 
 /// The views the TUI has.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Module {
     Network,
     Direct,
@@ -27,7 +27,11 @@ pub enum Module {
     Pubstream,
     Directory,
     Photos,
+    Bookmarks,
     Jellyfin,
+    /// Sections only (`tui/sheet.rs`), like Admin.
+    Settings,
+    Admin,
 }
 
 impl Module {
@@ -51,7 +55,10 @@ impl Module {
             Module::Pubstream => "Public stream",
             Module::Directory => "Directory",
             Module::Photos => "Photos",
+            Module::Bookmarks => "Bookmarks",
             Module::Jellyfin => "Jellyfin",
+            Module::Settings => "Settings",
+            Module::Admin => "Admin",
         }
     }
 
@@ -78,7 +85,10 @@ impl Module {
             // The web's /directory pages, like Connections.
             Module::Directory => "directory",
             Module::Photos => "photos",
+            Module::Bookmarks => "bookmarks",
             Module::Jellyfin => "jellyfin",
+            Module::Settings => "settings",
+            Module::Admin => "admin",
         }
     }
 
@@ -103,11 +113,136 @@ impl Module {
             "pubstream" => Module::Pubstream,
             "directory" => Module::Directory,
             "photos" => Module::Photos,
+            "bookmarks" => Module::Bookmarks,
             "jellyfin" => Module::Jellyfin,
+            "settings" => Module::Settings,
+            "admin" => Module::Admin,
             "cdav" if path.trim_start_matches('/').starts_with("cdav/calendar") => Module::Calendar,
             _ => return None,
         })
     }
+}
+
+/// One section of a module with sub-pages (the web's `SubPageItem`,
+/// `shared/views/SubPageLayout.tsx`): `key` is its path under the module's
+/// base (`/directory/<key>`). Whether the terminal has a view for it is the
+/// TUI's call (`App::section_open`); the rest open on the web.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Section {
+    pub key: &'static str,
+    pub label: &'static str,
+    /// The hub app that must be installed (`requiresApp`, matched as a
+    /// substring of the installed app URLs like `isAppInstalled`).
+    pub requires_app: Option<&'static str>,
+    pub divider_after: bool,
+}
+
+const fn sec(
+    key: &'static str,
+    label: &'static str,
+    requires_app: Option<&'static str>,
+) -> Section {
+    Section {
+        key,
+        label,
+        requires_app,
+        divider_after: false,
+    }
+}
+
+/// `modules/directory/index.ts` CONNECTIONS_ITEMS (owner's view).
+const DIRECTORY_SECTIONS: [Section; 9] = [
+    sec("connections", "Connections", Some("/connections")),
+    sec("contact-roles", "Contact roles", Some("/permcats")),
+    sec("privacy-groups", "Privacy groups", Some("/group")),
+    sec("guest-access", "Guest access", Some("/tokens")),
+    Section {
+        divider_after: true,
+        ..sec("sources", "Channel sources", Some("/sources"))
+    },
+    sec("people", "People & Groups", None),
+    sec("suggest", "Suggestions", Some("/suggest")),
+    sec("invite", "Invite", Some("/invite")),
+    sec("hubs", "Hubs", None),
+];
+
+/// `modules/settings/index.ts` SETTINGS_ITEMS, after the terminal's own
+/// section (local config, not on the web).
+const SETTINGS_SECTIONS: [Section; 13] = [
+    Section {
+        divider_after: true,
+        ..sec("terminal", "Terminal", None)
+    },
+    sec("profile", "Profile", None),
+    sec("account", "Account", None),
+    sec("channel", "Channel", None),
+    sec("privacy", "Privacy", None),
+    sec("locations", "Locations", None),
+    sec("notifications", "Notifications", None),
+    sec("display", "Display", None),
+    sec("integrations", "Apps & integrations", None),
+    sec("features", "Features", None),
+    sec("blocked", "Blocked", Some("/superblock")),
+    sec("portability", "Export & import", None),
+    sec("danger", "Danger zone", None),
+];
+
+/// `modules/admin/index.ts` ADMIN_ITEMS.
+const ADMIN_SECTIONS: [Section; 14] = [
+    sec("summary", "Summary", None),
+    sec("site", "Site", None),
+    sec("accounts", "Accounts", None),
+    sec("service-classes", "Service classes", None),
+    sec("channels", "Channels", None),
+    sec("security", "Security", None),
+    sec("features", "Features", None),
+    sec("addons", "Addons", None),
+    sec("themes", "Themes", None),
+    sec("inspect-queue", "Inspect queue", None),
+    sec("queueworker", "Queueworker", None),
+    sec("profile-fields", "Profile fields", None),
+    sec("db-updates", "DB updates", None),
+    sec("logs", "Logs", None),
+];
+
+impl Module {
+    /// The module's sections and the web base path they sit under (empty
+    /// for modules without sub-pages). Connections is a section of the
+    /// directory on the web, so it shares the directory's list.
+    pub fn sections(self) -> (&'static str, &'static [Section]) {
+        match self {
+            Module::Connections | Module::Directory => ("/directory", &DIRECTORY_SECTIONS),
+            Module::Settings => ("/settings", &SETTINGS_SECTIONS),
+            Module::Admin => ("/admin", &ADMIN_SECTIONS),
+            _ => ("", &[]),
+        }
+    }
+}
+
+/// The sections shown: those whose app is installed. `installed` empty
+/// (nav not synced yet) shows them all.
+pub fn visible_sections(m: Module, installed: &[String]) -> Vec<Section> {
+    m.sections()
+        .1
+        .iter()
+        .filter(|s| match s.requires_app {
+            Some(slug) if !installed.is_empty() => installed.iter().any(|u| u.contains(slug)),
+            _ => true,
+        })
+        .copied()
+        .collect()
+}
+
+/// The installed app URLs from the cached `/spa/nav` document.
+pub fn installed_apps(doc: Option<&Value>) -> Vec<String> {
+    doc.and_then(|d| d["installed_apps"].as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,7 +307,8 @@ const TITLES: [&str; 4] = ["Social", "Productivity", "Entertainment", "System"];
 /// TUI views always listed, even when the hub nav has no app for them
 /// (Messenger, Notifications and Notepad are SPA-only modules on the web too:
 /// `useNav.ts` lists those with `hidden: false` for the owner).
-const ALWAYS: [(Module, &str); 7] = [
+const ALWAYS: [(Module, &str); 8] = [
+    (Module::Settings, "/settings"),
     (Module::Network, "/network"),
     (Module::Notepad, "/notepad"),
     (Module::Channel, "/channel"),
@@ -261,7 +397,11 @@ pub fn build(doc: Option<&Value>, hub: &str, overrides: &[String]) -> Vec<Group>
         .into_iter()
         .filter(|(_, id, _)| overrides.iter().any(|o| o == id))
         .map(|(m, _, p)| (m, p));
-    for (m, path) in ALWAYS.into_iter().chain(on) {
+    // The web's admin navItem (`modules/admin/index.ts`, context admin).
+    let admin = doc
+        .is_some_and(|d| d["viewer"]["is_admin"] == true)
+        .then_some((Module::Admin, "/admin"));
+    for (m, path) in ALWAYS.into_iter().chain(on).chain(admin) {
         let listed = |e: &Entry| e.target == Target::Module(m);
         if !favorites.iter().any(listed) && !groups.iter().flatten().any(listed) {
             groups[category(path)].push(entry(m.label(), path, ""));
@@ -316,7 +456,7 @@ mod tests {
         assert_eq!(nav[1].entries[0].target, Target::Module(Module::Channel));
         let files = nav[2].entries.iter().find(|e| e.label == "Files").unwrap();
         assert_eq!(files.target, Target::Module(Module::Files));
-        assert_eq!(labels(&nav[3]), ["Help", "Outbox"]);
+        assert_eq!(labels(&nav[3]), ["Help", "Outbox", "Settings"]);
         assert_eq!(nav[3].entries[1].target, Target::Module(Module::Outbox));
     }
 
@@ -334,6 +474,36 @@ mod tests {
         assert!(nav.iter().any(|g| g.title == "Entertainment"));
         assert_eq!(frontend_overrides(&serde_json::json!(["x"])), ["x"]);
         assert!(frontend_overrides(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn sections_follow_installed_apps() {
+        let raw = include_str!("../../../../fixtures/api/nav.json");
+        let doc: Value = serde_json::from_str(raw).unwrap();
+        let installed = installed_apps(Some(&doc["data"]));
+        let keys = |m| -> Vec<_> {
+            visible_sections(m, &installed)
+                .iter()
+                .map(|s| s.key)
+                .collect()
+        };
+        let dir = keys(Module::Connections);
+        assert!(dir.contains(&"connections") && dir.contains(&"people") && dir.contains(&"hubs"));
+        assert_eq!(dir, keys(Module::Directory));
+        // Not synced: everything.
+        assert_eq!(visible_sections(Module::Directory, &[]).len(), 9);
+        assert_eq!(keys(Module::Settings)[0], "terminal");
+        assert!(keys(Module::Network).is_empty());
+        // Admin only for admins.
+        let has_admin = |nav: &[Group]| {
+            nav.iter()
+                .flat_map(|g| &g.entries)
+                .any(|e| e.target == Target::Module(Module::Admin))
+        };
+        assert!(!has_admin(&build(Some(&doc["data"]), "https://h", &[])));
+        let mut admin = doc["data"].clone();
+        admin["viewer"]["is_admin"] = Value::Bool(true);
+        assert!(has_admin(&build(Some(&admin), "https://h", &[])));
     }
 
     #[test]

@@ -1,10 +1,15 @@
+// matrix-sdk's sync futures nest deeper than the default 128 (mxworker.rs).
+#![recursion_limit = "256"]
+
 mod config;
 mod daemon;
 mod files;
 mod ipc;
+mod matrix;
 mod media;
 #[cfg(all(unix, not(target_os = "macos")))]
 mod mpris;
+mod mxworker;
 mod notify;
 mod player;
 mod secrets;
@@ -70,11 +75,60 @@ enum Cmd {
     },
     /// List the colour themes for `[ui] theme` in config.toml
     Themes,
+    /// Print every key binding (keybinds.toml merged over the defaults)
+    Keys {
+        /// Only check keybinds.toml; exit 1 on a problem
+        #[arg(long)]
+        check: bool,
+    },
     /// Jellyfin: `jf login [server]`, `jf logout`
     Jf {
         #[command(subcommand)]
         action: JfCmd,
     },
+    /// Matrix (Messenger's Matrix tab): `mx login @you:server`, `mx recover`, `mx logout`
+    Mx {
+        #[command(subcommand)]
+        action: MxCmd,
+    },
+    /// The daemon's Matrix process (started by the daemon, not by hand)
+    #[command(hide = true)]
+    MatrixWorker {
+        /// Desktop alerts only for events after this (Unix ms)
+        #[arg(long, default_value_t = 0)]
+        since: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum MxCmd {
+    /// Sign in as a new device of this data dir; the token and the key of the
+    /// local E2EE store go to the OS keyring (the password is not stored).
+    Login {
+        /// Your Matrix ID, e.g. @alice:matrix.org
+        user: Option<String>,
+        /// Homeserver URL, when the ID's server has no .well-known
+        #[arg(long)]
+        homeserver: Option<String>,
+        /// Read the password from the first line of stdin instead of prompting
+        #[arg(long)]
+        password_stdin: bool,
+        /// Sign in through the browser (single sign-on) even if the server
+        /// also takes passwords; used anyway when it offers only SSO
+        #[arg(long)]
+        sso: bool,
+    },
+    /// Verify this device and unlock older encrypted messages with your
+    /// recovery key or passphrase (Element: Settings → Encryption)
+    Recover {
+        /// Read the key from the first line of stdin instead of prompting
+        #[arg(long)]
+        key_stdin: bool,
+    },
+    /// Verify this device by comparing emoji with another of your devices
+    Verify,
+    /// Sign out: ends the device on the server and deletes its keys here
+    Logout,
 }
 
 #[derive(Subcommand)]
@@ -147,6 +201,7 @@ fn main() -> Result<()> {
         } => post(text, title, account.as_deref()),
         Cmd::Daemon => daemon::run(&ensure_data_dir()?),
         Cmd::Status => status(),
+        Cmd::Keys { check } => tui::keys(check),
         Cmd::Files { action: None } => {
             let cfg = config::load(config::path().as_deref())?;
             let store = open_store()?;
@@ -170,6 +225,8 @@ fn main() -> Result<()> {
         Cmd::Jf {
             action: JfCmd::Logout,
         } => jf_logout(),
+        Cmd::Mx { action } => mx(action),
+        Cmd::MatrixWorker { since } => mxworker::run(&ensure_data_dir()?, since),
     }
 }
 
@@ -242,6 +299,69 @@ fn jf_logout() -> Result<()> {
     let _ = ipc::call(&ipc::socket_path(&ensure_data_dir()?), "jf_reload");
     println!("Signed out of Jellyfin.");
     Ok(())
+}
+
+fn mx(action: MxCmd) -> Result<()> {
+    let dir = ensure_data_dir()?;
+    let socket = ipc::socket_path(&dir);
+    // The daemon's worker holds the SDK store: let it go first.
+    let _ = ipc::call(&socket, "mx_reload");
+    let r = match action {
+        MxCmd::Login {
+            user,
+            homeserver,
+            password_stdin,
+            sso,
+        } => {
+            let user = match user {
+                Some(u) => u,
+                None => prompt("Matrix ID (@you:server)")?,
+            };
+            if !user.starts_with('@') || !user.contains(':') {
+                bail!("a Matrix ID looks like @you:matrix.org");
+            }
+            mxworker::login(&dir, &user, homeserver.as_deref(), sso, || {
+                read_password(password_stdin)
+            })
+            .map(|id| {
+                println!("Signed in to Matrix as {id}.");
+                println!(
+                    "Encrypted rooms: run `solidified-tui mx recover` with your recovery key to read older messages."
+                );
+            })
+        }
+        MxCmd::Recover { key_stdin } => {
+            let key = if key_stdin || !std::io::stdin().is_terminal() {
+                read_password(true)?
+            } else {
+                rpassword::prompt_password("Recovery key or passphrase: ")?
+            };
+            mxworker::recover(&dir, key.trim()).map(|()| {
+                println!("This device is verified; older encrypted messages will decrypt.")
+            })
+        }
+        MxCmd::Verify => mxworker::verify(&dir, |emoji| {
+            println!("\n  {emoji}\n");
+            print!("Does your other device show the same emoji, in this order? [y/N] ");
+            let _ = std::io::stdout().flush();
+            let mut a = String::new();
+            let _ = std::io::stdin().lock().read_line(&mut a);
+            a.trim().eq_ignore_ascii_case("y")
+        })
+        .map(|()| println!("This device is verified.")),
+        MxCmd::Logout => mxworker::logout(&dir).map(|was| {
+            println!(
+                "{}",
+                if was {
+                    "Signed out of Matrix."
+                } else {
+                    "Not signed in to Matrix."
+                }
+            )
+        }),
+    };
+    let _ = ipc::call(&socket, "mx_reload");
+    r
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -509,7 +629,14 @@ fn post(text: Option<String>, title: String, account: Option<&str>) -> Result<()
     let dir = ensure_data_dir()?;
     let mut store = open_store()?;
     let acct = find_account(&store, account)?;
-    let id = store.enqueue(&acct, &Action::Post { title, body })?;
+    let id = store.enqueue(
+        &acct,
+        &Action::Post {
+            title,
+            body,
+            opts: String::new(),
+        },
+    )?;
 
     let Some(_lock) = try_lock(&dir)? else {
         let _ = ipc::call(&ipc::socket_path(&dir), "flush");

@@ -7,7 +7,6 @@
 
 use anyhow::Result;
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -18,7 +17,7 @@ use solidified_render::{Options, render};
 use solidified_store::{Action, OutboxKind};
 
 use super::windows::{MenuAct, Popup};
-use super::{App, Mode, edit_key, editor};
+use super::{App, Mode, editor};
 
 const SLOT: &str = "wiki:";
 
@@ -217,20 +216,21 @@ impl App {
         if let Some(a) = self.acct().cloned()
             && self.store.draft(&a, &slot)?.is_none_or(|d| d.is_empty())
         {
-            self.store.save_draft(&a, &slot, text)?;
+            self.store.seed_draft(&a, &slot, text)?;
         }
         self.compose(Some((slot, String::new())))
     }
 
     /// Keys of the wiki page.
-    pub(super) fn wiki_key(&mut self, key: KeyEvent) -> Result<bool> {
+    pub(super) fn wiki_act(&mut self, a: &str) -> Result<bool> {
         let Mode::Wiki(v) = &self.mode else {
-            return Ok(true);
+            return Ok(false);
         };
         let mut v = v.clone();
-        let exit = self.wiki_key_in(&mut v, key)?;
+        let exit = self.wiki_act_in(&mut v, a)?;
         match exit {
             Some(Leave) => self.mode = Mode::Feed,
+            Some(Pass) => return Ok(false),
             _ => {
                 if let Mode::Wiki(m) = &mut self.mode {
                     *m = v;
@@ -241,14 +241,14 @@ impl App {
                 }
             }
         }
-        Ok(!matches!(exit, Some(Quit)))
+        Ok(true)
     }
 
-    fn wiki_key_in(&mut self, v: &mut Wiki, key: KeyEvent) -> Result<Option<Exit>> {
+    fn wiki_act_in(&mut self, v: &mut Wiki, a: &str) -> Result<Option<Exit>> {
         if let Some(ed) = &mut v.input {
-            match key.code {
-                KeyCode::Esc => v.input = None,
-                KeyCode::Enter => {
+            match a {
+                "back" => v.input = None,
+                "line.submit" => {
                     let name = ed.text().trim().to_owned();
                     v.input = None;
                     if name.is_empty() {
@@ -267,7 +267,7 @@ impl App {
                         }
                     }
                 }
-                _ => edit_key(ed, key),
+                _ => return Ok(Some(Pass)),
             }
             return Ok(None);
         }
@@ -278,23 +278,17 @@ impl App {
         let last = rows.len().saturating_sub(1);
         let cur = rows.get(v.sel.min(last)).cloned();
         let sel = v.sel;
-        match key.code {
-            KeyCode::Char('q') => return Ok(Some(Quit)),
-            KeyCode::Esc => match v.wiki.take() {
+        match a {
+            "back" => match v.wiki.take() {
                 Some(w) => v.sel = wikis(self).iter().position(|x| x.url == w).unwrap_or(0),
                 None => return Ok(Some(Leave)),
             },
-            KeyCode::Char('j') | KeyCode::Down => v.sel = (sel + 1).min(last),
-            KeyCode::Char('k') | KeyCode::Up => v.sel = sel.saturating_sub(1),
-            KeyCode::Char('g') | KeyCode::Home => v.sel = 0,
-            KeyCode::Char('G') | KeyCode::End => v.sel = last,
-            KeyCode::Char('J') | KeyCode::PageDown => v.scroll = v.scroll.saturating_add(10),
-            KeyCode::Char('K') | KeyCode::PageUp => v.scroll = v.scroll.saturating_sub(10),
-            KeyCode::Char('n') | KeyCode::Char('c') => {
+            "scroll.down" => v.scroll = v.scroll.saturating_add(10),
+            "scroll.up" => v.scroll = v.scroll.saturating_sub(10),
+            "item.new" => {
                 v.input = Some(editor::Editor::single_line(""));
             }
-            KeyCode::Char('s') => self.sync_now(),
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right if v.wiki.is_none() => match cur {
+            "open" | "item.edit" if v.wiki.is_none() => match cur {
                 Some(w) if w.note.is_empty() => {
                     v.wiki = Some(w.url);
                     v.sel = 0;
@@ -304,7 +298,7 @@ impl App {
                 }
                 None => {}
             },
-            KeyCode::Enter | KeyCode::Char('e') => {
+            "open" | "item.edit" => {
                 if let (Some(w), Some(p)) = (v.wiki.clone(), cur) {
                     match page_text(self, &w, &p.url) {
                         _ if p.note == "deleting" => {}
@@ -313,7 +307,7 @@ impl App {
                     }
                 }
             }
-            KeyCode::Char('d') => {
+            "item.delete" => {
                 if let (Some(w), Some(p)) = (v.wiki.clone(), cur) {
                     match p.note {
                         _ if p.url == "Home" => {
@@ -328,7 +322,8 @@ impl App {
                     }
                 }
             }
-            _ => {}
+            _ if super::sel_act(&mut v.sel, last, a) => {}
+            _ => return Ok(Some(Pass)),
         }
         if v.sel != sel {
             v.scroll = 0;
@@ -339,10 +334,11 @@ impl App {
 
 /// How a key leaves the wiki page.
 enum Exit {
-    Quit,
     Leave,
+    /// Not an action of this page.
+    Pass,
 }
-use Exit::{Leave, Quit};
+use Exit::{Leave, Pass};
 
 /// "Delete this page?" (the web asks too).
 fn delete_confirm(wiki: &str, p: &Entry) -> Popup {

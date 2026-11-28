@@ -1,0 +1,45 @@
+{
+    "data": [
+        {
+            "serverMid": "https://hz-ddev.ddev.site/item/fd044af2-7399-4f54-9936-3b3912b06650",
+            "scope": "post:new",
+            "slug": "",
+            "category": "",
+            "extra": null,
+            "created": 1795797281000,
+            "updated": 1795797281000,
+            "preview": "Started on the web",
+            "body": "Started on the [b]web[/b]",
+            "title": "Half a thought",
+            "summary": "",
+            "mimetype": "text/bbcode"
+        },
+        {
+            "serverMid": "https://hz-ddev.ddev.site/item/002d1c6b-f68a-4b0a-ad3a-3890d4bab8e3",
+            "scope": "dm:new",
+            "slug": "",
+            "category": "",
+            "extra": {
+                "to": [
+                    {
+                        "type": "c",
+                        "name": "utsuktafriend",
+                        "nick": "utsuktafriend",
+                        "id": "19FzSVk7xBeC8iLV9xb3q6WtuIl2skiCKzcU-934RC7x8mK0HEsatuL4sQUWix599P3znYpoLao4gFZPsjxnbQ",
+                        "xid": "19FzSVk7xBeC8iLV9xb3q6WtuIl2skiCKzcU-934RC7x8mK0HEsatuL4sQUWix599P3znYpoLao4gFZPsjxnbQ",
+                        "link": "https://hz-ddev.ddev.site/channel/utsuktafriend"
+                    }
+                ],
+                "bcc": [],
+                "publishAt": ""
+            },
+            "created": 1795797281000,
+            "updated": 1795797281000,
+            "preview": "hello friend",
+            "body": "hello friend",
+            "title": "",
+            "summary": "",
+            "mimetype": "text/bbcode"
+        }
+    ]
+}

@@ -5,7 +5,6 @@
 
 use anyhow::Result;
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -57,6 +56,14 @@ impl Note {
 
 /// Cached notes overlaid with queued changes (new ones first), limited to the
 /// search / tag / notebook picked in a widget.
+/// One cached note, by uuid.
+pub fn note_json(app: &App, uuid: &str) -> Option<Value> {
+    let a = app.acct()?;
+    let (v, _) = app.store.doc(a, "w:notes").ok().flatten()?;
+    let doc: Value = serde_json::from_str(&v).ok()?;
+    doc.as_array()?.iter().find(|n| n["uuid"] == uuid).cloned()
+}
+
 pub fn notes(app: &App) -> Vec<Note> {
     let Some(a) = app.acct() else {
         return Vec::new();
@@ -115,7 +122,7 @@ impl App {
         if let (Some(n), Some(a)) = (n, self.acct().cloned())
             && self.store.draft(&a, &slot)?.is_none_or(|d| d.is_empty())
         {
-            self.store.save_draft(&a, &slot, n.body())?;
+            self.store.seed_draft(&a, &slot, n.body())?;
         }
         self.compose(Some((slot, String::new())))
     }
@@ -125,42 +132,37 @@ impl App {
     }
 
     /// Keys of the notepad page.
-    pub(super) fn notepad_key(&mut self, key: KeyEvent) -> Result<bool> {
+    pub(super) fn notepad_act(&mut self, a: &str) -> Result<bool> {
         let Mode::Notepad { sel } = self.mode else {
-            return Ok(true);
+            return Ok(false);
         };
         let all = notes(self);
         let cur = all.get(sel.min(all.len().saturating_sub(1))).cloned();
         let mut sel = sel;
-        match key.code {
-            KeyCode::Char('q') => return Ok(false),
-            KeyCode::Esc if self.search.is_some() => {
+        match a {
+            "back" if self.search.is_some() => {
                 self.search = None;
                 sel = 0;
             }
-            KeyCode::Esc => {
+            "back" => {
                 self.mode = Mode::Feed;
                 return Ok(true);
             }
-            KeyCode::Char('j') | KeyCode::Down => sel = (sel + 1).min(all.len().saturating_sub(1)),
-            KeyCode::Char('k') | KeyCode::Up => sel = sel.saturating_sub(1),
-            KeyCode::Char('g') | KeyCode::Home => sel = 0,
-            KeyCode::Char('G') | KeyCode::End => sel = all.len().saturating_sub(1),
-            KeyCode::Char('n') | KeyCode::Char('c') => self.compose_note(None)?,
-            KeyCode::Enter | KeyCode::Char('e') => match &cur {
+            "item.new" => self.compose_note(None)?,
+            "open" | "item.edit" => match &cur {
                 Some(n) if !n.uuid().is_empty() && n.note != "deleting" => {
                     self.compose_note(Some(n))?
                 }
                 Some(_) => self.notice = Some("Not sent yet: edit it once it's on the hub.".into()),
                 None => {}
             },
-            KeyCode::Char('d') => {
+            "item.delete" => {
                 if let Some(n) = cur.filter(|n| !n.uuid().is_empty() && n.note != "deleting") {
                     self.popup = Some(delete_confirm(&n));
                 }
             }
-            KeyCode::Char('s') => self.sync_now(),
-            _ => {}
+            _ if super::sel_act(&mut sel, all.len().saturating_sub(1), a) => {}
+            _ => return Ok(false),
         }
         if let Mode::Notepad { sel: s } = &mut self.mode {
             *s = sel;

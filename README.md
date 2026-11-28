@@ -55,24 +55,59 @@ Run `solidified-tui --help` or `<command> --help` for every option.
 
 ## Keys
 
+Every key runs a named action (`post.like`, `list.down`, `go.messenger`). What
+a key does depends on what has the focus: the focused window or widget first,
+then the page, then shared contexts (lists, posts, …), then the keys that work
+everywhere. `?` (or `F1`) shows every key that works where you are; the hint
+line and `Ctrl+K` show them too. `solidified-tui keys` prints the whole map.
+
+Everywhere, even while typing:
+
 | Key | Action |
 |---|---|
-| `j` / `k`, `g` / `G` | Move, first / last |
-| `Enter` | Open the post's thread |
-| `c` | New post |
-| `r` / `l` / `d` / `b` | Reply / like / dislike / repeat |
-| `.` | Post action menu |
-| `/` | Offline full-text search (`+` saves the search) |
-| `s` | Sync now |
-| `S` / `V` | Cycle feed sort / switch between cards and list |
-| `P` / `C` / `H` / `F` | Connections / chat / direct messages / file sync |
-| `o` | Outbox |
-| `E` | Edit the page's widget layout |
-| `Ctrl+K` | Command palette (apps and cached posts) |
-| `q` / `Esc` | Close / quit |
+| `Alt+1` … `Alt+9` | The nav's entries, in order |
+| `Alt+←` / `Alt+→` | Previous / next page |
+| `Tab` / `Shift+Tab`, `Alt+j` / `Alt+k` | Next / previous panel |
+| `Alt+h` / `Alt+l` | Panel to the left / right (nav, page, widgets) |
+| `Ctrl+K` | Command palette: apps, every action (bound or not), cached posts |
+| `F1` | Keys here · `F5` sync · `Ctrl+↑` restore a minimised window |
+| `Ctrl+Q` | Quit |
 
-Other pages, such as calendar, channel, notepad, articles, cards, wiki, webpages, photos, the
-public stream and the directory, open from the nav column.
+On any page (not while typing): `j`/`k`/`g`/`G`/PgUp/PgDn move, `Enter` opens,
+`Esc` or `q` goes back (never quits), `s` syncs, `c` writes a new post, `?` lists the keys.
+Posts: `r` reply, `l` like, `d` dislike, `b` repeat, `.` actions, `L` links,
+`1`-`9` open a link, `v` reveal, `J`/`K` scroll. Items (notes, events, pages):
+`n` new, `e` edit, `d` delete. Header switchers: `←`/`→`.
+
+In a text field, letters are text: only chords (Ctrl, Alt, F-keys) and the
+field's own keys (`Enter`, `Esc`, the composer's `Ctrl+S`) act. `Ctrl+W`,
+`Ctrl+U`, `Ctrl+K` and Ctrl+arrows always edit.
+
+The leader (`Space`) opens a which-key popup for everything else:
+
+| Keys | Action |
+|---|---|
+| `␣ g` + key | Go to a page: `n` network, `m` messenger, `M` Matrix, `i` notifications, `c` chat, `C` calendar, `w` channel, `p` connections, `d` directory, `s` public stream, `f` files, `o` outbox, `h` HQ, `t` notepad, `a` articles, `k` cards, `b` webpages, `W` wiki, `P` photos, `j` Jellyfin |
+| `␣ j` + key | Jellyfin player: `p` pause/resume, `n`/`N` next/previous, `l`/`h` seek, `+`/`-` volume, `s` stop, `f` favourite |
+| `␣ u` + key | UI: `t` theme, `v` cards/list, `s` sort, `e` edit the page's widget layout, `a` next account |
+| `␣ c` / `s` / `r` / `k` / `w` / `?` / `q` | New post / sync / reload / palette / restore a window / keys / quit |
+
+Rebind in `keybinds.toml` next to `config.toml` (re-read when it changes; a
+mistake falls back to the default and says so). One section per context, as
+`?` and `solidified-tui keys` name them; `solidified-tui keys --check` checks the file:
+
+```toml
+[leader]
+key = "space"            # or "ctrl+b", ","
+"g m" = "go.messenger"   # characters split by spaces; "+Label" names a group
+
+[global]
+"alt+m" = "go.messenger" # any action can be bound in any context
+
+[post]
+"f" = "post.like"
+"l" = "none"             # unbind a default
+```
 
 ## Configuration
 

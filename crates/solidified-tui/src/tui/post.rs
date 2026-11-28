@@ -100,6 +100,8 @@ fn pill(t: &Theme, name: &str) -> Style {
 pub struct Laid {
     pub lines: Vec<Line<'static>>,
     pub avatars: Vec<(usize, u16, String)>,
+    /// Line of an entry where its rendered body starts (`App::entry`).
+    pub body: usize,
 }
 
 impl Laid {
@@ -133,6 +135,22 @@ pub struct Opts {
 /// Width of the left margin before the content column at `level`.
 pub fn content_x(level: usize) -> u16 {
     GUTTER + LEVEL * level.min(MAX_LEVEL) as u16 + AVATAR_W + AFTER_AVATAR
+}
+
+/// The part of a wide panel that items sit in: at most the grid plus the
+/// measure (and a little air), centred, so a wide terminal doesn't leave the
+/// text hugging the left edge.
+pub fn column(area: ratatui::layout::Rect) -> ratatui::layout::Rect {
+    let max = content_x(0) + MEASURE + GUTTER;
+    if area.width <= max {
+        return area;
+    }
+    let x = area.x + (area.width - max) / 2;
+    ratatui::layout::Rect {
+        x,
+        width: max,
+        ..area
+    }
 }
 
 /// Body width at `level` in a panel `width` wide.
@@ -282,13 +300,16 @@ impl App {
         if !r.title.is_empty() {
             content.push(Line::from(Span::styled(r.title.clone(), t.body.heading)));
         }
+        let body_at = content.len();
         let max = o.max_lines.unwrap_or(usize::MAX);
         content.extend(rendered.lines.iter().take(max).cloned());
         if rendered.lines.len() > max {
             content.push(Line::from(Span::styled("… more", t.muted)));
         }
-        // The web's action bar: on a thread top every reaction shows (bare
-        // icon at zero) under a rule; on a comment only non-zero counts.
+        // The web's action bar: on a thread's hero every reaction shows (bare
+        // icon at zero) under a rule; on a feed card or a comment only
+        // non-zero counts, so a quiet post has no bar at all.
+        let hero = top && o.max_lines.is_none();
         let x = reactions(&r.raw_json);
         let mut bar: Vec<Span<'static>> = Vec::new();
         let mut act = |icon: &str, n: u32, me: bool, always: bool| {
@@ -300,27 +321,27 @@ impl App {
             }
             let mut s = icon.to_owned();
             if n > 0 {
-                s += &format!(" {n}");
+                s.push_str(&format!(" {n}"));
             }
             if me {
                 s += " (you)";
             }
             bar.push(Span::styled(s, if me { t.accent } else { t.muted }));
         };
-        act("👍", r.like_count, r.viewer_liked, top);
+        act("👍", r.like_count, r.viewer_liked, hero);
         if self.dislike {
-            act("👎", x.dislike_count, x.viewer_disliked, top);
+            act("👎", x.dislike_count, x.viewer_disliked, hero);
         }
         // Private posts can't be repeated (the web hides the button).
         act(
             "↻",
             x.announce_count,
             x.viewer_repeated,
-            top && !has("private"),
+            hero && !has("private"),
         );
         act("💬", r.comment_count, false, false);
         if !bar.is_empty() {
-            if top {
+            if hero {
                 content.push(Line::from(Span::styled("─".repeat(bw as usize), t.rule)));
             }
             content.push(Line::from(bar));
@@ -332,7 +353,10 @@ impl App {
         // Margin: gutter, guides, avatar.
         let (pic, cells) = self.avatar_cells(r);
         let guides = o.guides.min(MAX_LEVEL);
-        let mut laid = Laid::default();
+        let mut laid = Laid {
+            body: body_at,
+            ..Default::default()
+        };
         for (i, line) in content.into_iter().enumerate() {
             let mut spans = vec![Span::styled(if o.selected { "▌ " } else { "  " }, t.accent)];
             for _ in 0..guides {

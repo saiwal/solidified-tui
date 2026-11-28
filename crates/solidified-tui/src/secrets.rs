@@ -81,3 +81,33 @@ pub fn jellyfin_save(value: Option<&str>) -> Result<()> {
         },
     }
 }
+
+/// The Matrix session (`mxworker::Saved` as JSON: access token, device, store
+/// passphrase). Per data dir, since each data dir is its own Matrix device
+/// with its own crypto store. `None`: not signed in.
+fn matrix_entry(data_dir: &std::path::Path) -> Result<Entry> {
+    Entry::new(SERVICE, &format!("matrix/{}", data_dir.display()))
+        .context("cannot open the OS keyring")
+}
+
+pub fn matrix_load(data_dir: &std::path::Path) -> Result<Option<String>> {
+    match matrix_entry(data_dir)?.get_password() {
+        Ok(v) => Ok(Some(v)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e).context("cannot read the Matrix session from the OS keyring"),
+    }
+}
+
+/// Stores the Matrix session; `None` deletes it.
+pub fn matrix_save(data_dir: &std::path::Path, value: Option<&str>) -> Result<()> {
+    let e = matrix_entry(data_dir)?;
+    match value {
+        Some(v) => e
+            .set_password(v)
+            .context("cannot store the Matrix session in the OS keyring"),
+        None => match e.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e).context("cannot delete from the OS keyring"),
+        },
+    }
+}

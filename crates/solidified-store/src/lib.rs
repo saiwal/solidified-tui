@@ -4,6 +4,7 @@
 
 mod chat;
 mod connections;
+mod drafts;
 mod files;
 mod items;
 mod notifications;
@@ -16,6 +17,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 pub use chat::{ChatMessageRow, ChatRoomRow};
 pub use connections::ConnectionRow;
+pub use drafts::{DRAFT_TYPES, DraftPush, DraftRow, scope_of, slot_of};
 pub use files::{FileState, RootStatus};
 pub use items::{ItemRow, Sort};
 pub use notifications::{NotificationRow, notify_key, outbox_failed_key};
@@ -225,6 +227,16 @@ const MIGRATIONS: &[&str] = &[
         fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
         PRIMARY KEY (hub, channel, key)
     );",
+    // 9: drafts kept on the hub too (`drafts.rs`): the web's scope, the hub's
+    // mid and last edit (ms), unsent local text, the web composer's extras.
+    "ALTER TABLE drafts ADD COLUMN mid TEXT NOT NULL DEFAULT '';
+    ALTER TABLE drafts ADD COLUMN scope TEXT NOT NULL DEFAULT '';
+    ALTER TABLE drafts ADD COLUMN extra TEXT NOT NULL DEFAULT '';
+    ALTER TABLE drafts ADD COLUMN server_updated INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE drafts ADD COLUMN dirty INTEGER NOT NULL DEFAULT 0;",
+    // 10: pulled drafts were dated by the pull, not the hub's last edit.
+    "UPDATE drafts SET updated_at = datetime(server_updated / 1000, 'unixepoch')
+     WHERE server_updated > 0 AND dirty = 0;",
 ];
 
 /// One `(hub, channel)` identity (ARCHITECTURE §3).

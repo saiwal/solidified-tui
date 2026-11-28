@@ -82,7 +82,8 @@ pub struct Rendered {
 pub fn render(body: &str, mimetype: &str, opts: &Options) -> Rendered {
     let mut ctx = Ctx::new(opts);
     match mimetype {
-        "" | "text/bbcode" => ctx.document(&parse(body)),
+        // `#^[url]` is Hubzilla's "source link" marker; the link alone reads fine.
+        "" | "text/bbcode" => ctx.document(&parse(&body.replace("#^[", "["))),
         "text/html" => ctx.text(&html_to_text(body)),
         // Markdown is converted to BBCode at save time (Item.php), so this is
         // rare; plain text reads fine.
@@ -506,12 +507,14 @@ impl<'a> Ctx<'a> {
     }
 
     fn media(&mut self, kind: MediaKind, t: &Tag) {
-        let url = flatten(&t.children).trim().to_owned();
+        let (url, body_alt) = media_src(t);
+        let arg_url = body_alt.is_some() || url == t.arg;
         let size = parse_size(&t.arg);
         let alt = t
             .attr("alt")
             .map(str::to_owned)
-            .or_else(|| (!t.arg.is_empty() && size.is_none()).then(|| t.arg.clone()))
+            .or(body_alt)
+            .or_else(|| (!t.arg.is_empty() && size.is_none() && !arg_url).then(|| t.arg.clone()))
             .unwrap_or_else(|| file_name(&url));
         let (icon, label) = match kind {
             MediaKind::Image => ("▣", "image"),
@@ -520,12 +523,18 @@ impl<'a> Ctx<'a> {
         };
         self.gap_before();
         let n = self.link(&url);
+        let marker = n.map(|n| format!(" [{n}]")).unwrap_or_default();
+        // One line: the caption is cut to fit rather than wrapped.
+        let room = self
+            .avail()
+            .saturating_sub(icon.width() + 1 + marker.width());
+        let caption = clip(&format!("{label} · {alt}"), room);
         let mut spans = vec![Span::styled(
-            format!("{icon} {label}: {alt}"),
+            format!("{icon} {caption}"),
             self.o.styles.media,
         )];
-        if let Some(n) = n {
-            spans.push(Span::styled(format!(" [{n}]"), self.o.styles.dim));
+        if !marker.is_empty() {
+            spans.push(Span::styled(marker, self.o.styles.dim));
         }
         self.emit(spans);
         let line = self.out.lines.len() - 1;
@@ -776,6 +785,37 @@ fn parse_size(arg: &str) -> Option<(u32, u32)> {
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }
 
+/// A media tag's URL, and the caption when the URL is in the argument:
+/// `[img=URL]alt[/img]`, or `[img]URL[/img]` / `[img=WxH]URL[/img]`.
+fn media_src(t: &Tag) -> (String, Option<String>) {
+    let text = flatten(&t.children).trim().to_owned();
+    if t.arg.contains("://") || t.arg.starts_with('/') {
+        (t.arg.clone(), Some(text).filter(|a| !a.is_empty()))
+    } else {
+        (text, None)
+    }
+}
+
+/// `s` cut to `w` columns, ending in `…` when cut.
+fn clip(s: &str, w: usize) -> String {
+    if s.width() <= w {
+        return s.to_owned();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in s.chars() {
+        let cw = c.width().unwrap_or(0);
+        if used + cw + 1 > w {
+            break;
+        }
+        used += cw;
+        out.push(c);
+    }
+    out.truncate(out.trim_end().len());
+    out.push('…');
+    out
+}
+
 fn file_name(url: &str) -> String {
     let path = url.split(['?', '#']).next().unwrap_or(url);
     path.rsplit('/')
@@ -828,7 +868,7 @@ pub fn media_urls(body: &str, mimetype: &str) -> Vec<(MediaKind, String)> {
                 _ => None,
             };
             match kind {
-                Some(k) => out.push((k, flatten(&t.children).trim().to_owned())),
+                Some(k) => out.push((k, media_src(t).0)),
                 None => walk(&t.children, out),
             }
         }
@@ -1035,7 +1075,10 @@ mod tests {
     #[test]
     fn media_placeholders_and_hidden_content() {
         let out = r("look [zmg=640x480]https://h/photo/abc.jpg[/zmg] nice", 60);
-        assert_eq!(text(&out), ["look", "", "▣ image: abc.jpg [1]", "", "nice"]);
+        assert_eq!(
+            text(&out),
+            ["look", "", "▣ image · abc.jpg [1]", "", "nice"]
+        );
         assert_eq!(out.media[0].line, 2);
         assert_eq!(out.media[0].size, Some((640, 480)));
         let out = r("[img alt=\"a cat\"]https://h/c.png[/img]", 60);
@@ -1097,6 +1140,14 @@ mod tests {
     }
 
     #[test]
+    fn media_urls_take_the_url_from_the_argument() {
+        assert_eq!(
+            media_urls("[img=https://h/p.jpg?a=1&amp;b=2]A caption[/img]", ""),
+            [(MediaKind::Image, "https://h/p.jpg?a=1&b=2".to_owned())]
+        );
+    }
+
+    #[test]
     fn media_urls_without_rendering() {
         let urls = media_urls(
             "a [quote][zmg=1x2]https://h/p.jpg[/zmg][/quote] [video]https://h/v.mp4[/video] [code][img]x[/img][/code]",
@@ -1125,6 +1176,17 @@ mod tests {
         assert_eq!(text(&html), ["Hello you", "a & b"]);
         let plain = render("[b]not bbcode[/b]", "text/plain", &o);
         assert_eq!(text(&plain), ["[b]not bbcode[/b]"]);
+    }
+
+    #[test]
+    fn source_links_and_img_with_url_arg() {
+        let out = r(
+            "#^[url=https://a.example/x]Title[/url]\n[img=https://i.example/p.jpg?w=1&amp;q=2]A long caption that will not fit here[/img]",
+            30,
+        );
+        assert_eq!(text(&out)[0], "Title[1]");
+        assert_eq!(text(&out)[2], "▣ image · A long caption… [2]");
+        assert_eq!(out.media[0].url, "https://i.example/p.jpg?w=1&q=2");
     }
 
     #[test]

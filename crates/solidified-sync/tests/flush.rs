@@ -73,6 +73,7 @@ fn post(body: &str) -> Action {
     Action::Post {
         title: String::new(),
         body: body.into(),
+        opts: String::new(),
     }
 }
 

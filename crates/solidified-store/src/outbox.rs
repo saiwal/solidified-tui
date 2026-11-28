@@ -13,9 +13,12 @@ use crate::{Account, Error, ItemRow, Store};
 /// A user action to queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
+    /// `opts`: "" or a JSON object of more `POST /spa/item` fields
+    /// (audience, poll, …; `Client::create_post`). Queued as the target.
     Post {
         title: String,
         body: String,
+        opts: String,
     },
     /// A new direct message; `to` is the recipients' xchan hashes as a JSON
     /// array. Queued as a `post` with `to` as its target, shown in "direct".
@@ -88,9 +91,13 @@ pub enum Action {
     },
     /// A new notepad note (`uuid` None) or a note's new body. Shown from the
     /// outbox until the next fetch.
+    /// `category`: the notebooks (comma list) to set, `None` to keep them
+    /// (an edit) or set none (a new note). Queued in the title column as
+    /// `#<categories>`.
     NoteSave {
         uuid: Option<String>,
         body: String,
+        category: Option<String>,
     },
     NoteDelete {
         uuid: String,
@@ -111,10 +118,13 @@ pub enum Action {
     },
     /// A wiki page's new text (created if missing); `wiki` and `page` are url
     /// names. Queued with `target` = `wiki/page`.
+    /// `commit`: the revision's message ("" = the hub's default), queued
+    /// in the title column.
     WikiSave {
         wiki: String,
         page: String,
         content: String,
+        commit: String,
     },
     WikiDelete {
         wiki: String,
@@ -134,6 +144,22 @@ pub enum Action {
     PhotoDelete {
         id: String,
     },
+    /// A new bookmark: the `POST /spa/bookmarks` body as JSON
+    /// (`{url, title, menu_id?}`). The hub skips a link already in that folder.
+    BookmarkAdd {
+        bookmark: String,
+    },
+    /// A bookmark's `{title, url}` (`target` = its item id) or a folder's
+    /// `{name}` (`target` = `folder/<menu id>`), as JSON. Queued edits of one
+    /// target coalesce.
+    BookmarkEdit {
+        target: String,
+        body: String,
+    },
+    /// A bookmark (item id) or a folder with its items (`folder/<menu id>`).
+    BookmarkDelete {
+        target: String,
+    },
     /// Save a search under a label (`params` as JSON, the web's shape).
     SavedSearchAdd {
         label: String,
@@ -144,8 +170,26 @@ pub enum Action {
         id: i64,
     },
     /// Who sees the Jellyfin "now playing" on the profile (off|self|connections|public).
+    /// A Matrix message (Messenger's Matrix tab), queued under the Matrix
+    /// pseudo account; the idempotency key is its Matrix transaction id, so a
+    /// resend after a lost response is deduplicated by the homeserver.
+    MxSend {
+        room: String,
+        body: String,
+        /// "" for a plain message, else the relation as JSON, kept in the row's
+        /// `title`: `{"reply": id}`, `{"edit": id}`, `{"react": id}` (`body` is
+        /// the key) or `{"redact": id}` (take back a reaction).
+        rel: String,
+    },
     NpAudience {
         audience: String,
+    },
+    /// One hub setting: `target` is `<section>/<key>` (a queued change of the
+    /// same key is replaced), `body` the partial JSON body for
+    /// `POST /spa/settings/<section>`.
+    Setting {
+        target: String,
+        body: String,
     },
 }
 
@@ -243,9 +287,18 @@ pub enum OutboxKind {
     WikiCreate,
     PhotoEdit,
     PhotoDelete,
+    BookmarkAdd,
+    BookmarkEdit,
+    BookmarkDelete,
     SavedSearchAdd,
     SavedSearchDelete,
     NpAudience,
+    Setting,
+    MxSend,
+    /// Push a draft to the hub (`target` = its draft row).
+    DraftSave,
+    /// Delete a hub draft (`target` = its mid).
+    DraftDelete,
 }
 
 impl OutboxKind {
@@ -278,13 +331,20 @@ impl OutboxKind {
             OutboxKind::WikiCreate => "wiki_create",
             OutboxKind::PhotoEdit => "photo_edit",
             OutboxKind::PhotoDelete => "photo_delete",
+            OutboxKind::BookmarkAdd => "bookmark_add",
+            OutboxKind::BookmarkEdit => "bookmark_edit",
+            OutboxKind::BookmarkDelete => "bookmark_delete",
             OutboxKind::SavedSearchAdd => "saved_search_add",
             OutboxKind::SavedSearchDelete => "saved_search_delete",
             OutboxKind::NpAudience => "np_audience",
+            OutboxKind::Setting => "setting",
+            OutboxKind::MxSend => "mx_send",
+            OutboxKind::DraftSave => "draft_save",
+            OutboxKind::DraftDelete => "draft_delete",
         }
     }
 
-    fn parse(s: &str) -> Self {
+    pub(crate) fn parse(s: &str) -> Self {
         match s {
             "post" => OutboxKind::Post,
             "comment" => OutboxKind::Comment,
@@ -312,9 +372,16 @@ impl OutboxKind {
             "wiki_create" => OutboxKind::WikiCreate,
             "photo_edit" => OutboxKind::PhotoEdit,
             "photo_delete" => OutboxKind::PhotoDelete,
+            "bookmark_add" => OutboxKind::BookmarkAdd,
+            "bookmark_edit" => OutboxKind::BookmarkEdit,
+            "bookmark_delete" => OutboxKind::BookmarkDelete,
             "saved_search_add" => OutboxKind::SavedSearchAdd,
             "saved_search_delete" => OutboxKind::SavedSearchDelete,
             "np_audience" => OutboxKind::NpAudience,
+            "setting" => OutboxKind::Setting,
+            "mx_send" => OutboxKind::MxSend,
+            "draft_save" => OutboxKind::DraftSave,
+            "draft_delete" => OutboxKind::DraftDelete,
             _ => OutboxKind::React,
         }
     }
@@ -340,6 +407,7 @@ impl OutboxKind {
                 | OutboxKind::NoteCreate
                 | OutboxKind::CollCreate
                 | OutboxKind::WikiCreate
+                | OutboxKind::DraftSave
         )
     }
 }
@@ -425,7 +493,7 @@ fn from_row(r: &Row) -> rusqlite::Result<OutboxRow> {
 
 /// Sortable, unique enough for one user's actions: ms timestamp + per-process random bits.
 /// ponytail: not a real UUIDv7; switch if the server ever validates the format (SERVER-GAPS G2).
-fn new_key() -> String {
+pub(crate) fn new_key() -> String {
     let ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
@@ -434,10 +502,10 @@ fn new_key() -> String {
     format!("{ms:012x}-{rand:016x}")
 }
 
-/// Where a queued post shows: a DM (recipients in `to`) only among the DMs,
-/// as the hub fences them out of the other streams.
+/// Where a queued post shows: a DM (recipients in `to`, a JSON array) only
+/// among the DMs, as the hub fences them out of the other streams.
 fn post_streams(to: &str) -> &'static [&'static str] {
-    if to.is_empty() {
+    if !to.starts_with('[') {
         &["network", "channel"]
     } else {
         &["direct"]
@@ -457,7 +525,7 @@ impl Store {
             Action::Post { .. } | Action::Dm { .. } => {
                 let (to, title, body) = match action {
                     Action::Dm { to, title, body } => (to.as_str(), title, body),
-                    Action::Post { title, body } => ("", title, body),
+                    Action::Post { title, body, opts } => (opts.as_str(), title, body),
                     _ => unreachable!(),
                 };
                 let key = new_key();
@@ -681,6 +749,18 @@ impl Store {
                     "",
                 )?
             }
+            Action::MxSend { room, body, rel } => insert(
+                &tx,
+                acct,
+                &new_key(),
+                OutboxKind::MxSend,
+                room,
+                rel,
+                body.trim(),
+                None,
+                None,
+                "",
+            )?,
             Action::Chat { room, body } => insert(
                 &tx,
                 acct,
@@ -797,13 +877,20 @@ impl Store {
                 None,
                 "",
             )?,
-            Action::NoteSave { uuid: None, body } => insert(
+            Action::NoteSave {
+                uuid: None,
+                body,
+                category,
+            } => insert(
                 &tx,
                 acct,
                 &new_key(),
                 OutboxKind::NoteCreate,
                 "",
-                "",
+                &category
+                    .as_ref()
+                    .map(|c| format!("#{c}"))
+                    .unwrap_or_default(),
                 body,
                 None,
                 None,
@@ -812,7 +899,16 @@ impl Store {
             Action::NoteSave {
                 uuid: Some(uuid),
                 body,
-            } => replace_or_insert(&tx, acct, OutboxKind::NoteEdit, uuid, body, None)?,
+                category,
+            } => {
+                let id = replace_or_insert(&tx, acct, OutboxKind::NoteEdit, uuid, body, None)?;
+                // A coalesced edit without categories keeps a queued change.
+                if let Some(c) = category {
+                    let t = format!("#{c}");
+                    tx.execute("UPDATE outbox SET title = ?2 WHERE id = ?1", params![id, t])?;
+                }
+                id
+            }
             Action::CollSave {
                 plural,
                 uuid: None,
@@ -838,14 +934,22 @@ impl Store {
                 wiki,
                 page,
                 content,
-            } => replace_or_insert(
-                &tx,
-                acct,
-                OutboxKind::WikiSave,
-                &format!("{wiki}/{page}"),
-                content,
-                None,
-            )?,
+                commit,
+            } => {
+                let id = replace_or_insert(
+                    &tx,
+                    acct,
+                    OutboxKind::WikiSave,
+                    &format!("{wiki}/{page}"),
+                    content,
+                    None,
+                )?;
+                tx.execute(
+                    "UPDATE outbox SET title = ?2 WHERE id = ?1",
+                    params![id, commit],
+                )?;
+                id
+            }
             Action::WikiDelete { wiki, page } => {
                 let target = format!("{wiki}/{page}");
                 // Saves still queued for it are moot now.
@@ -896,6 +1000,41 @@ impl Store {
                     "",
                 )?
             }
+            Action::BookmarkAdd { bookmark } => insert(
+                &tx,
+                acct,
+                &new_key(),
+                OutboxKind::BookmarkAdd,
+                "",
+                "",
+                bookmark,
+                None,
+                None,
+                "",
+            )?,
+            Action::BookmarkEdit { target, body } => {
+                replace_or_insert(&tx, acct, OutboxKind::BookmarkEdit, target, body, None)?
+            }
+            Action::BookmarkDelete { target } => {
+                // Edits still queued for it are moot now.
+                tx.execute(
+                    "DELETE FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = 'bookmark_edit'
+                       AND target = ?3 AND state IN ('pending', 'retry_wait', 'failed')",
+                    params![acct.hub, acct.channel, target],
+                )?;
+                insert(
+                    &tx,
+                    acct,
+                    &new_key(),
+                    OutboxKind::BookmarkDelete,
+                    target,
+                    "",
+                    "",
+                    None,
+                    None,
+                    "",
+                )?
+            }
             Action::SavedSearchAdd { label, params } => {
                 replace_or_insert(&tx, acct, OutboxKind::SavedSearchAdd, label, params, None)?
             }
@@ -915,6 +1054,9 @@ impl Store {
                 audience,
                 None,
             )?,
+            Action::Setting { target, body } => {
+                replace_or_insert(&tx, acct, OutboxKind::Setting, target, body, None)?
+            }
             Action::WikiCreate { name } => insert(
                 &tx,
                 acct,
@@ -943,6 +1085,25 @@ impl Store {
                 insert(&tx, acct, &new_key(), kind, uuid, "", body, None, None, "")?
             }
         };
+        // Core drops a new item whose text matches one of ours from the last
+        // minutes, unpublished drafts included: queued draft pushes and
+        // deletes go first (flush deletes the hub copy of a sent draft).
+        if matches!(
+            action,
+            Action::Post { .. }
+                | Action::Dm { .. }
+                | Action::NoteSave { .. }
+                | Action::CollSave { .. }
+                | Action::WikiSave { .. }
+        ) {
+            tx.execute(
+                "UPDATE outbox SET depends_on = (SELECT MAX(id) FROM outbox
+                    WHERE hub = ?2 AND channel = ?3 AND id != ?1
+                      AND kind IN ('draft_save', 'draft_delete') AND state != 'sent')
+                 WHERE id = ?1 AND depends_on IS NULL",
+                params![id, acct.hub, acct.channel],
+            )?;
+        }
         tx.commit()?;
         Ok(id)
     }
@@ -953,8 +1114,7 @@ impl Store {
             "SELECT {COLUMNS} FROM outbox o
              WHERE hub = ?1 AND channel = ?2 AND state IN ('pending', 'retry_wait', 'unknown')
                AND next_attempt_at <= ?3
-               AND (depends_on IS NULL
-                    OR (SELECT state FROM outbox p WHERE p.id = o.depends_on) = 'sent')
+               AND COALESCE((SELECT state FROM outbox p WHERE p.id = o.depends_on), 'sent') = 'sent'
              ORDER BY id"
         ))?;
         st.query_map(params![acct.hub, acct.channel, now], from_row)?
@@ -968,8 +1128,7 @@ impl Store {
         self.conn.query_row(
             "SELECT MIN(next_attempt_at) FROM outbox o
              WHERE hub = ?1 AND channel = ?2 AND state IN ('pending', 'retry_wait', 'unknown')
-               AND (depends_on IS NULL
-                    OR (SELECT state FROM outbox p WHERE p.id = o.depends_on) = 'sent')",
+               AND COALESCE((SELECT state FROM outbox p WHERE p.id = o.depends_on), 'sent') = 'sent'",
             params![acct.hub, acct.channel],
             |r| r.get(0),
         )
@@ -988,7 +1147,7 @@ impl Store {
     /// After a crash: a `sending` row may or may not have reached the server.
     pub fn recover_interrupted(&self) -> Result<usize, Error> {
         self.conn.execute(
-            "UPDATE outbox SET state = CASE WHEN kind IN ('post', 'comment') THEN 'unknown' ELSE 'pending' END
+            "UPDATE outbox SET state = CASE WHEN kind IN ('post', 'comment', 'draft_save') THEN 'unknown' ELSE 'pending' END
              WHERE state = 'sending'",
             [],
         )
@@ -1133,7 +1292,8 @@ impl Store {
     /// Everything not yet sent, oldest first (for the outbox view).
     pub fn outbox_open(&self, acct: &Account) -> Result<Vec<OutboxRow>, Error> {
         let mut st = self.conn.prepare(&format!(
-            "SELECT {COLUMNS} FROM outbox WHERE hub = ?1 AND channel = ?2 AND state != 'sent' ORDER BY id"
+            "SELECT {COLUMNS} FROM outbox WHERE hub = ?1 AND channel = ?2 AND state != 'sent'
+               AND kind NOT IN ('draft_save', 'draft_delete') ORDER BY id"
         ))?;
         st.query_map(params![acct.hub, acct.channel], from_row)?
             .collect()
@@ -1170,53 +1330,11 @@ impl Store {
             params![format!("-{days} days")],
         )
     }
-
-    /// The saved draft for a new post (`target` = "") or a reply (`target` = parent uuid).
-    pub fn draft(&self, acct: &Account, target: &str) -> Result<Option<String>, Error> {
-        self.conn
-            .query_row(
-                "SELECT body FROM drafts WHERE hub = ?1 AND channel = ?2 AND target = ?3",
-                params![acct.hub, acct.channel, target],
-                |r| r.get(0),
-            )
-            .optional()
-    }
-
-    /// Saves (or, with blank text, deletes) a draft.
-    /// All drafts, newest first: (target, body). Target "" is a new post,
-    /// otherwise the uuid replied to; "#…" are auxiliary fields (the title).
-    pub fn drafts(&self, acct: &Account) -> Result<Vec<(String, String)>, Error> {
-        let mut st = self.conn.prepare(
-            "SELECT target, body FROM drafts WHERE hub = ?1 AND channel = ?2
-             AND target NOT LIKE '%#title' ORDER BY updated_at DESC, target",
-        )?;
-        st.query_map(params![acct.hub, acct.channel], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
-        .collect()
-    }
-
-    pub fn save_draft(&self, acct: &Account, target: &str, body: &str) -> Result<(), Error> {
-        if body.trim().is_empty() {
-            self.conn.execute(
-                "DELETE FROM drafts WHERE hub = ?1 AND channel = ?2 AND target = ?3",
-                params![acct.hub, acct.channel, target],
-            )?;
-        } else {
-            self.conn.execute(
-                "INSERT INTO drafts (hub, channel, target, body) VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT (hub, channel, target)
-                 DO UPDATE SET body = excluded.body, updated_at = datetime('now')",
-                params![acct.hub, acct.channel, target, body],
-            )?;
-        }
-        Ok(())
-    }
 }
 
 /// Queues an absolute write, replacing one for the same target that hasn't
 /// been sent yet (each send sets the whole state, so only the last counts).
-fn replace_or_insert(
+pub(crate) fn replace_or_insert(
     tx: &Transaction,
     acct: &Account,
     kind: OutboxKind,
@@ -1258,7 +1376,7 @@ fn replace_or_insert(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn insert(
+pub(crate) fn insert(
     tx: &Transaction,
     acct: &Account,
     key: &str,
@@ -1389,7 +1507,7 @@ fn delete_local(tx: &Transaction, acct: &Account, uuid: &str) -> Result<(), Erro
     Ok(())
 }
 
-fn sent(tx: &Transaction, id: i64, server_ref: &str) -> Result<(), Error> {
+pub(crate) fn sent(tx: &Transaction, id: i64, server_ref: &str) -> Result<(), Error> {
     tx.execute(
         "UPDATE outbox SET state = 'sent', server_ref = ?2, last_error = '' WHERE id = ?1",
         params![id, server_ref],
@@ -1423,7 +1541,7 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
             // Never lose typed text: append to the draft for the same target.
             // A DM's composer slot is `dm:` + its recipients (`tui/recipients.rs`).
             let draft_target = match row.kind {
-                OutboxKind::Post if row.target.is_empty() => String::new(),
+                OutboxKind::Post if !row.target.starts_with('[') => String::new(),
                 OutboxKind::Post => format!("dm:{}", row.target),
                 _ => row.target.clone(),
             };
@@ -1439,6 +1557,7 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
                     updated_at = datetime('now')",
                 params![acct.hub, acct.channel, draft_target, text],
             )?;
+            crate::drafts::touch(tx, acct, &draft_target)?;
             if row.kind == OutboxKind::Comment {
                 let root_mid: String = tx
                     .query_row(
@@ -1491,9 +1610,16 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
         | OutboxKind::WikiCreate
         | OutboxKind::PhotoEdit
         | OutboxKind::PhotoDelete
+        | OutboxKind::BookmarkAdd
+        | OutboxKind::BookmarkEdit
+        | OutboxKind::BookmarkDelete
         | OutboxKind::SavedSearchAdd
         | OutboxKind::SavedSearchDelete
-        | OutboxKind::NpAudience => {}
+        | OutboxKind::NpAudience
+        | OutboxKind::Setting
+        | OutboxKind::MxSend
+        | OutboxKind::DraftSave
+        | OutboxKind::DraftDelete => {}
     }
     tx.execute("DELETE FROM outbox WHERE id = ?1", [id])?;
     Ok(true)
@@ -1517,6 +1643,7 @@ mod tests {
         Action::Post {
             title: String::new(),
             body: body.into(),
+            opts: String::new(),
         }
     }
 
@@ -1527,12 +1654,14 @@ mod tests {
         let edit = |b: &str| Action::NoteSave {
             uuid: Some("n1".into()),
             body: b.into(),
+            category: None,
         };
         let e = s.enqueue(&a, &edit("a")).unwrap();
         assert_eq!(s.enqueue(&a, &edit("b")).unwrap(), e);
         let new = Action::NoteSave {
             uuid: None,
             body: "fresh".into(),
+            category: None,
         };
         s.enqueue(&a, &new).unwrap();
         s.enqueue(&a, &Action::NoteDelete { uuid: "n1".into() })
@@ -1561,6 +1690,7 @@ mod tests {
             &Action::NoteSave {
                 uuid: Some("u1".into()),
                 body: "n".into(),
+                category: None,
             },
         )
         .unwrap();
@@ -1596,6 +1726,7 @@ mod tests {
             wiki: "w".into(),
             page: "P".into(),
             content: c.into(),
+            commit: String::new(),
         };
         let e = s.enqueue(&a, &save("a")).unwrap();
         assert_eq!(s.enqueue(&a, &save("b")).unwrap(), e);
@@ -1614,6 +1745,34 @@ mod tests {
             (OutboxKind::WikiDelete, "w/P")
         );
         assert!(OutboxKind::WikiSave.is_idempotent() && !OutboxKind::WikiCreate.is_idempotent());
+    }
+
+    #[test]
+    fn bookmark_edits_coalesce_and_a_delete_drops_them() {
+        let mut s = store_with_post();
+        let a = acct();
+        let edit = |t: &str, b: &str| Action::BookmarkEdit {
+            target: t.into(),
+            body: b.into(),
+        };
+        let e = s.enqueue(&a, &edit("7", "a")).unwrap();
+        assert_eq!(s.enqueue(&a, &edit("7", "b")).unwrap(), e);
+        s.enqueue(&a, &edit("folder/7", "f")).unwrap();
+        s.enqueue(&a, &Action::BookmarkDelete { target: "7".into() })
+            .unwrap();
+        let open: Vec<_> = s
+            .outbox_open(&a)
+            .unwrap()
+            .into_iter()
+            .map(|r| (r.kind, r.target))
+            .collect();
+        assert_eq!(
+            open,
+            [
+                (OutboxKind::BookmarkEdit, "folder/7".to_owned()),
+                (OutboxKind::BookmarkDelete, "7".to_owned())
+            ]
+        );
     }
 
     #[test]
@@ -1977,7 +2136,7 @@ mod tests {
         s.save_draft(&a, "#title", "a title").unwrap();
         assert_eq!(
             s.drafts(&a).unwrap(),
-            [(String::new(), "new post".to_owned())],
+            [(String::new(), "new post".to_owned(), "post:new".to_owned())],
             "titles aren't listed on their own"
         );
     }

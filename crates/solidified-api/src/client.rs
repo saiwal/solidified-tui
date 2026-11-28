@@ -7,7 +7,9 @@ use serde_json::{Value, json};
 
 use crate::auth::{AuthProvider, Hub};
 use crate::error::{ApiError, classify};
-use crate::models::{ChatPage, ChatRoom, Connection, Item, Notification, Page, PageMeta, Viewer};
+use crate::models::{
+    ChatPage, ChatRoom, Connection, Item, Notification, Page, PageMeta, ServerDraft, Viewer,
+};
 
 /// The HTTP client every process should share: rustls, bounded timeouts.
 pub fn http_client() -> Result<reqwest::Client, ApiError> {
@@ -159,6 +161,24 @@ impl<A: AuthProvider> Client<A> {
         field(v, "/data")
     }
 
+    /// `POST /spa/settings/<section>` with a partial body (`Handlers/Settings.php`
+    /// post: every section sets only the keys it is sent). Idempotent.
+    pub async fn post_settings(&self, section: &str, body: &Value) -> Result<(), ApiError> {
+        if section.is_empty() || !section.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+            return Err(ApiError::Rejected {
+                status: 400,
+                message: format!("bad settings section {section:?}"),
+            });
+        }
+        self.request(
+            Method::POST,
+            &format!("/spa/settings/{section}"),
+            Some(body),
+        )
+        .await
+        .map(drop)
+    }
+
     /// `POST /spa/widget-layout {"layout": …}` (`Handlers/WidgetLayout.php`):
     /// replaces the whole shared layout; `Null` clears it. Idempotent.
     pub async fn save_widget_layout(&self, layout: &Value) -> Result<(), ApiError> {
@@ -216,6 +236,17 @@ impl<A: AuthProvider> Client<A> {
     /// the plain stream fences out (`Concerns/StreamFilters.php`, privacy fence).
     pub async fn direct(&self, start: u32, order: Order) -> Result<Page<Item>, ApiError> {
         self.stream_page(start, order, "&dm=1").await
+    }
+
+    /// `GET /spa/network?…&<query>`: the stream through the web's filter
+    /// params (`Concerns/StreamFilters.php`); `query` is already encoded.
+    pub async fn network_filtered(
+        &self,
+        start: u32,
+        order: Order,
+        query: &str,
+    ) -> Result<Page<Item>, ApiError> {
+        self.stream_page(start, order, &format!("&{query}")).await
     }
 
     /// `GET /spa/channel/:nick`: one page of the channel's wall (thread tops,
@@ -547,17 +578,22 @@ impl<A: AuthProvider> Client<A> {
 
     /// `POST /spa/item/:uuid/edit` with a new body, title and summary
     /// (`Handlers/Item.php` editItem, which serves notes, articles and cards
-    /// alike). It keeps the item's ACL, categories (`category` left out),
-    /// slug, series/deck and language. Idempotent.
+    /// alike). It keeps the item's ACL, slug, series/deck and language, and
+    /// its categories unless `category` is given (then authoritative: "" drops
+    /// them all). Idempotent.
     pub async fn item_edit(
         &self,
         uuid: &str,
         body: &str,
         title: &str,
         summary: &str,
+        category: Option<&str>,
     ) -> Result<(), ApiError> {
-        let b =
+        let mut b =
             json!({"body": body, "title": title, "summary": summary, "mimetype": "text/bbcode"});
+        if let Some(c) = category {
+            b["category"] = c.into();
+        }
         let path = format!("/spa/item/{}/edit", item_id(uuid)?);
         self.request(Method::POST, &path, Some(&b)).await.map(drop)
     }
@@ -591,6 +627,7 @@ impl<A: AuthProvider> Client<A> {
         wiki: &str,
         page: &str,
         content: &str,
+        commit_msg: &str,
     ) -> Result<(), ApiError> {
         let path = format!(
             "/spa/wiki/{}/{}/{}",
@@ -598,7 +635,10 @@ impl<A: AuthProvider> Client<A> {
             wiki_seg(wiki)?,
             wiki_seg(page)?
         );
-        let b = json!({"content": content});
+        let mut b = json!({"content": content});
+        if !commit_msg.is_empty() {
+            b["commit_msg"] = commit_msg.into();
+        }
         self.request(Method::POST, &path, Some(&b)).await.map(drop)
     }
 
@@ -656,6 +696,43 @@ impl<A: AuthProvider> Client<A> {
         }
     }
 
+    /// `POST /spa/bookmarks {url, title, menu_id?}` (`Handlers/Bookmarks.php`
+    /// createBookmark → core's `bookmark_add`, which skips a link already in
+    /// that folder, so a resend is harmless).
+    pub async fn bookmark_add(&self, b: &Value) -> Result<(), ApiError> {
+        self.request(Method::POST, "/spa/bookmarks", Some(b))
+            .await
+            .map(drop)
+    }
+
+    /// `target` is a bookmark's item id (`POST /spa/bookmarks/:id {title?, url?}`)
+    /// or `folder/<menu id>` (`POST /spa/bookmarks/folder {menu_id, name}`: a
+    /// rename; 409 when the channel already has a menu of that name).
+    pub async fn bookmark_edit(&self, target: &str, body: &Value) -> Result<(), ApiError> {
+        let (path, b) = match bookmark_target(target)? {
+            (true, id) => {
+                let name = body["name"].as_str().unwrap_or("");
+                let b = json!({"menu_id": id, "name": name, "desc": name});
+                ("/spa/bookmarks/folder".to_owned(), b)
+            }
+            (false, id) => (format!("/spa/bookmarks/{id}"), body.clone()),
+        };
+        self.request(Method::POST, &path, Some(&b)).await.map(drop)
+    }
+
+    /// `DELETE /spa/bookmarks/:id`, or `/spa/bookmarks/folder/:menu_id` (the
+    /// folder and its items) for `folder/<menu id>`. 404 counts as done.
+    pub async fn bookmark_delete(&self, target: &str) -> Result<(), ApiError> {
+        let path = match bookmark_target(target)? {
+            (true, id) => format!("/spa/bookmarks/folder/{id}"),
+            (false, id) => format!("/spa/bookmarks/{id}"),
+        };
+        match self.request(Method::DELETE, &path, Some(&json!({}))).await {
+            Ok(_) | Err(ApiError::Rejected { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     /// `POST /spa/saved-searches {label, params}` (`Handlers/SavedSearches.php`).
     /// A search with that label already saved (409) counts as done.
     pub async fn saved_search_add(&self, label: &str, params: &Value) -> Result<(), ApiError> {
@@ -665,6 +742,67 @@ impl<A: AuthProvider> Client<A> {
             .await
         {
             Ok(_) | Err(ApiError::Rejected { status: 409, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `GET /spa/drafts?type=…` (`Handlers/Drafts.php` get): the channel's
+    /// drafts whose scope starts with one of `types`, newest first.
+    pub async fn drafts(&self, types: &str) -> Result<Vec<ServerDraft>, ApiError> {
+        let v = self
+            .request(Method::GET, &format!("/spa/drafts?type={types}"), None)
+            .await?;
+        field(v, "/data")
+    }
+
+    /// `POST /spa/drafts` (`mid` None, creates; not idempotent) or
+    /// `/spa/drafts/update` (sets the fields sent, keeps the rest: summary,
+    /// slug, category, and `extra` when it is `None`). Returns the draft's mid.
+    /// `summary`, `slug` and `category` keys in `extra` go as the draft's own
+    /// fields (`Handlers/Drafts.php`), not inside `extra`.
+    /// An update of a draft the hub no longer has is `Rejected { status: 404 }`.
+    pub async fn draft_save(
+        &self,
+        mid: Option<&str>,
+        scope: &str,
+        title: &str,
+        body: &str,
+        extra: Option<&Value>,
+    ) -> Result<String, ApiError> {
+        let mut b = json!({"scope": scope, "title": title, "body": body});
+        if let Some(m) = mid {
+            b["mid"] = json!(m);
+        } else {
+            b["mimetype"] = json!("text/bbcode");
+        }
+        if let Some(x) = extra {
+            let mut x = x.clone();
+            if let Some(o) = x.as_object_mut() {
+                for k in ["summary", "slug", "category"] {
+                    if let Some(v) = o.remove(k) {
+                        b[k] = v;
+                    }
+                }
+            }
+            b["extra"] = x;
+        }
+        let path = if mid.is_some() {
+            "/spa/drafts/update"
+        } else {
+            "/spa/drafts"
+        };
+        let v = self.request(Method::POST, path, Some(&b)).await?;
+        field(v, "/data/mid")
+    }
+
+    /// `POST /spa/drafts/delete {mid}` (a hard delete). Already gone counts as done.
+    pub async fn draft_delete(&self, mid: &str) -> Result<(), ApiError> {
+        let b = json!({ "mid": mid });
+        match self
+            .request(Method::POST, "/spa/drafts/delete", Some(&b))
+            .await
+        {
+            Ok(_) | Err(ApiError::Rejected { status: 404, .. }) => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -715,8 +853,22 @@ impl<A: AuthProvider> Client<A> {
     }
 
     /// `POST /spa/item`: a new top-level BBCode post on the account's own wall.
-    pub async fn create_post(&self, title: &str, body: &str, key: &str) -> Result<Item, ApiError> {
-        let req = json!({"title": title, "body": body, "mimetype": "text/bbcode"});
+    /// `opts`: more request fields (the web `PostComposer`'s audience,
+    /// summary, category, expire, location, delayed `created`, nocomment,
+    /// local_only, poll_*; `Handlers/Item.php` createPost), merged in.
+    pub async fn create_post(
+        &self,
+        title: &str,
+        body: &str,
+        opts: &Value,
+        key: &str,
+    ) -> Result<Item, ApiError> {
+        let mut req = json!({"title": title, "body": body, "mimetype": "text/bbcode"});
+        if let Some(o) = opts.as_object() {
+            req.as_object_mut()
+                .expect("an object")
+                .extend(o.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
         let v = self
             .request_with_key(Method::POST, "/spa/item", Some(&req), Some(key))
             .await?;
@@ -747,16 +899,31 @@ impl<A: AuthProvider> Client<A> {
     /// the recipient's hub drops it silently for anyone else. As
     /// `[{name, xid, link, photo}]`, with core's urlencoding of `xid` undone.
     pub async fn dm_recipients(&self) -> Result<Value, ApiError> {
+        self.acl("m").await
+    }
+
+    /// `GET /acl?count=500` (type ""): privacy groups (`type` "g", `xid` the
+    /// group hash; profile groups `vp.…` too) and connections (`type` "c"),
+    /// what the web's `AclPicker` offers. Same shape as `dm_recipients`
+    /// plus `type`.
+    pub async fn acl_entries(&self) -> Result<Value, ApiError> {
+        self.acl("").await
+    }
+
+    async fn acl(&self, kind: &str) -> Result<Value, ApiError> {
         let v = self
-            .request(Method::GET, "/acl?type=m&count=500", None)
+            .request(Method::GET, &format!("/acl?type={kind}&count=500"), None)
             .await?;
         let list = v["items"].as_array().cloned().unwrap_or_default();
         Ok(Value::Array(
             list.into_iter()
-                .filter(|c| c["type"] == "c" && c["self"] != "abook-self")
+                .filter(|c| (c["type"] == "c" || (kind.is_empty() && c["type"] == "g"))
+                    && c["self"] != "abook-self")
                 .map(|c| {
-                    json!({"name": c["name"], "xid": form_decode(c["xid"].as_str().unwrap_or("")),
-                           "link": c["link"], "photo": c["photo"]})
+                    json!({"type": c["type"], "name": c["name"],
+                           "xid": form_decode(c["xid"].as_str().unwrap_or("")),
+                           // Groups carry a placeholder image path, not a photo.
+                           "link": c["link"], "photo": if c["type"] == "g" { Value::Null } else { c["photo"].clone() }})
                 })
                 .collect(),
         ))
@@ -881,6 +1048,19 @@ pub fn wiki_name_decode(url: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// `"12"` → (false, 12), `"folder/3"` → (true, 3): a bookmark or a folder.
+fn bookmark_target(t: &str) -> Result<(bool, u64), ApiError> {
+    let (folder, id) = match t.strip_prefix("folder/") {
+        Some(id) => (true, id),
+        None => (false, t),
+    };
+    id.parse()
+        .ok()
+        .filter(|_| id.bytes().all(|b| b.is_ascii_digit()))
+        .map(|id| (folder, id))
+        .ok_or_else(|| ApiError::Invalid(format!("not a bookmark: {t:?}")))
+}
+
 /// A photo resource id or album (folder) hash: hex, maybe with dashes.
 pub fn photo_id(id: &str) -> Result<&str, ApiError> {
     if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
@@ -946,6 +1126,15 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_targets_are_ids_only() {
+        assert_eq!(bookmark_target("12").unwrap(), (false, 12));
+        assert_eq!(bookmark_target("folder/3").unwrap(), (true, 3));
+        for bad in ["", "+1", "folder/", "1/x", "../1", "folder/1?x"] {
+            assert!(bookmark_target(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn acl_hashes_lose_phps_urlencoding() {
         // zot6 hashes are base64url (unchanged); an ActivityPub hash is a URL.
         assert_eq!(form_decode("aB-_9"), "aB-_9");
@@ -953,6 +1142,20 @@ mod tests {
             form_decode("https%3A%2F%2Fm.example%2Fu%2Fa+b"),
             "https://m.example/u/a b"
         );
+    }
+
+    #[test]
+    fn decodes_drafts() {
+        let d: Vec<ServerDraft> = field(fixture("drafts.json"), "/data").unwrap();
+        assert_eq!(d.len(), 2);
+        assert_eq!(
+            (d[0].scope.as_str(), d[0].title.as_str()),
+            ("post:new", "Half a thought")
+        );
+        assert!(d[0].extra.is_null() && d[0].updated > 0);
+        assert!(d[0].server_mid.contains("/item/"));
+        assert_eq!(d[1].scope, "dm:new");
+        assert_eq!(d[1].extra["to"][0]["nick"], "utsuktafriend");
     }
 
     #[test]

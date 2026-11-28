@@ -200,6 +200,16 @@ async fn serve(
     let (ptx, prx) = mpsc::unbounded_channel::<crate::player::PCmd>();
     let (pstate_tx, pstate_rx) = watch::channel(Value::Null);
     let (clients_tx, clients_rx) = watch::channel(Vec::new());
+    // Matrix (crate::matrix): its own task, which runs the SDK worker on demand.
+    let (mtx, mrx) = mpsc::unbounded_channel::<crate::matrix::MCmd>();
+    let (mstate_tx, mstate_rx) = watch::channel(Value::Null);
+    tokio::spawn(crate::matrix::run(
+        data_dir.to_owned(),
+        mrx,
+        events.clone(),
+        mstate_tx,
+        cfg.clone(),
+    ));
     // Desktop media keys / player widgets (MPRIS).
     #[cfg(all(unix, not(target_os = "macos")))]
     tokio::spawn(crate::mpris::serve(
@@ -224,6 +234,10 @@ async fn serve(
         Player {
             tx: ptx,
             state: pstate_rx,
+        },
+        Matrix {
+            tx: mtx,
+            state: mstate_rx,
         },
     ));
 
@@ -628,9 +642,16 @@ async fn deliver(
                 OutboxKind::WikiCreate => "new wiki",
                 OutboxKind::PhotoEdit => "photo change",
                 OutboxKind::PhotoDelete => "photo deletion",
+                OutboxKind::BookmarkAdd => "new bookmark",
+                OutboxKind::BookmarkEdit => "bookmark change",
+                OutboxKind::BookmarkDelete => "bookmark deletion",
                 OutboxKind::SavedSearchAdd => "saved search",
                 OutboxKind::SavedSearchDelete => "saved search removal",
                 OutboxKind::NpAudience => "now-playing visibility",
+                OutboxKind::Setting => "setting",
+                OutboxKind::MxSend => "Matrix message",
+                OutboxKind::DraftSave => "draft",
+                OutboxKind::DraftDelete => "draft deletion",
             };
             alerts.push(Alert {
                 summary: format!("Couldn't send your {what}"),
@@ -693,6 +714,13 @@ async fn load_sessions(
     Ok(have)
 }
 
+/// The IPC side of Matrix.
+#[derive(Clone)]
+struct Matrix {
+    tx: tokio::sync::mpsc::UnboundedSender<crate::matrix::MCmd>,
+    state: tokio::sync::watch::Receiver<Value>,
+}
+
 /// The IPC side of the Jellyfin player.
 #[derive(Clone)]
 struct Player {
@@ -707,6 +735,7 @@ async fn accept_loop(
     events: tokio::sync::broadcast::Sender<String>,
     status: tokio::sync::watch::Receiver<Value>,
     player: Player,
+    matrix: Matrix,
 ) {
     loop {
         let Ok((stream, _)) = listener.accept().await else {
@@ -718,6 +747,7 @@ async fn accept_loop(
             events.clone(),
             status.clone(),
             player.clone(),
+            matrix.clone(),
         ));
     }
 }
@@ -729,7 +759,9 @@ async fn handle(
     events: tokio::sync::broadcast::Sender<String>,
     status: tokio::sync::watch::Receiver<Value>,
     player: Player,
+    matrix: Matrix,
 ) -> Result<()> {
+    use crate::matrix::MCmd;
     use crate::player::PCmd;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -759,6 +791,7 @@ async fn handle(
             }
             "flush" => {
                 let _ = cmds.send(Cmd::Flush);
+                let _ = matrix.tx.send(MCmd::Flush);
                 reply(true, Value::Null)
             }
             "confirm_deletes" => {
@@ -858,6 +891,28 @@ async fn handle(
                     reply(true, Value::Null)
                 }
                 _ => reply(false, json!("unknown player command")),
+            },
+            // Matrix (crate::matrix): {"room": id|null, "limit": N} while the
+            // tab shows a room / the list, {"off": true} when it closes;
+            // mx_media {"key", "source", "size"}: an image for the viewer.
+            "mx_state" => reply(true, matrix.state.borrow().clone()),
+            "mx_reload" => {
+                let _ = matrix.tx.send(MCmd::Reload);
+                reply(true, Value::Null)
+            }
+            "mx_watch" => {
+                let w = (req["off"] != true)
+                    .then(|| json!({"room": req["room"].as_str(), "limit": req["limit"].as_u64()}));
+                let _ = matrix.tx.send(MCmd::Watch(w));
+                reply(true, Value::Null)
+            }
+            "mx_media" => match (req["key"].as_str(), req["source"].as_object()) {
+                (Some(k), Some(_)) if k.starts_with("mx:") && k.len() < 300 => {
+                    let m = json!({"key": k, "source": req["source"], "size": req["size"]});
+                    let _ = matrix.tx.send(MCmd::Media(m));
+                    reply(true, Value::Null)
+                }
+                _ => reply(false, json!("mx_media needs a key and a source")),
             },
             "subscribe_events" => {
                 w.write_all(reply(true, Value::Null).as_bytes()).await?;

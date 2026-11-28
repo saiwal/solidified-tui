@@ -1,19 +1,25 @@
 //! Terminal UI. Reads SQLite and writes the outbox; never touches the network
 //! (handoff §2.4). The daemon does the sending and tells us when data changed.
 
+mod bookmarks;
 mod calendar;
 mod collection;
 mod directory;
 mod draw;
 mod editor;
 mod jellyfin;
+mod keymap;
+mod matrix;
 mod nav;
+mod netfilter;
 mod notepad;
 mod palette;
 mod photos;
 mod post;
+mod postopts;
 mod recipients;
 mod settings;
+mod sheet;
 mod widgets;
 mod widgets_gen;
 mod wiki;
@@ -32,7 +38,7 @@ use ratatui::widgets::ListState;
 use ratatui_image::picker::{Picker, ProtocolType};
 use ratatui_image::protocol::Protocol;
 use serde_json::Value;
-use solidified_render::{ColorMode, Rendered, Theme, builtin_names};
+use solidified_render::{ColorMode, Rendered, Theme};
 use solidified_store::{
     Account, Action, ChatMessageRow, ChatRoomRow, ConnectionRow, ItemRow, NotificationRow,
     OutboxKind, OutboxRow, OutboxState, Sort, Store,
@@ -40,8 +46,8 @@ use solidified_store::{
 
 use crate::config::{FeedView, UiConfig};
 use crate::ipc;
-use nav::{Module, Target};
-use widgets::{Act, Filter, Kind, Placed, Pomo, WKey};
+use nav::Module;
+use widgets::{Act, Kind, Placed, Pomo, WKey};
 use windows::{Popup, Win, WinKind, WinMode};
 
 /// ponytail: the feed loads one fixed window; paging on scroll comes with the real Feed view.
@@ -83,6 +89,8 @@ enum Msg {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Focus {
     Nav,
+    /// The section list of a module with sections (`tui/sheet.rs`).
+    Sections,
     /// The module's own view.
     Main,
     /// A widget on the current page (registry id, placement).
@@ -175,7 +183,12 @@ enum Mode {
     Wiki(wiki::Wiki),
     Directory(directory::Dir),
     Photos(photos::Photos),
+    Bookmarks(bookmarks::Bm),
     Jellyfin(jellyfin::Jf),
+    /// A settings or admin section.
+    Sheet(sheet::Sheet),
+    /// Messenger's Matrix tab.
+    Matrix(matrix::Mx),
     /// The articles or cards page: selected item, reader scroll.
     Collection {
         coll: collection::Coll,
@@ -361,12 +374,19 @@ struct App {
     nav: Vec<nav::Group>,
     /// Selected nav entry, counted across groups.
     nav_sel: usize,
+    /// The section list's selection, and each module's last shown section.
+    sec_sel: usize,
+    sec_last: HashMap<Module, &'static str>,
+    /// Installed hub app URLs (`/spa/nav`), which gate sections.
+    installed: Vec<String>,
     /// The shared widget layout (`None`: never customised; defaults apply).
     layout: Option<Value>,
     /// Saved searches: (label, search text).
     saved: Vec<(String, String)>,
-    /// Local stream filters (Stream Filters widget), all must match.
-    filters: Vec<Filter>,
+    /// Stream filters (Stream Filters widget; `tui/netfilter.rs`).
+    net: netfilter::NetFilter,
+    /// The feed is filtered here, not by the hub (no answer from it yet).
+    net_local: bool,
     /// Selection per widget.
     wstate: HashMap<WKey, ListState>,
     /// Pomodoro timers, by instance key.
@@ -375,6 +395,10 @@ struct App {
     saved_ids: Vec<(i64, String)>,
     /// The hub's `dislike` feature is on: dislike counts are shown.
     dislike: bool,
+    /// The channel's features that are on (hub doc `features`).
+    features: Vec<String>,
+    /// Settings → Privacy allows local-only posts (pconfig `spa`).
+    local_only_posts: bool,
     /// Opened posts and composers, bottom to top.
     windows: Vec<Win>,
     next_win: u64,
@@ -386,6 +410,16 @@ struct App {
     asked: HashMap<String, Instant>,
     /// The daemon's Jellyfin player state (`player` events, `crate::player`).
     player: Value,
+    /// The daemon's Matrix state (`mx_state`: signed_in, user, error).
+    mx: Value,
+    /// The Matrix app is on (web Settings → Integrations): Messenger gets its tab.
+    matrix_on: bool,
+    /// Leader-key bindings (`keybinds.toml`).
+    keymap: keymap::Keymap,
+    /// Pages left (`history.back`) and gone back from (`history.forward`).
+    back_hist: Vec<Module>,
+    fwd_hist: Vec<Module>,
+    hist_walk: bool,
 }
 
 impl App {
@@ -397,8 +431,23 @@ impl App {
         let Some(a) = self.acct().cloned() else {
             return Ok(());
         };
+        // Filters go to the hub (`net?<query>` → stream "filtered"); until
+        // its answer is here, the cache answers what it can.
+        let hub_filtered = self.search.is_none()
+            && self.net_doc().is_some_and(|d| {
+                self.store
+                    .doc(&a, &format!("w:{d}"))
+                    .ok()
+                    .flatten()
+                    .is_some()
+            });
+        self.net_local = self.net_doc().is_some() && !hub_filtered;
         self.rows = match &self.search {
             Some(q) => self.store.search(&a, q, FEED_WINDOW)?,
+            None if hub_filtered => {
+                self.store
+                    .stream_sorted(&a, "filtered", self.sort, FEED_WINDOW, 0)?
+            }
             None => self
                 .store
                 .stream_sorted(&a, self.stream, self.sort, FEED_WINDOW, 0)?,
@@ -410,10 +459,9 @@ impl App {
         if let Some((addr, _)) = &self.author_filter {
             self.rows.retain(|r| &r.author_addr == addr);
         }
-        if !self.filters.is_empty() {
+        if self.net_local {
             let me = my_address(&a);
-            let f = self.filters.clone();
-            self.rows.retain(|r| f.iter().all(|f| f.keep(r, &me)));
+            self.rows.retain(|r| self.net.keep(r, &me));
         }
         let open = self.store.outbox_open(&a)?;
         self.failed = open
@@ -433,7 +481,10 @@ impl App {
             .and_then(|(v, _)| serde_json::from_str::<Value>(&v).ok())
             .map(|p| nav::frontend_overrides(&p["disabled_frontend_modules"]))
             .unwrap_or_default();
+        // Default-off frontend module, like Jellyfin (web `modules/matrix/index.ts`).
+        self.matrix_on = overrides.iter().any(|o| o == "matrix");
         self.nav = nav::build(doc.as_ref(), &a.hub, &overrides);
+        self.installed = nav::installed_apps(doc.as_ref());
         let doc = |k: &str| -> Result<Option<Value>> {
             Ok(self
                 .store
@@ -441,9 +492,10 @@ impl App {
                 .and_then(|(v, _)| serde_json::from_str::<Value>(&v).ok()))
         };
         self.layout = doc("widget_layout")?;
-        self.dislike = doc("features")?
-            .and_then(|v| Some(v.as_array()?.iter().any(|f| f == "dislike")))
-            .unwrap_or(false);
+        self.features = doc("features")?
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        self.dislike = self.features.iter().any(|f| f == "dislike");
         let saved = doc("saved_searches")?;
         self.saved = widgets::saved_searches(saved.as_ref());
         self.saved_ids = saved
@@ -476,6 +528,7 @@ impl App {
             }
         }
         let prefs = doc("spa_prefs")?.unwrap_or_default();
+        self.local_only_posts = prefs["local_only_posts"] == "1";
         self.post_mode = WinMode::parse(prefs["post_mode"].as_str().unwrap_or(""));
         self.composer_mode = WinMode::parse(prefs["composer_mode"].as_str().unwrap_or(""));
         for w in &mut self.windows {
@@ -628,11 +681,44 @@ impl App {
             Mode::Wiki(v) => v.docs(self),
             Mode::Directory(d) => vec![d.doc()],
             Mode::Photos(p) => vec![p.doc()],
+            Mode::Bookmarks(_) => vec!["bookmarks".into()],
             Mode::Jellyfin(_) => vec!["jf_np".into()],
+            Mode::Sheet(s) => s.doc().into_iter().collect(),
             Mode::Feed if self.stream == "pubstream" => vec!["pubstream".into()],
-            Mode::Feed if self.stream == "direct" => vec!["dm_recipients".into()],
+            Mode::Feed if matches!(self.stream, "network" | "direct") => {
+                let mut v: Vec<String> = ["folders", "stream_langs", "privacy_groups"]
+                    .map(String::from)
+                    .into();
+                if self.stream == "direct" {
+                    v.push("dm_recipients".into());
+                }
+                v.extend(self.net_doc());
+                v
+            }
             _ => Vec::new(),
         }
+    }
+
+    /// The hub doc of the filtered stream, while filters are set on the
+    /// network or DM feed.
+    fn net_doc(&self) -> Option<String> {
+        (matches!(self.mode, Mode::Feed)
+            && matches!(self.stream, "network" | "direct")
+            && !self.net.is_empty())
+        .then(|| format!("net?{}", self.net.query(self.stream == "direct")))
+    }
+
+    /// The hub's answer to the current filters is on its way: the daemon is
+    /// online and was asked for it lately (a failed fetch sends no event, so
+    /// after 30 s it counts as unanswered).
+    fn net_loading(&self) -> bool {
+        self.net_local
+            && matches!(self.daemon, Daemon::Running { online, .. } if online != Some(false))
+            && self.net_doc().is_some_and(|d| {
+                self.asked
+                    .get(&d)
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+            })
     }
 
     pub(super) fn want_docs(&mut self, a: &Account) {
@@ -647,6 +733,7 @@ impl App {
             .iter()
             .filter_map(widgets::doc_name)
             .chain(month)
+            .chain(matches!(self.popup, Some(windows::Popup::Audience(_))).then(|| "acl".into()))
         {
             let age = self
                 .store
@@ -777,6 +864,11 @@ impl App {
                 last_sync: None,
                 error: None,
             };
+            // A restarted daemon doesn't know the Matrix tab is open.
+            if let Mode::Matrix(m) = &self.mode {
+                let room = m.room().map(str::to_owned);
+                self.mx_watch(Some(room));
+            }
         }
         ok
     }
@@ -860,6 +952,9 @@ impl App {
                 .collect()
         };
         let mut order = vec![Focus::Nav];
+        if !self.sections().is_empty() {
+            order.push(Focus::Sections);
+        }
         order.extend(w(&p.left_bottom));
         order.extend(w(&p.top));
         if !matches!(self.mode, Mode::Hq) {
@@ -936,21 +1031,19 @@ impl App {
                 self.list.select(Some(0));
                 self.reload()?;
             }
-            Act::Filter(f) => {
-                if let Some(i) = self.filters.iter().position(|x| *x == f) {
-                    self.filters.remove(i);
-                } else {
-                    self.filters.push(f);
-                }
+            Act::NetToggle(k) => {
+                self.net.toggle(k);
                 to_feed(self)?;
             }
+            Act::NetMenu(which) => self.popup = Some(netfilter::menu(self, which)),
+            Act::NetRefine => self.open_refine(),
             Act::ToggleDirect => self.open_module(if self.stream == "direct" {
                 Module::Network
             } else {
                 Module::Direct
             })?,
             Act::ClearFilters => {
-                self.filters.clear();
+                self.net = Default::default();
                 self.open_module(Module::Network)?;
             }
             Act::Room(r) => {
@@ -967,6 +1060,24 @@ impl App {
             }
             Act::Draft(target) => {
                 self.focus = Focus::Main;
+                // A hub draft no composer holds moves into its composer's
+                // slot; what the slot held stays a draft of its own.
+                let target = match target.strip_prefix("draft:") {
+                    Some(_) => {
+                        let Some(a) = self.acct().cloned() else {
+                            return Ok(());
+                        };
+                        self.park_composers()?;
+                        match self.store.resume_draft(&a, &target)? {
+                            Some(slot) => slot,
+                            None => {
+                                self.notice = Some("Open this draft on the web.".into());
+                                return Ok(());
+                            }
+                        }
+                    }
+                    None => target,
+                };
                 let who = match self.acct().cloned() {
                     Some(a) if recipients::of_slot(&target).is_some() => {
                         recipients::names(&self.store, &a, &target)
@@ -1019,7 +1130,10 @@ impl App {
             Mode::Wiki(_) => Module::Wiki,
             Mode::Directory(_) => Module::Directory,
             Mode::Photos(_) => Module::Photos,
+            Mode::Bookmarks(_) => Module::Bookmarks,
             Mode::Jellyfin(_) => Module::Jellyfin,
+            Mode::Sheet(s) => s.module,
+            Mode::Matrix(_) => Module::Direct,
             Mode::Notifications { .. } => Module::Notifications,
             Mode::Outbox { .. } => Module::Outbox,
             Mode::Chat { .. } | Mode::ChatRoom { .. } => Module::Chat,
@@ -1034,8 +1148,19 @@ impl App {
 
     /// Switches the main column to a view (from the nav or a shortcut key).
     fn open_module(&mut self, m: Module) -> Result<()> {
+        let from = self.module();
+        if from != m && !self.hist_walk {
+            self.back_hist.push(from);
+            self.fwd_hist.clear();
+            if self.back_hist.len() > 50 {
+                self.back_hist.remove(0);
+            }
+        }
         if matches!(self.mode, Mode::Chat { .. } | Mode::ChatRoom { .. }) && m != Module::Chat {
             self.chat_watch(false, None);
+        }
+        if matches!(self.mode, Mode::Matrix(_)) {
+            self.mx_watch(None);
         }
         match m {
             Module::Network | Module::Direct | Module::Channel | Module::Pubstream => {
@@ -1101,9 +1226,19 @@ impl App {
                     self.mode = Mode::Photos(photos::Photos::new());
                 }
             }
+            Module::Bookmarks => {
+                if !matches!(self.mode, Mode::Bookmarks(_)) {
+                    self.mode = Mode::Bookmarks(bookmarks::Bm::default());
+                }
+            }
             Module::Directory => {
                 if !matches!(self.mode, Mode::Directory(_)) {
                     self.mode = Mode::Directory(directory::Dir::new());
+                }
+            }
+            Module::Settings | Module::Admin => {
+                if !matches!(&self.mode, Mode::Sheet(s) if s.module == m) {
+                    self.open_sections(m)?;
                 }
             }
             Module::Wiki => {
@@ -1174,7 +1309,22 @@ impl App {
 
 /// Opens an http(s)/mailto URL in the system browser. Other schemes are refused:
 /// links come from posts, i.e. from strangers.
-fn open_url(url: &str) -> Result<()> {
+/// `solidified-tui keys [--check]`.
+pub fn keys(check: bool) -> Result<()> {
+    let (k, warn) = keymap::Keymap::load(crate::config::path().as_deref());
+    for w in &warn {
+        eprintln!("{w}");
+    }
+    if check {
+        anyhow::ensure!(warn.is_empty(), "keybinds.toml has problems (above)");
+        eprintln!("keybinds.toml is fine.");
+    } else {
+        print!("{}", k.dump());
+    }
+    Ok(())
+}
+
+pub(crate) fn open_url(url: &str) -> Result<()> {
     let lower = url.to_ascii_lowercase();
     if !["http://", "https://", "mailto:"]
         .iter()
@@ -1216,6 +1366,7 @@ pub fn run(
     let themes_dir = crate::config::themes_dir();
     // Fail before entering the alternate screen, so the message is readable.
     let theme = Theme::load(&ui.theme, themes_dir.as_deref(), color).map_err(anyhow::Error::msg)?;
+    let (keymap, kb_warn) = keymap::Keymap::load(crate::config::path().as_deref());
     let (tx, rx) = channel();
     let mut app = App {
         store,
@@ -1256,13 +1407,19 @@ pub fn run(
         focus: Focus::Main,
         nav: Vec::new(),
         nav_sel: 0,
+        sec_sel: 0,
+        sec_last: HashMap::new(),
+        installed: Vec::new(),
         layout: None,
         saved: Vec::new(),
-        filters: Vec::new(),
+        net: Default::default(),
+        net_local: false,
         wstate: HashMap::new(),
         pomodoro: HashMap::new(),
         saved_ids: Vec::new(),
         dislike: false,
+        features: Vec::new(),
+        local_only_posts: false,
         windows: Vec::new(),
         next_win: 0,
         post_mode: WinMode::Modal,
@@ -1270,9 +1427,18 @@ pub fn run(
         popup: None,
         asked: HashMap::new(),
         player: Value::Null,
+        mx: Value::Null,
+        matrix_on: false,
+        keymap,
+        back_hist: Vec::new(),
+        fwd_hist: Vec::new(),
+        hist_walk: false,
     };
     app.reload()?;
     app.connect_daemon();
+    if !kb_warn.is_empty() {
+        app.notice = Some(kb_warn.join("; "));
+    }
 
     let mut terminal = ratatui::init();
     // Pastes arrive as one event (no Enter per line), see `Event::Paste`.
@@ -1352,6 +1518,9 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>)
                     if v["resource"] == "jellyfin" {
                         app.jf_want();
                     }
+                    if v["resource"] == "matrix" && matches!(app.mode, Mode::Matrix(_)) {
+                        app.mx = ipc::call(&app.socket, "mx_state").unwrap_or_default();
+                    }
                 }
                 Some("player") => {
                     app.player = v["data"].clone();
@@ -1383,133 +1552,166 @@ fn list_keys(list: &mut ListState, code: KeyCode) {
     }
 }
 
+/// List movement on a `ListState`; false: not a movement.
+fn list_act(list: &mut ListState, a: &str) -> bool {
+    let cur = list.selected().unwrap_or(0);
+    match a {
+        "list.down" => list.select_next(),
+        "list.up" => list.select_previous(),
+        "list.top" => list.select_first(),
+        "list.bottom" => list.select_last(),
+        "list.page_down" => list.select(Some(cur.saturating_add(10))),
+        "list.page_up" => list.select(Some(cur.saturating_sub(10))),
+        _ => return false,
+    }
+    true
+}
+
+/// List movement on an index into `0..=last`; false: not a movement.
+fn sel_act(sel: &mut usize, last: usize, a: &str) -> bool {
+    *sel = match a {
+        "list.down" => (*sel + 1).min(last),
+        "list.up" => sel.saturating_sub(1),
+        "list.top" => 0,
+        "list.bottom" => last,
+        "list.page_down" => (*sel + 10).min(last),
+        "list.page_up" => sel.saturating_sub(10),
+        _ => return false,
+    };
+    true
+}
+
 /// Returns false to quit.
 fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
-    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    if ctrl && key.code == KeyCode::Char('c') {
+    if let Some(w) = app.keymap.reload_if_changed() {
+        app.notice = Some(if w.is_empty() {
+            "keybinds.toml reloaded.".into()
+        } else {
+            w.join("; ")
+        });
+    }
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         return Ok(false);
     }
-    if app.popup.is_some() {
-        app.popup_key(key)?;
-        return Ok(true);
-    }
-    if ctrl && key.code == KeyCode::Up && app.restore_newest() {
-        return Ok(true);
-    }
-    // An opened post or composer: modal and page windows take every key, a
-    // docked one only while focused (Tab still moves on from it).
-    if let Some(i) = app.active_win() {
-        let docked = app.windows[i].mode == WinMode::Dock;
-        let tab = matches!(key.code, KeyCode::Tab | KeyCode::BackTab);
-        if !(docked && tab && !app.windows[i].typing()) {
-            return app.win_key(i, key);
+    match &app.popup {
+        Some(Popup::Leader(_)) => return app.leader_key(key),
+        Some(Popup::Help { .. }) => {
+            app.help_key(key);
+            return Ok(true);
         }
+        Some(_) => {
+            app.popup_key(key)?;
+            return Ok(true);
+        }
+        None => {}
     }
-    // Panels: Tab cycles nav → content → widgets, except where Tab is typing.
-    let typing = app.search_input.is_some()
-        || matches!(app.mode, Mode::Connections { input: Some(_), .. })
-        || matches!(&app.mode, Mode::Wiki(v) if v.input.is_some() && app.focus == Focus::Main)
-        || matches!(&app.mode, Mode::Directory(d) if d.input.is_some() && app.focus == Focus::Main)
-        || matches!(&app.mode, Mode::Photos(p) if p.input.is_some() && app.focus == Focus::Main)
-        || matches!(&app.mode, Mode::Jellyfin(j) if j.typing() && app.focus == Focus::Main);
-    // E: edit this page's widgets (the web's pencil), from anywhere not typing.
-    let chat_line = app.focus == Focus::Main && matches!(app.mode, Mode::ChatRoom { .. });
-    // Ctrl+K: the palette (in a line being typed it deletes to the end).
-    if !typing && !chat_line && ctrl && key.code == KeyCode::Char('k') {
-        app.open_palette();
+    let stack = app.contexts();
+    let typing = stack[0].is_text();
+    // The leader, from any page or window; a plain one not while typing.
+    if app.keymap.is_leader(&key) && (app.keymap.leader_chord() || !typing) {
+        app.popup = Some(Popup::Leader(String::new()));
         return Ok(true);
     }
-    if !typing && !chat_line && key.code == KeyCode::Char('E') {
-        let mut list = ListState::default();
-        list.select(Some(0));
-        app.popup = Some(Popup::Layout { list, adding: None });
-        return Ok(true);
+    // Matrix's image viewer and reaction picker take any key.
+    if app.active_win().is_none()
+        && app.focus == Focus::Main
+        && matches!(&app.mode, Mode::Matrix(m) if m.modal())
+    {
+        return app.matrix_key(key);
     }
-    if !typing && matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-        let order = app.focus_order();
-        let n = order.len();
-        let i = order.iter().position(|f| *f == app.focus).unwrap_or(0);
-        app.focus = order[if key.code == KeyCode::Tab {
-            (i + 1) % n
+    match app.keymap.resolve(&stack, &key) {
+        Some(a) => app.dispatch(a),
+        None if typing => {
+            app.type_key(key)?;
+            Ok(true)
+        }
+        None => Ok(true),
+    }
+}
+
+impl App {
+    /// Runs an action: the focused window, widget or page first, then the
+    /// global ones. Returns false to quit.
+    pub(super) fn dispatch(&mut self, a: &'static str) -> Result<bool> {
+        let done = if let Some(i) = self.active_win() {
+            self.win_act(i, a)?
         } else {
-            (i + n - 1) % n
-        }];
-        if app.focus == Focus::Nav {
-            // Start on the current view's entry.
-            let m = app.module();
-            if let Some(i) = app
-                .nav_entries()
-                .iter()
-                .position(|e| e.target == Target::Module(m))
-            {
-                app.nav_sel = i;
+            match self.focus {
+                Focus::Nav => self.nav_act(a)?,
+                Focus::Sections => self.sections_act(a)?,
+                Focus::Widget(id) => self.widget_act(id, a)?,
+                Focus::Main | Focus::Window(_) => self.page_act(a)?,
             }
-        }
-        return Ok(true);
+        };
+        if done { Ok(true) } else { self.global_act(a) }
     }
-    if !typing && app.focus == Focus::Nav {
-        let n = app.nav_entries().len();
-        match key.code {
-            KeyCode::Char('j') | KeyCode::Down => {
-                app.nav_sel = (app.nav_sel + 1).min(n.saturating_sub(1))
-            }
-            KeyCode::Char('k') | KeyCode::Up => app.nav_sel = app.nav_sel.saturating_sub(1),
-            KeyCode::Char('g') | KeyCode::Home => app.nav_sel = 0,
-            KeyCode::Char('G') | KeyCode::End => app.nav_sel = n.saturating_sub(1),
-            KeyCode::Esc => app.focus = Focus::Main,
-            KeyCode::Char('q') => return Ok(false),
-            KeyCode::Enter | KeyCode::Char('l') | KeyCode::Right => {
-                match app.nav_entries().get(app.nav_sel).map(|e| e.target.clone()) {
-                    Some(Target::Module(m)) => {
-                        app.notice = None;
-                        app.focus = Focus::Main;
-                        app.open_module(m)?;
-                    }
-                    Some(Target::Web(url)) => {
-                        app.notice = Some(match open_url(&url) {
-                            Ok(()) => format!("Opened {url} (no terminal view for it)"),
-                            Err(e) => format!("Couldn't open {url}: {e}"),
-                        });
-                    }
-                    None => {}
+
+    /// A plain key for the text field that has the keys.
+    fn type_key(&mut self, key: KeyEvent) -> Result<()> {
+        if let Some(i) = self.active_win() {
+            return self.compose_type(i, key);
+        }
+        let ed = match &mut self.mode {
+            _ if self.search_input.is_some() => self.search_input.as_mut(),
+            Mode::Connections { input, .. } => input.as_mut(),
+            Mode::ChatRoom { input, .. } => Some(input),
+            Mode::Wiki(v) => v.input.as_mut(),
+            Mode::Directory(d) => d.input.as_mut(),
+            Mode::Photos(p) => p.input.as_mut().map(|i| &mut i.1),
+            Mode::Bookmarks(b) => b.input.as_mut().map(|i| &mut i.1),
+            Mode::Jellyfin(j) => j.input_mut(),
+            Mode::Matrix(m) => Some(m.input_mut()),
+            _ => None,
+        };
+        if let Some(ed) = ed {
+            edit_key(ed, key);
+        }
+        Ok(())
+    }
+
+    fn nav_act(&mut self, a: &str) -> Result<bool> {
+        let last = self.nav_entries().len().saturating_sub(1);
+        match a {
+            "back" => self.focus = Focus::Main,
+            "open" => {
+                if let Some(t) = self
+                    .nav_entries()
+                    .get(self.nav_sel)
+                    .map(|e| e.target.clone())
+                {
+                    self.open_target(t)?;
                 }
             }
-            _ => {}
+            _ => return Ok(sel_act(&mut self.nav_sel, last, a)),
         }
-        return Ok(true);
+        Ok(true)
     }
-    if let (false, Focus::Widget(id)) = (typing, app.focus) {
-        let Some(placed) = app.page().find(id).cloned() else {
-            app.focus = Focus::Main;
+
+    fn widget_act(&mut self, id: WKey, a: &str) -> Result<bool> {
+        let Some(placed) = self.page().find(id).cloned() else {
+            self.focus = Focus::Main;
             return Ok(true);
         };
         let kind = placed.kind();
-        let rows = widgets::rows(app, &placed);
-        let st = app.wstate.entry(id).or_default();
+        let rows = widgets::rows(self, &placed);
+        let st = self.wstate.entry(id).or_default();
         clamp(st, rows.len());
-        let sel = st
-            .selected()
-            .and_then(|i| rows.get(i))
-            .map(|r| r.act.clone());
-        match key.code {
-            KeyCode::Esc if matches!(app.mode, Mode::Hq) => app.focus = Focus::Nav,
-            KeyCode::Esc => app.focus = Focus::Main,
-            KeyCode::Char('q') => return Ok(false),
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                if let Some(act) = sel {
-                    app.act(act)?;
+        let sel = st.selected().and_then(|i| rows.get(i));
+        let (act, label) = (sel.map(|r| r.act.clone()), sel.map(|r| r.label.clone()));
+        match a {
+            "back" if matches!(self.mode, Mode::Hq) => self.focus = Focus::Nav,
+            "back" => self.focus = Focus::Main,
+            "open" => {
+                if let Some(act) = act {
+                    self.act(act)?;
                 }
             }
-            KeyCode::Char('d') if kind == Kind::SavedSearches => {
-                let label = st
-                    .selected()
-                    .and_then(|i| rows.get(i))
-                    .map(|r| r.label.clone());
-                match label.and_then(|l| app.saved_ids.iter().find(|s| s.1 == l).cloned()) {
+            "item.delete" if kind == Kind::SavedSearches => {
+                match label.and_then(|l| self.saved_ids.iter().find(|s| s.1 == l).cloned()) {
                     Some((id, label)) => {
                         let mut list = ListState::default();
                         list.select(Some(0));
-                        app.popup = Some(Popup::Menu {
+                        self.popup = Some(Popup::Menu {
                             title: format!("Remove the saved search \u{201c}{label}\u{201d}?"),
                             items: vec![
                                 ('n', "Keep it".into(), windows::MenuAct::Nothing),
@@ -1522,360 +1724,287 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
                             list,
                         });
                     }
-                    None => app.notice = Some("Not saved on the hub yet.".into()),
+                    None => self.notice = Some("Not saved on the hub yet.".into()),
                 }
             }
-            KeyCode::Char('a') if kind == Kind::Notifications => {
-                app.enqueue(Action::NotifyAllSeen)?;
-                app.notice = Some("All marked read.".into());
+            "notif.all_read" if kind == Kind::Notifications => {
+                self.enqueue(Action::NotifyAllSeen)?;
+                self.notice = Some("All marked read.".into());
             }
-            KeyCode::Char('n') if kind == Kind::Tasks => app.open_task_form(),
-            KeyCode::Char('n') if kind == Kind::Notifications => {
-                app.focus = Focus::Main;
-                app.open_module(Module::Notifications)?;
+            "item.new" if kind == Kind::Tasks => self.open_task_form(),
+            "widget.settings" => self.open_settings(&placed.key),
+            "widget.reset" if kind == Kind::Pomodoro => {
+                self.pomodoro.remove(&placed.key);
             }
-            KeyCode::Char('e') => app.open_settings(&placed.key),
-            KeyCode::Char('x') if kind == Kind::Pomodoro => {
-                app.pomodoro.remove(&placed.key);
-            }
-            KeyCode::Char('c') => app.compose(None)?,
-            KeyCode::Char('s') => app.sync_now(),
-            c => list_keys(st, c),
+            _ => return Ok(list_act(st, a)),
         }
-        return Ok(true);
+        Ok(true)
     }
-    match &mut app.mode {
-        Mode::Outbox { rows, list } => {
-            let sel = list.selected().and_then(|i| rows.get(i)).cloned();
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('o') | KeyCode::Char('q') => app.mode = Mode::Feed,
-                KeyCode::Enter | KeyCode::Char('r') => {
-                    if let Some(r) = sel.filter(|r| r.state == OutboxState::Failed) {
-                        app.store.retry(r.id)?;
-                        app.reload()?;
-                        app.kick();
+
+    /// An action for the page's own view; false: not one of its own.
+    fn page_act(&mut self, a: &str) -> Result<bool> {
+        match &mut self.mode {
+            Mode::Outbox { rows, list } => {
+                let sel = list.selected().and_then(|i| rows.get(i)).cloned();
+                match a {
+                    "back" => self.mode = Mode::Feed,
+                    "open" | "outbox.retry" => {
+                        if let Some(r) = sel.filter(|r| r.state == OutboxState::Failed) {
+                            self.store.retry(r.id)?;
+                            self.reload()?;
+                            self.kick();
+                        }
+                    }
+                    "outbox.discard" => {
+                        if let (Some(r), Some(acct)) = (sel, self.acct().cloned()) {
+                            self.notice = Some(if !self.store.discard(&acct, r.id)? {
+                                "Can't discard: it may already be on the hub.".into()
+                            } else if matches!(r.kind, OutboxKind::Post | OutboxKind::Comment) {
+                                // Only typed text goes to drafts (Store::discard).
+                                "Discarded; the text is kept in your drafts.".into()
+                            } else {
+                                "Discarded.".into()
+                            });
+                            self.reload()?;
+                        }
+                    }
+                    _ => return Ok(list_act(list, a)),
+                }
+            }
+            Mode::Notifications { rows, list } => {
+                let sel = list.selected().and_then(|i| rows.get(i)).cloned();
+                match a {
+                    "back" => self.mode = Mode::Feed,
+                    "notif.all_read" => {
+                        self.enqueue(Action::NotifyAllSeen)?;
+                        self.notice = Some("All marked read.".into());
+                    }
+                    "open" => {
+                        if let Some(n) = sel {
+                            self.open_notification(n)?;
+                        }
+                    }
+                    "notif.web" => {
+                        if let Some(n) = sel.filter(|n| !n.link.is_empty()) {
+                            self.notice = Some(match open_url(&n.link) {
+                                Ok(()) => format!("Opened {}", n.link),
+                                Err(e) => format!("Couldn't open {}: {e}", n.link),
+                            });
+                        }
+                    }
+                    _ => return Ok(list_act(list, a)),
+                }
+            }
+            Mode::Chat { rooms, list } => match a {
+                "back" => {
+                    self.mode = Mode::Feed;
+                    self.chat_watch(false, None);
+                }
+                "open" => {
+                    if let Some(r) = list.selected().and_then(|i| rooms.get(i)).cloned() {
+                        self.open_room(r)?;
                     }
                 }
-                KeyCode::Char('d') => {
-                    if let (Some(r), Some(a)) = (sel, app.acct().cloned()) {
-                        app.notice = Some(if !app.store.discard(&a, r.id)? {
-                            "Can't discard: it may already be on the hub.".into()
-                        } else if matches!(r.kind, OutboxKind::Post | OutboxKind::Comment) {
-                            // Only typed text goes to drafts (Store::discard).
-                            "Discarded; the text is kept in your drafts.".into()
-                        } else {
-                            "Discarded.".into()
-                        });
-                        app.reload()?;
+                _ => return Ok(list_act(list, a)),
+            },
+            Mode::ChatRoom {
+                room,
+                input,
+                scroll,
+                ..
+            } => match a {
+                "back" => self.open_chat()?,
+                "chat.older" => *scroll += 10,
+                "chat.newer" => *scroll = scroll.saturating_sub(10),
+                "chat.send" => {
+                    if !input.is_blank() {
+                        let action = Action::Chat {
+                            room: room.id,
+                            body: input.text(),
+                        };
+                        *input = editor::Editor::new("");
+                        *scroll = 0;
+                        self.enqueue(action)?;
                     }
                 }
-                c => list_keys(list, c),
-            }
-        }
-        Mode::Notifications { rows, list } => {
-            let sel = list.selected().and_then(|i| rows.get(i)).cloned();
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => app.mode = Mode::Feed,
-                KeyCode::Char('a') => {
-                    app.enqueue(Action::NotifyAllSeen)?;
-                    app.notice = Some("All marked read.".into());
-                }
-                KeyCode::Enter => {
-                    if let Some(n) = sel {
-                        app.open_notification(n)?;
+                _ => return Ok(false),
+            },
+            Mode::Connections {
+                rows,
+                list,
+                filter,
+                input,
+            } => {
+                if let Some(ed) = input {
+                    match a {
+                        "back" => *input = None,
+                        "line.submit" => {
+                            let address = ed.text().trim().to_owned();
+                            if address.is_empty() {
+                                *input = None;
+                            } else {
+                                let f = *filter;
+                                self.enqueue(Action::Connect {
+                                    address: address.clone(),
+                                })?;
+                                self.open_connections(f, None)?;
+                                self.notice =
+                                    Some(format!("Connection request to {address} queued."));
+                            }
+                        }
+                        _ => return Ok(false),
                     }
+                    return Ok(true);
                 }
-                KeyCode::Char('o') => {
-                    if let Some(n) = sel.filter(|n| !n.link.is_empty()) {
-                        app.notice = Some(match open_url(&n.link) {
-                            Ok(()) => format!("Opened {}", n.link),
-                            Err(e) => format!("Couldn't open {}: {e}", n.link),
-                        });
+                let sel = list.selected().and_then(|i| rows.get(i)).cloned();
+                match a {
+                    // To the directory's section list.
+                    "back" => return Ok(false),
+                    "tab.next" | "tab.prev" => {
+                        let next = filter.step(if a == "tab.next" { 1 } else { -1 });
+                        self.open_connections(next, None)?;
                     }
-                }
-                c => list_keys(list, c),
-            }
-        }
-        Mode::Chat { rooms, list } => match key.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('C') => {
-                app.mode = Mode::Feed;
-                app.chat_watch(false, None);
-            }
-            KeyCode::Enter => {
-                if let Some(r) = list.selected().and_then(|i| rooms.get(i)).cloned() {
-                    app.open_room(r)?;
-                }
-            }
-            c => list_keys(list, c),
-        },
-        Mode::ChatRoom {
-            room,
-            input,
-            scroll,
-            ..
-        } => match key.code {
-            KeyCode::Esc => app.open_chat()?,
-            KeyCode::PageUp => *scroll += 10,
-            KeyCode::PageDown => *scroll = scroll.saturating_sub(10),
-            KeyCode::Enter if !key.modifiers.contains(KeyModifiers::SHIFT) => {
-                if !input.is_blank() {
-                    let action = Action::Chat {
-                        room: room.id,
-                        body: input.text(),
-                    };
-                    *input = editor::Editor::new("");
-                    *scroll = 0;
-                    app.enqueue(action)?;
-                }
-            }
-            _ => edit_key(input, key),
-        },
-        Mode::Connections {
-            rows,
-            list,
-            filter,
-            input,
-        } => {
-            if let Some(ed) = input {
-                match key.code {
-                    KeyCode::Esc => *input = None,
-                    KeyCode::Enter => {
-                        let address = ed.text().trim().to_owned();
-                        if address.is_empty() {
-                            *input = None;
-                        } else {
+                    "conn.connect" => *input = Some(editor::Editor::single_line("")),
+                    "conn.approve" => match sel {
+                        Some(c) if c.pending => {
                             let f = *filter;
-                            app.enqueue(Action::Connect {
-                                address: address.clone(),
-                            })?;
-                            app.open_connections(f, None)?;
-                            app.notice = Some(format!("Connection request to {address} queued."));
+                            self.enqueue(Action::Approve { id: c.id })?;
+                            self.open_connections(f, None)?;
+                            self.notice = Some(format!("Approving {}.", c.name));
                         }
-                    }
-                    _ => edit_key(ed, key),
-                }
-                return Ok(true);
-            }
-            let sel = list.selected().and_then(|i| rows.get(i)).cloned();
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('P') | KeyCode::Char('q') => app.mode = Mode::Feed,
-                KeyCode::Char('f') | KeyCode::Right => {
-                    let next = filter.step(1);
-                    app.open_connections(next, None)?;
-                }
-                KeyCode::Left => {
-                    let prev = filter.step(-1);
-                    app.open_connections(prev, None)?;
-                }
-                KeyCode::Char('n') => *input = Some(editor::Editor::single_line("")),
-                KeyCode::Char('a') => match sel {
-                    Some(c) if c.pending => {
-                        let f = *filter;
-                        app.enqueue(Action::Approve { id: c.id })?;
-                        app.open_connections(f, None)?;
-                        app.notice = Some(format!("Approving {}.", c.name));
-                    }
-                    Some(c) => app.notice = Some(format!("{} isn't waiting for approval.", c.name)),
-                    None => {}
-                },
-                KeyCode::Enter => {
-                    if let Some(c) = sel {
-                        app.author_filter = Some((c.address.clone(), c.name.clone()));
-                        app.mode = Mode::Feed;
-                        app.list.select(Some(0));
-                        app.reload()?;
-                        if app.rows.is_empty() {
-                            app.notice = Some(format!("No cached posts by {}.", c.name));
+                        Some(c) => {
+                            self.notice = Some(format!("{} isn't waiting for approval.", c.name))
                         }
-                    }
-                }
-                c => list_keys(list, c),
-            }
-        }
-        Mode::Files { scroll } => match key.code {
-            KeyCode::Esc | KeyCode::Char('F') | KeyCode::Char('q') => app.mode = Mode::Feed,
-            KeyCode::Char('j') | KeyCode::Down => *scroll = scroll.saturating_add(1),
-            KeyCode::Char('k') | KeyCode::Up => *scroll = scroll.saturating_sub(1),
-            KeyCode::Char('D') => {
-                app.notice = Some(match app.daemon {
-                    Daemon::Running { .. } => match ipc::call(&app.socket, "confirm_deletes") {
-                        Ok(_) => "Held deletes confirmed; the daemon runs them now.".into(),
-                        Err(e) => format!("{e}"),
+                        None => {}
                     },
-                    Daemon::NotRunning => {
-                        "No daemon: run `solidified-tui files sync --confirm-deletes`.".into()
+                    "open" => {
+                        if let Some(c) = sel {
+                            self.author_filter = Some((c.address.clone(), c.name.clone()));
+                            self.mode = Mode::Feed;
+                            self.list.select(Some(0));
+                            self.reload()?;
+                            if self.rows.is_empty() {
+                                self.notice = Some(format!("No cached posts by {}.", c.name));
+                            }
+                        }
                     }
-                });
+                    _ => return Ok(list_act(list, a)),
+                }
             }
-            _ => {}
-        },
-        Mode::Hq => {
-            if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc) {
-                return Ok(false);
-            }
+            Mode::Files { scroll } => match a {
+                "back" => self.mode = Mode::Feed,
+                "list.down" => *scroll = scroll.saturating_add(1),
+                "list.up" => *scroll = scroll.saturating_sub(1),
+                "list.page_down" => *scroll = scroll.saturating_add(10),
+                "list.page_up" => *scroll = scroll.saturating_sub(10),
+                "files.confirm" => {
+                    self.notice = Some(match self.daemon {
+                        Daemon::Running { .. } => {
+                            match ipc::call(&self.socket, "confirm_deletes") {
+                                Ok(_) => "Held deletes confirmed; the daemon runs them now.".into(),
+                                Err(e) => format!("{e}"),
+                            }
+                        }
+                        Daemon::NotRunning => {
+                            "No daemon: run `solidified-tui files sync --confirm-deletes`.".into()
+                        }
+                    });
+                }
+                _ => return Ok(false),
+            },
+            Mode::Hq => return Ok(false),
+            Mode::Calendar(_) => return self.calendar_act(a),
+            Mode::Notepad { .. } => return self.notepad_act(a),
+            Mode::Collection { .. } => return self.collection_act(a),
+            Mode::Wiki(_) => return self.wiki_act(a),
+            Mode::Directory(_) => return self.directory_act(a),
+            Mode::Photos(_) => return self.photos_act(a),
+            Mode::Bookmarks(_) => return self.bookmarks_act(a),
+            Mode::Jellyfin(_) => return self.jellyfin_act(a),
+            Mode::Sheet(_) => return self.sheet_act(a),
+            Mode::Matrix(_) => return self.matrix_act(a),
+            Mode::Feed => return self.feed_act(a),
         }
-        Mode::Calendar(_) => return app.calendar_key(key),
-        Mode::Notepad { .. } => return app.notepad_key(key),
-        Mode::Collection { .. } => return app.collection_key(key),
-        Mode::Wiki(_) => return app.wiki_key(key),
-        Mode::Directory(_) => return app.directory_key(key),
-        Mode::Photos(_) => return app.photos_key(key),
-        Mode::Jellyfin(_) => return app.jellyfin_key(key),
-        Mode::Feed => {
-            app.notice = None;
-            if let Some(ed) = &mut app.search_input {
-                match key.code {
-                    KeyCode::Esc => app.search_input = None,
-                    KeyCode::Enter => {
-                        let q = ed.text().trim().to_owned();
-                        app.search_input = None;
-                        app.search = (!q.is_empty()).then_some(q);
-                        app.list.select(Some(0));
-                        app.reload()?;
-                    }
-                    _ => edit_key(ed, key),
-                }
-                return Ok(true);
-            }
-            let move_by = |app: &mut App, d: isize| {
-                if !app.rows.is_empty() {
-                    let max = app.rows.len() as isize - 1;
-                    let cur = app.list.selected().unwrap_or(0) as isize;
-                    app.list
-                        .select(Some((cur.saturating_add(d)).clamp(0, max) as usize));
-                }
-            };
-            match key.code {
-                KeyCode::Esc if app.search.is_some() => {
-                    app.search = None;
-                    app.reload()?;
-                }
-                KeyCode::Char('/') => {
-                    app.search_input = Some(editor::Editor::single_line(
-                        app.search.as_deref().unwrap_or(""),
-                    ));
-                }
-                // Save the search (shared with the web's saved searches).
-                KeyCode::Char('+') if app.search.is_some() => {
-                    let q = app.search.clone().unwrap_or_default();
-                    if app.saved.iter().any(|s| s.0 == q) {
-                        app.notice = Some(format!("\u{201c}{q}\u{201d} is saved already."));
-                    } else {
-                        app.enqueue(Action::SavedSearchAdd {
-                            label: q.clone(),
-                            params: serde_json::json!({ "search": q }).to_string(),
-                        })?;
-                        app.notice = Some(format!("Saving the search \u{201c}{q}\u{201d}."));
-                    }
-                }
-                KeyCode::Char('H') => app.open_module(if app.stream == "direct" {
-                    Module::Network
-                } else {
-                    Module::Direct
-                })?,
-                KeyCode::Esc if app.author_filter.is_some() => {
-                    app.author_filter = None;
-                    app.reload()?;
-                }
-                KeyCode::Char('q') | KeyCode::Esc => return Ok(false),
-                KeyCode::Char('j') | KeyCode::Down => move_by(app, 1),
-                KeyCode::Char('k') | KeyCode::Up => move_by(app, -1),
-                KeyCode::PageDown => move_by(app, 10),
-                KeyCode::PageUp => move_by(app, -10),
-                KeyCode::Char('g') | KeyCode::Home => move_by(app, isize::MIN),
-                KeyCode::Char('G') | KeyCode::End => move_by(app, isize::MAX),
-                // Scroll the post; draw() clamps to its length.
-                KeyCode::Char('J') | KeyCode::Char(' ') => {
-                    app.scroll = app.scroll.saturating_add(3)
-                }
-                KeyCode::Char('K') => app.scroll = app.scroll.saturating_sub(3),
-                KeyCode::Char('.') => {
-                    if let Some(it) = app.selected() {
-                        app.popup = Some(windows::post_menu(it, false, app.dislike));
-                    }
-                }
-                KeyCode::Char(c @ ('v' | 'L' | 'r' | 'l' | 'd' | 'b' | '1'..='9')) => {
-                    if let Some(it) = app.selected().cloned() {
-                        app.post_key(c, &it)?;
-                    } else if c == 'L' {
-                        app.show_links();
-                    }
-                }
-                KeyCode::Char('t') => {
-                    let names = builtin_names();
-                    let i = names
-                        .iter()
-                        .position(|n| *n == app.theme.id)
-                        .map_or(0, |i| i + 1);
-                    let next = names[i % names.len()].clone();
-                    app.set_theme(&next);
-                }
-                KeyCode::Char('R') => app.reload()?,
-                KeyCode::Char('A') if app.accounts.len() > 1 => {
-                    app.current = (app.current + 1) % app.accounts.len();
-                    app.list.select(Some(0));
-                    app.reload()?;
-                }
-                KeyCode::Char('c') => app.new_post()?,
-                KeyCode::Char('s') => app.sync_now(),
-                KeyCode::Char('o') => {
-                    if let Some(a) = app.acct().cloned() {
-                        let rows = app.store.outbox_open(&a)?;
-                        let mut list = ListState::default();
-                        list.select((!rows.is_empty()).then_some(0));
-                        app.mode = Mode::Outbox { rows, list };
-                    }
-                }
-                KeyCode::Char('F') => app.mode = Mode::Files { scroll: 0 },
-                KeyCode::Char('V') => {
-                    app.view = match app.view {
-                        FeedView::Cards => FeedView::List,
-                        FeedView::List => FeedView::Cards,
-                    };
-                    app.notice = Some(format!(
-                        "{} view ([ui] view = \"{}\" in config.toml to keep it)",
-                        if app.view == FeedView::Cards {
-                            "Card"
-                        } else {
-                            "List"
-                        },
-                        if app.view == FeedView::Cards {
-                            "cards"
-                        } else {
-                            "list"
-                        },
-                    ));
-                }
-                KeyCode::Char('S') => {
-                    app.sort = app.sort.next();
-                    app.list.select(Some(0));
-                    app.reload()?;
-                    app.notice = Some(format!(
-                        "Sorted by {} ([ui] sort = \"{}\" in config.toml to keep it)",
-                        app.sort.label(),
-                        app.sort.name()
-                    ));
-                }
-                KeyCode::Char('P') => app.open_connections(ConnFilter::All, None)?,
-                KeyCode::Char('C') => app.open_chat()?,
-                KeyCode::Enter => {
-                    if let Some(it) = app.selected().cloned() {
-                        app.open_thread(it)?;
-                    }
-                }
-                KeyCode::Char('n') => {
-                    if let Some(a) = app.acct().cloned() {
-                        let rows = app.store.notifications(&a, NOTIFICATIONS_SHOWN)?;
-                        let mut list = ListState::default();
-                        list.select((!rows.is_empty()).then_some(0));
-                        app.mode = Mode::Notifications { rows, list };
-                    }
-                }
-                _ => {}
-            }
-        }
+        Ok(true)
     }
-    Ok(true)
+
+    fn feed_act(&mut self, a: &str) -> Result<bool> {
+        self.notice = None;
+        if let Some(ed) = &mut self.search_input {
+            match a {
+                "back" => self.search_input = None,
+                "line.submit" => {
+                    let q = ed.text().trim().to_owned();
+                    self.search_input = None;
+                    self.search = (!q.is_empty()).then_some(q);
+                    self.list.select(Some(0));
+                    self.reload()?;
+                }
+                _ => return Ok(false),
+            }
+            return Ok(true);
+        }
+        let n = self.rows.len().saturating_sub(1);
+        let mut sel = self.list.selected().unwrap_or(0);
+        if sel_act(&mut sel, n, a) {
+            if !self.rows.is_empty() {
+                self.list.select(Some(sel));
+            }
+            return Ok(true);
+        }
+        match a {
+            "back" if self.search.is_some() => {
+                self.search = None;
+                self.reload()?;
+            }
+            "back" if self.author_filter.is_some() => {
+                self.author_filter = None;
+                self.reload()?;
+            }
+            "search" => {
+                self.search_input = Some(editor::Editor::single_line(
+                    self.search.as_deref().unwrap_or(""),
+                ));
+            }
+            // Save the search (shared with the web's saved searches).
+            "feed.save_search" if self.search.is_some() => {
+                let q = self.search.clone().unwrap_or_default();
+                if self.saved.iter().any(|s| s.0 == q) {
+                    self.notice = Some(format!("\u{201c}{q}\u{201d} is saved already."));
+                } else {
+                    self.enqueue(Action::SavedSearchAdd {
+                        label: q.clone(),
+                        params: serde_json::json!({ "search": q }).to_string(),
+                    })?;
+                    self.notice = Some(format!("Saving the search \u{201c}{q}\u{201d}."));
+                }
+            }
+            // Messenger's header switcher: Direct messages → Matrix.
+            "tab.next" if self.stream == "direct" && self.matrix_on && self.search.is_none() => {
+                self.open_matrix()
+            }
+            // Scroll the post; draw() clamps to its length.
+            "scroll.down" => self.scroll = self.scroll.saturating_add(3),
+            "scroll.up" => self.scroll = self.scroll.saturating_sub(3),
+            "post.menu" => {
+                if let Some(it) = self.selected() {
+                    self.popup = Some(windows::post_menu(it, false, self.dislike));
+                }
+            }
+            "open" => {
+                if let Some(it) = self.selected().cloned() {
+                    self.open_thread(it)?;
+                }
+            }
+            _ if a.starts_with("post.") => match self.selected().cloned() {
+                Some(it) => return self.post_act(a, &it),
+                None if a == "post.links" => self.show_links(),
+                None => {}
+            },
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

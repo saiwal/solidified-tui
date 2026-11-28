@@ -10,7 +10,6 @@
 
 use anyhow::Result;
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -19,7 +18,7 @@ use serde_json::{Value, json};
 use solidified_api::jellyfin::{JfItem, JfLyric, TICKS_PER_SECOND};
 use solidified_store::{Action, OutboxKind};
 
-use super::{App, Daemon, Mode, edit_key, editor};
+use super::{App, Daemon, Mode, editor};
 use crate::ipc;
 use crate::player::{cover_key, doc_account};
 
@@ -56,6 +55,10 @@ impl Jf {
 
     pub fn typing(&self) -> bool {
         self.input.is_some()
+    }
+
+    pub fn input_mut(&mut self) -> Option<&mut editor::Editor> {
+        self.input.as_mut()
     }
 
     /// The doc the list shows.
@@ -174,7 +177,7 @@ impl App {
         })
     }
 
-    fn jf_call(&mut self, op: &str, args: Value) {
+    pub(super) fn jf_call(&mut self, op: &str, args: Value) {
         if !matches!(self.daemon, Daemon::Running { .. }) {
             self.notice =
                 Some("The player runs in the daemon: start `solidified-tui daemon`.".into());
@@ -231,27 +234,9 @@ impl App {
         }
     }
 
-    /// Player keys that work on any page focus (Space, n, p, …); false: not one.
-    fn jf_player_key(&mut self, key: KeyEvent) -> bool {
-        let cmd = match key.code {
-            KeyCode::Char(' ') => "toggle",
-            KeyCode::Char('>') => "next",
-            KeyCode::Char('<') => "prev",
-            KeyCode::Char(']') => "fwd",
-            KeyCode::Char('[') => "back",
-            KeyCode::Char('+') | KeyCode::Char('=') => "vol+",
-            KeyCode::Char('-') => "vol-",
-            KeyCode::Char('x') => "stop",
-            KeyCode::Char('*') => "fav",
-            _ => return false,
-        };
-        self.jf_call("jf_ctl", json!({ "cmd": cmd }));
-        true
-    }
-
-    pub(super) fn jellyfin_key(&mut self, key: KeyEvent) -> Result<bool> {
+    pub(super) fn jellyfin_act(&mut self, a: &str) -> Result<bool> {
         let Mode::Jellyfin(j) = &self.mode else {
-            return Ok(true);
+            return Ok(false);
         };
         let mut j = j.clone();
         let list = items(self, &j.doc()).unwrap_or_default();
@@ -259,44 +244,32 @@ impl App {
         let sel = list.get(j.sel.min(last)).cloned();
         let mut leave = false;
         if let Some(ed) = &mut j.input {
-            match key.code {
-                KeyCode::Esc => j.input = None,
-                KeyCode::Enter => {
+            match a {
+                "back" => j.input = None,
+                "line.submit" => {
                     let q = ed.text().trim().to_owned();
                     j.input = None;
                     if !q.is_empty() {
                         j.push(format!("search:{q}"), format!("\u{201c}{q}\u{201d}"));
                     }
                 }
-                _ => edit_key(ed, key),
+                _ => return Ok(false),
             }
-        } else if !self.jf_player_key(key) {
-            match key.code {
-                KeyCode::Char('q') => return Ok(false),
-                KeyCode::Esc | KeyCode::Backspace => match j.stack.pop() {
+        } else {
+            match a {
+                "back" => match j.stack.pop() {
                     Some((_, _, s)) => j.sel = s,
-                    None if key.code == KeyCode::Esc => leave = true,
-                    None => {}
+                    None => leave = true,
                 },
-                KeyCode::Char('j') | KeyCode::Down => j.sel = (j.sel + 1).min(last),
-                KeyCode::Char('k') | KeyCode::Up => j.sel = j.sel.saturating_sub(1),
-                KeyCode::Char('g') | KeyCode::Home => j.sel = 0,
-                KeyCode::Char('G') | KeyCode::End => j.sel = last,
-                KeyCode::PageDown => j.sel = (j.sel + 10).min(last),
-                KeyCode::PageUp => j.sel = j.sel.saturating_sub(10),
-                KeyCode::Left | KeyCode::Right => {
-                    let step = if key.code == KeyCode::Left {
-                        TABS.len() - 1
-                    } else {
-                        1
-                    };
+                "tab.next" | "tab.prev" => {
+                    let step = if a == "tab.prev" { TABS.len() - 1 } else { 1 };
                     j.tab = (j.tab + step) % TABS.len();
                     j.stack.clear();
                     j.sel = 0;
                 }
-                KeyCode::Char('/') => j.input = Some(editor::Editor::single_line("")),
-                KeyCode::Char('l') => j.lyrics = !j.lyrics,
-                KeyCode::Enter => {
+                "search" => j.input = Some(editor::Editor::single_line("")),
+                "jf.lyrics" => j.lyrics = !j.lyrics,
+                "open" => {
                     if let Some(i) = sel {
                         match container(&i) {
                             Some(k) => j.push(format!("{k}:{}", i.id), i.name.clone()),
@@ -313,33 +286,33 @@ impl App {
                         }
                     }
                 }
-                KeyCode::Char('i') => {
+                "jf.mix" => {
                     if let Some(i) = sel {
                         j.push(format!("mix:{}", i.id), format!("Mix from {}", i.name));
                     }
                 }
-                KeyCode::Char('s') => {
+                // The page's own refresh: its doc again.
+                "sync" => {
                     let d = j.doc();
                     let _ = self.store.forget_doc(&doc_account(), &format!("jf:{d}"));
                     self.asked.remove(&format!("jf:{d}"));
                 }
-                KeyCode::Char('P') => {
+                "jf.share" => {
                     // What plays, else the selected entry (an album, a film…).
                     match playing(self).or(sel) {
                         Some(i) => self.share(&share_text(&i))?,
                         None => self.notice = Some("Nothing to share.".into()),
                     }
                 }
-                KeyCode::Char('A') => {
-                    if self.acct().is_some() {
-                        let cur = self.np_audience().unwrap_or_else(|| "off".into());
-                        let i = AUDIENCES.iter().position(|a| *a == cur).unwrap_or(0);
-                        let audience = AUDIENCES[(i + 1) % AUDIENCES.len()].to_owned();
-                        self.notice = Some(format!("Now playing on your profile: {audience}"));
-                        self.enqueue(Action::NpAudience { audience })?;
-                    }
+                "jf.audience" if self.acct().is_some() => {
+                    let cur = self.np_audience().unwrap_or_else(|| "off".into());
+                    let i = AUDIENCES.iter().position(|a| *a == cur).unwrap_or(0);
+                    let audience = AUDIENCES[(i + 1) % AUDIENCES.len()].to_owned();
+                    self.notice = Some(format!("Now playing on your profile: {audience}"));
+                    self.enqueue(Action::NpAudience { audience })?;
                 }
-                _ => {}
+                _ if super::sel_act(&mut j.sel, last, a) => {}
+                _ => return Ok(false),
             }
         }
         if leave {

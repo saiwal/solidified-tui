@@ -204,6 +204,15 @@ pub enum Target {
     Event(Option<i64>),
     /// A new task.
     Task,
+    /// The stream filters' refinements (`tui/netfilter.rs`).
+    NetRefine,
+    /// A composer's ⋯ options (`tui/postopts.rs`): its slot and kind, and
+    /// the fields the channel's features hide.
+    ComposeOpts {
+        slot: String,
+        kind: super::postopts::Kind,
+        hide: Vec<&'static str>,
+    },
 }
 
 /// A small form: typed fields over a JSON object (`config`).
@@ -261,6 +270,29 @@ const TASK_FIELDS: &[Field] = &[
     },
 ];
 
+const REFINE_FIELDS: &[Field] = &[
+    Field {
+        key: "tag",
+        label: "Hashtag",
+        kind: FieldKind::Text,
+    },
+    Field {
+        key: "dbegin",
+        label: "From date (YYYY-MM-DD)",
+        kind: FieldKind::Text,
+    },
+    Field {
+        key: "dend",
+        label: "To date (YYYY-MM-DD)",
+        kind: FieldKind::Text,
+    },
+    Field {
+        key: "cmax",
+        label: "Closeness",
+        kind: FieldKind::Choice(super::netfilter::CLOSENESS),
+    },
+];
+
 impl Form {
     pub fn new(target: Target, config: Value) -> Self {
         let mut list = ListState::default();
@@ -277,11 +309,15 @@ impl Form {
         }
     }
 
-    pub fn fields(&self) -> &'static [Field] {
+    pub fn fields(&self) -> Vec<&'static Field> {
         match &self.target {
-            Target::Widget { entry, .. } => schema(widgets::entry_id(entry).unwrap_or("")),
-            Target::Event(_) => EVENT_FIELDS,
-            Target::Task => TASK_FIELDS,
+            Target::Widget { entry, .. } => schema(widgets::entry_id(entry).unwrap_or(""))
+                .iter()
+                .collect(),
+            Target::Event(_) => EVENT_FIELDS.iter().collect(),
+            Target::Task => TASK_FIELDS.iter().collect(),
+            Target::NetRefine => REFINE_FIELDS.iter().collect(),
+            Target::ComposeOpts { kind, hide, .. } => kind.fields(hide),
         }
     }
 
@@ -294,6 +330,14 @@ impl Form {
             Target::Event(None) => "New event".into(),
             Target::Event(Some(_)) => "Edit event".into(),
             Target::Task => "New task".into(),
+            Target::NetRefine => "Refine the stream".into(),
+            Target::ComposeOpts { kind, .. } => match kind {
+                super::postopts::Kind::Post => "Post options".into(),
+                super::postopts::Kind::Note => "Note options".into(),
+                super::postopts::Kind::Wiki => "Wiki page options".into(),
+                super::postopts::Kind::Coll { c, .. } => format!("{} options", c.one()),
+                super::postopts::Kind::Plain => "Options".into(),
+            },
         }
     }
 }
@@ -524,7 +568,7 @@ impl App {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let fields = form.fields();
         let i = form.list.selected().unwrap_or(0).min(fields.len() - 1);
-        let field = &fields[i];
+        let field = fields[i];
         let config = form.config.as_object_mut().expect("an object");
         if let Some(ed) = &mut form.edit {
             let single = matches!(field.kind, FieldKind::Text | FieldKind::Number);
@@ -547,6 +591,27 @@ impl App {
             KeyCode::Char('s') => {
                 return match &form.target {
                     Target::Widget { .. } => self.save_settings(form).map(|()| false),
+                    Target::ComposeOpts { slot, kind, hide } => {
+                        let cur = self.compose_opts(slot);
+                        match super::postopts::from_form(*kind, hide, &cur, &form.config) {
+                            Ok(o) => self.set_compose_opts(&slot.clone(), o).map(|()| false),
+                            Err(e) => {
+                                self.notice = Some(e);
+                                Ok(true)
+                            }
+                        }
+                    }
+                    Target::NetRefine => match self.save_refine(&form.config) {
+                        Ok(()) => {
+                            let f = self.net.clone();
+                            self.apply_net(f)?;
+                            Ok(false)
+                        }
+                        Err(e) => {
+                            self.notice = Some(e);
+                            Ok(true)
+                        }
+                    },
                     Target::Event(id) => match event_body(&form.config) {
                         Ok(event) => {
                             self.enqueue(solidified_store::Action::EventSave {
@@ -702,7 +767,9 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
             height: edit_h.min(inner.height),
             ..inner
         };
-        let eb = ratatui::widgets::Block::bordered().border_style(t.accent);
+        let eb = ratatui::widgets::Block::bordered()
+            .border_type(ratatui::widgets::BorderType::Rounded)
+            .border_style(t.accent);
         let ei = eb.inner(er);
         let (rows, cur) = ed.view(ei.width.max(2) as usize, ei.height.max(1) as usize);
         f.render_widget(

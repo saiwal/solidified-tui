@@ -36,6 +36,9 @@ Dispatch: `spa/src/mod/spa.php` → `Router::dispatch()` (`Router.php:96`). `arg
 | GET | `/spa/csrf` | `{token}` — session-scoped CSRF token, required as `X-CSRF-Token` on writes | `Handlers/Csrf.php` |
 | GET | `/spa/nav` | Viewer identity (`viewer.uid` = 0 when anonymous; never absent), channels list, apps | `Handlers/Nav.php:37-131` |
 | GET | `/spa/pconfig[?channel=nick]` | Per-user SPA prefs; Android client uses it to confirm login | `Handlers/Pconfig.php`; `hubzilla-android/.../AuthRepository.kt` |
+| GET | `/spa/settings/notifications` | flat `{vnotify1…15, always_show_in_notices, update_notices_per_parent, notify1…9, evdays, …}` as 0/1; `vnotify11` (admin) and `vnotify13` (no public stream) are left out when hidden | `Handlers/Settings.php` getNotificationSettings |
+| POST | `/spa/settings/<section>` | partial JSON body: each section sets only the keys present (`isset`), so one key per request is safe to resend; features take `{feature, enabled}` (403 when locked), integrations `{action:"toggle-frontend", id, override}` | `Handlers/Settings.php` post, postDisplaySettings, postNotificationSettings, postFeaturesSettings, postIntegrationsSettings |
+| GET | `/spa/admin/summary`, `/inspect-queue`, `/queueworker` | site admin only; summary `{accounts:{total,blocked,expired,expiring}, pending, channels, queue, plugins[], version}`; queue `{items:[outq rows], total}`; queueworker `{total, active_workers, by_command[{cmd,total}], jobs, settings{…}}` | `Handlers/Admin.php` getSummary, getQueue, getQueueworker |
 | GET | `/spa/settings/features` | `{features:[{name, label, enabled, locked, …}]}`; the TUI keeps the enabled names (doc `features`) to show dislikes only with `dislike` on | `Handlers/Settings.php` getFeaturesSettings |
 | GET | `/spa/webpages/:nick[?iid=N]` | List `{data:[{iid, mid, title, pagelink, mimetype, created, edited, is_private, view_url, edit_url}]}` (no body, no uuid); `?iid=` → one page with `uuid, body, summary, slug, …` (write_pages) | `Handlers/Webpages.php` get, formatDetail |
 | POST | `/spa/webpages[/:nick]` | `{action:"create"\|"update"\|"delete", nick, …}`; create → `{iid, uuid, mid}`; `pagetitle` is the slug (empty → the uuid); update without `scope` keeps the ACL but rewrites `summary`/`mimetype` | `Handlers/Webpages.php` post |
@@ -45,6 +48,7 @@ Dispatch: `spa/src/mod/spa.php` → `Router::dispatch()` (`Router.php:96`). `arg
 | Method | Path | Notes | Source |
 |---|---|---|---|
 | GET | `/spa/network` | Main ("grid") stream. Params: `start` (offset), `order` (`created`\|`commented`\|`unthreaded`\|ranked), filters `star, liked, conv, dm, unseen, gid, cid, xchan, net, search, tag, cat, lang, verb, file, has, dbegin, dend, cmin, cmax, pf` | `Handlers/Network.php`, `Concerns/StreamFilters.php:39-89`, `Concerns/StreamOrdering.php:66` |
+| GET | `/spa/network/langs`, `/spa/folders`, `/spa/privacy-groups` | The filter widget's lists: `[{lang,total}]` (last 90 days, ≥3 posts); folder names (`string[]` without `counts=1`); groups `[{id,name,…}]` (needs the Privacy Groups app, else an error and an empty picker) | `Handlers/Network.php` langs, `Handlers/Folders.php`, `Handlers/PrivacyGroups.php` listGroups |
 | GET | `/spa/hq-messages` | HQ/inbox, same filter params | `Handlers/HqMessages.php`, `StreamFilters.php:13-16` |
 | GET | `/spa/channel/:nick` | Channel wall | `Handlers/Channel.php` |
 | GET | `/spa/pubstream` | Public stream — **different pagination**: `data.posts`, `data.page`, `data.has_more` | `Handlers/Pubstream.php`; `~hz-tui/docs/api-gaps.md` §6 |
@@ -84,6 +88,13 @@ Verified on ddev (fixtures `chat-*.json`): the room list is 403 "Chatrooms app n
 - `GET /spa/profile/:nick`, `/spa/profiles` — `Handlers/Profile.php`, `Profiles.php`.
 - `GET /spa/siteinfo` — includes `version` (core project version, null when `hidden_version_siteinfo`), addons, themes, registration — `Handlers/Siteinfo.php:70-85`.
 
+### Bookmarks
+`packages/spa-core/php/Api/Handlers/Bookmarks.php` (verified live on ddev 2026-11-28). Bookmarks are core `menu` + `menu_item` rows; every route but `/chat` answers 403 unless the channel has the Bookmarks app (`Apps::system_app_installed`).
+- `GET /spa/bookmarks` → `{menus:[{id, name, label, system, items:[{id, url, visit_url, title, order, is_chat, is_zid, private}]}]}`, folders by name, items by `order` then title. Show `label` (a post-derived folder's `name` is `"<hash16> Name"`). `url`/`title` come back HTML-decoded although core stores `&amp;`.
+- `POST /spa/bookmarks {url, title, menu_id?, menu_name?, private?, ischat?}`: core `bookmark_add`, which does nothing for a link already in the target folder (resend-safe). Neither folder key = the default folder named after you (created on first use).
+- `POST /spa/bookmarks/:id {title?, url?, menu_id?}` edits (keeps the ACL); `POST /spa/bookmarks/folder {menu_id?, name, desc?}` creates or renames, 409 when the channel already has a menu of that name.
+- `DELETE /spa/bookmarks/:id`, `DELETE /spa/bookmarks/folder/:menu_id` (with its items); unknown ids → 404.
+
 ### Files (non-DAV, for reference only)
 `/spa/files/:nick/{folder/:hash, meta/:hash, quota, download/:hash, search, …}` — `Handlers/Files.php:11-26`. File sync uses DAV (§9), but `quota` is a cheap way to show storage usage.
 
@@ -97,6 +108,18 @@ Verified on ddev (fixtures `chat-*.json`): the room list is 403 "Chatrooms app n
 is `off` (answers `{stored:false}`), and drops a state older than 1200 s
 (`STALE_SECONDS`), so pushes need a heartbeat. Jellyfin itself is never
 reached through the hub (`src/modules/jellyfin/api.ts` header).
+
+### Drafts
+
+`packages/spa-core/php/Api/Handlers/Drafts.php` (verified live on ddev 2026-11-28, fixture `drafts.json`):
+drafts are unpublished `item` rows (`resource_type = 'draft'`, `item_unpublished = 1`).
+- `GET /spa/drafts?type=post,article,…` lists the channel's drafts whose `route` JSON scope starts with one of the types (`[a-z]+` only), newest edit first, no paging: `{serverMid, scope, slug, category, extra, created, updated (ms), preview, body, title, summary, mimetype}` (formatDraft; markdown bodies come back decoded).
+- `POST /spa/drafts {body, title, summary, mimetype, scope, slug, category, extra}` creates one and answers `{mid}`. Not idempotent.
+- `POST /spa/drafts/update {mid, …}` sets only the keys sent (`array_key_exists`); missing ones, including `extra`, keep their stored values. Unknown mid → 404 `Draft not found`.
+- `POST /spa/drafts/delete {mid}` hard-deletes it. Unknown mid → 404.
+- The mid goes in the body, never the path (it is a full URL).
+- Scopes the web writes (`src/shared/editor/composers/*`, `src/modules/hq/widgets/DraftsWidget.tsx`): `post:new`, `post:reply:<id>`, `article|card|webpage:new` / `:edit:<uuid>`, `note:new` / `note:edit:<mid>`, `wiki:<wiki>:<page>`, `dm:new` with recipients in `extra.to` (ACL entries with `xid`). Comments are never sent here (`CommentComposer` sets `autosave: false`).
+- Core's "suppress duplicates" matches any item of the channel with the same body from the last 2 minutes, unpublished drafts included (comment in `createComposerStore.ts` submit). A draft must be deleted *before* the post made from it is sent, or the post is silently dropped.
 
 ## 2. Envelope, pagination, errors
 
@@ -267,3 +290,8 @@ Run: `scripts/dav-spike/spike.sh`, `spike2.sh` (need `HZ_USER`/`HZ_PASS`; write 
 8. Websocket handshake/auth for the planned Go service.
 9. DAV: app-password or token auth.
 10. DAV: ETags that change with content, collection ctag, NFC normalization (G10).
+
+## New-post options and audience
+
+- `POST /spa/item` (`Handlers/Item.php` createPost) takes `scope` = `public` | `contacts` (default; adds `public_policy: contacts` on the own wall) | `private` (allow = own hash) | `custom` (`contact_allow`/`group_allow`/`contact_deny`/`group_deny`; at least one allow, else 400), plus `summary`, `category` (comma list), `location`, `coord`, `expire`, `created` (a future one sets `delayed`), `nocomment`, `local_only` (honoured only with pconfig `spa.local_only_posts`), `poll_answers` (≥ 2 after trimming), `poll_expire_value`, `poll_expire_unit` (Minutes|Hours|Days|Weeks), `poll_multiple_answers`. The web sends dates as local `YYYY-MM-DDTHH:MM` (`DateTimePicker`).
+- Audience entries come from core's `GET /acl?type=&count=…` (`Zotlabs/Module/Acl.php`, not `/spa`): type "" lists profile groups (`xid` `vp.<guid>`), privacy groups (`xid` = group hash) and connections; `xid` is urlencoded and decoded by the client (as `fetchConnections` in the SPA's `modules/network/api.ts`).

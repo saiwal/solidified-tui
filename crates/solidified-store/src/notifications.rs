@@ -261,6 +261,7 @@ pub(crate) mod tests {
                 &Action::Post {
                     title: String::new(),
                     body: "x".into(),
+                    opts: String::new(),
                 },
             )
             .unwrap();

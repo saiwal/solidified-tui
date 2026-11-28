@@ -1,10 +1,12 @@
 //! `config.toml` (handoff §13). Every key is optional; a missing file means defaults.
+//! Key bindings live in `keybinds.toml` beside it (`tui/keymap.rs`).
 //!
 //! ```toml
 //! [notifications]
 //! desktop = true             # show desktop notifications at all
 //! hub = true                 # ...for new hub notifications (comments, likes, mentions)
 //! outbox_failures = true     # ...when a queued post/reply/like fails for good
+//! matrix = true              # ...for Matrix messages your push rules notify on (`mx login`)
 //! quiet_hours = "22:00-07:00"  # local time; alerts are recorded but not shown
 //! max_individual = 3         # more new alerts than this at once become one summary
 //!
@@ -13,8 +15,8 @@
 //!                            # or <name> for <config dir>/themes/<name>.toml
 //! color = "auto"             # auto | truecolor | 256 | none   (NO_COLOR always wins)
 //! images = true              # inline images (the daemon caches them; Kitty/Sixel/iTerm2/halfblocks)
-//! sort = "activity"          # feed order: activity | newest | replies | likes (S cycles)
-//! view = "cards"             # feed look: cards (the web's default) | list (list + preview; V switches)
+//! sort = "activity"          # feed order: activity | newest | replies | likes (␣ u s cycles)
+//! view = "cards"             # feed look: cards (the web's default) | list (list + preview; ␣ u v switches)
 //!
 //! [[files]]                  # one table per synced folder (WebDAV, SYNC-DESIGN Part B)
 //! local = "~/Hubzilla"       # created on the first sync if missing
@@ -162,6 +164,7 @@ pub struct NotifyConfig {
     pub desktop: bool,
     pub hub: bool,
     pub outbox_failures: bool,
+    pub matrix: bool,
     pub quiet_hours: Option<String>,
     pub max_individual: usize,
 }
@@ -172,6 +175,7 @@ impl Default for NotifyConfig {
             desktop: true,
             hub: true,
             outbox_failures: true,
+            matrix: true,
             quiet_hours: None,
             max_individual: 3,
         }

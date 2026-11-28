@@ -5,7 +5,6 @@
 
 use anyhow::Result;
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -13,7 +12,7 @@ use ratatui::widgets::{ListState, Paragraph};
 use serde_json::Value;
 
 use super::windows::{MenuAct, Popup};
-use super::{App, Mode, edit_key, editor};
+use super::{App, Mode, editor};
 
 /// What the directory page lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,19 +51,13 @@ impl Dir {
         }
     }
 
-    /// The header's switcher: everyone, suggestions, and a search while one
-    /// is shown; with the selected index.
-    fn segments(&self) -> (Vec<String>, usize) {
-        let mut segs = vec!["Everyone".to_owned(), "Suggested".to_owned()];
-        let sel = match &self.view {
-            View::All => 0,
-            View::Suggest => 1,
-            View::Search(q) => {
-                segs.push(format!("\u{201c}{q}\u{201d}"));
-                2
-            }
-        };
-        (segs, sel)
+    /// The header's switcher while a search is shown: everyone, the search.
+    /// (Suggestions are a section of their own, like the web's.)
+    fn segments(&self) -> Option<Vec<String>> {
+        match &self.view {
+            View::Search(q) => Some(vec!["Everyone".into(), format!("\u{201c}{q}\u{201d}")]),
+            _ => None,
+        }
     }
 }
 
@@ -86,18 +79,17 @@ fn s<'a>(e: &'a Value, k: &str) -> &'a str {
 
 impl App {
     /// Keys of the directory page.
-    pub(super) fn directory_key(&mut self, key: KeyEvent) -> Result<bool> {
+    pub(super) fn directory_act(&mut self, a: &str) -> Result<bool> {
         let Mode::Directory(d) = &self.mode else {
-            return Ok(true);
+            return Ok(false);
         };
         let mut d = d.clone();
         let rows = entries(self, &d).unwrap_or_default();
         let last = rows.len().saturating_sub(1);
-        let mut leave = false;
         if let Some(ed) = &mut d.input {
-            match key.code {
-                KeyCode::Esc => d.input = None,
-                KeyCode::Enter => {
+            match a {
+                "back" => d.input = None,
+                "line.submit" => {
                     let q = ed.text().trim().to_owned();
                     d.input = None;
                     if !q.is_empty() {
@@ -105,30 +97,16 @@ impl App {
                         d.sel = 0;
                     }
                 }
-                _ => edit_key(ed, key),
+                _ => return Ok(false),
             }
         } else {
-            match key.code {
-                KeyCode::Char('q') => return Ok(false),
-                KeyCode::Esc if d.view != View::All => {
+            match a {
+                "back" | "tab.next" | "tab.prev" if matches!(d.view, View::Search(_)) => {
                     d.view = View::All;
                     d.sel = 0;
                 }
-                KeyCode::Esc => leave = true,
-                KeyCode::Char('j') | KeyCode::Down => d.sel = (d.sel + 1).min(last),
-                KeyCode::Char('k') | KeyCode::Up => d.sel = d.sel.saturating_sub(1),
-                KeyCode::Char('g') | KeyCode::Home => d.sel = 0,
-                KeyCode::Char('G') | KeyCode::End => d.sel = last,
-                KeyCode::Char('/') => d.input = Some(editor::Editor::single_line("")),
-                KeyCode::Char('f') | KeyCode::Left | KeyCode::Right => {
-                    d.view = if d.view == View::Suggest {
-                        View::All
-                    } else {
-                        View::Suggest
-                    };
-                    d.sel = 0;
-                }
-                KeyCode::Enter => match rows.get(d.sel.min(last)) {
+                "search" => d.input = Some(editor::Editor::single_line("")),
+                "open" => match rows.get(d.sel.min(last)) {
                     Some(e) if e["is_connected"].as_bool() == Some(true) => {
                         self.notice = Some(format!("Already connected to {}.", s(e, "name")));
                     }
@@ -137,12 +115,9 @@ impl App {
                     }
                     _ => {}
                 },
-                _ => {}
+                _ if super::sel_act(&mut d.sel, last, a) => {}
+                _ => return Ok(false),
             }
-        }
-        if leave {
-            self.mode = Mode::Feed;
-            return Ok(true);
         }
         if let Mode::Directory(m) = &mut self.mode {
             *m = d;
@@ -181,16 +156,17 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let d = d.clone();
     let focused = app.focus == super::Focus::Main;
-    let b = super::draw::block(app, "Directory", focused).style(t.base);
+    let title = if d.view == View::Suggest {
+        "Suggestions"
+    } else {
+        "People & Groups"
+    };
+    let b = super::draw::block(app, title, focused).style(t.base);
     let mut inner = b.inner(area);
     f.render_widget(b, area);
-    let (segs, sel) = d.segments();
-    let note = match d.view {
-        View::All => "newest first",
-        View::Suggest => "",
-        View::Search(_) => "Esc shows everyone",
-    };
-    inner = super::draw::switcher(f, app, inner, &segs, sel, note);
+    if let Some(segs) = d.segments() {
+        inner = super::draw::switcher(f, app, inner, &segs, 1, "Esc shows everyone");
+    }
 
     if let Some(ed) = &d.input {
         let [rest, sep, line] = Layout::vertical([

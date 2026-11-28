@@ -6,7 +6,7 @@
 //! web's own settings (pconfig `spa.post_mode` / `spa.composer_mode`).
 
 use anyhow::Result;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::widgets::ListState;
 use serde_json::Value;
 use solidified_store::{Action, ItemRow, Verb};
@@ -35,7 +35,7 @@ impl WinMode {
     }
 
     /// Modal → dock → page → modal (minimise is its own key).
-    fn next(self) -> WinMode {
+    pub(super) fn next(self) -> WinMode {
         match self {
             WinMode::Modal => WinMode::Dock,
             WinMode::Dock => WinMode::Page,
@@ -74,6 +74,9 @@ pub enum WinKind {
         preview: bool,
         /// Edits since the draft was last saved (autosave, `AUTOSAVE_EVERY`).
         unsaved: u32,
+        /// A new post's audience and ⋯ options (`tui/postopts.rs`); null
+        /// for any other composer.
+        opts: Value,
     },
 }
 
@@ -153,6 +156,15 @@ pub enum Popup {
     Palette(Box<super::palette::Palette>),
     /// A new DM's recipients.
     Recipients(Box<super::recipients::Recipients>),
+    /// A new post's audience.
+    Audience(Box<super::postopts::Audience>),
+    /// After the leader: the keys typed so far (`tui/keymap.rs`).
+    Leader(String),
+    /// `?`: the keys of the contexts it was opened in.
+    Help {
+        ctxs: Vec<super::keymap::Ctx>,
+        scroll: u16,
+    },
 }
 
 /// A row of the layout editor: a slot heading, or one of its entries.
@@ -182,10 +194,14 @@ pub enum MenuAct {
     DeleteSavedSearch(i64),
     /// A photo's resource id.
     ConfirmDeletePhoto(String),
+    /// A bookmark's item id, or `folder/<menu id>`.
+    ConfirmDeleteBookmark(String),
     /// Send a connection request to this address.
     ConnectTo(String),
     /// Wiki, page (url names).
     ConfirmDeleteWikiPage(String, String),
+    /// Stream filters to apply (`tui/netfilter.rs`).
+    Net(Box<super::netfilter::NetFilter>),
 }
 
 /// The ⋯ menu of a post or comment (the web's "more actions" plus the action bar).
@@ -259,8 +275,6 @@ pub fn post_menu(it: &ItemRow, in_window: bool, dislike: bool) -> Popup {
         list,
     }
 }
-
-const CTRL: KeyModifiers = KeyModifiers::CONTROL;
 
 impl App {
     fn push_win(&mut self, kind: WinKind, mode: WinMode) {
@@ -389,6 +403,21 @@ impl App {
         } else {
             editor::Editor::single_line("")
         };
+        // Options for the composers that have them (`postopts`): the draft's,
+        // else what an edit starts from (stored quietly: not a draft yet).
+        let kind = super::postopts::Kind::of(&target);
+        let opts = if kind == super::postopts::Kind::Plain {
+            Value::Null
+        } else {
+            match serde_json::from_str::<Value>(&self.store.draft_extra(&a, &slot)?) {
+                Ok(o) if o.is_object() => o,
+                _ => {
+                    let o = super::postopts::seed(self, kind, &slot);
+                    self.store.seed_draft_extra(&a, &slot, &o.to_string())?;
+                    o
+                }
+            }
+        };
         self.push_win(
             WinKind::Compose {
                 target,
@@ -397,6 +426,7 @@ impl App {
                 title_focus: false,
                 preview: false,
                 unsaved: 0,
+                opts,
             },
             self.composer_mode,
         );
@@ -415,6 +445,7 @@ impl App {
                     title,
                     body,
                     unsaved,
+                    opts,
                     ..
                 },
             ..
@@ -422,11 +453,27 @@ impl App {
         {
             let slot = target.as_ref().map(|t| t.0.clone()).unwrap_or_default();
             self.store.save_draft(&a, &slot, &body.text())?;
+            if opts.is_object() {
+                self.store.set_draft_extra(&a, &slot, &opts.to_string())?;
+            }
             if titled(target) {
                 self.store
                     .save_draft(&a, &format!("{slot}{TITLE_DRAFT}"), &title.text())?;
             }
             *unsaved = 0;
+        }
+        Ok(())
+    }
+
+    /// Saves and closes every composer, so drafts can move between slots.
+    pub(super) fn park_composers(&mut self) -> Result<()> {
+        while let Some(i) = self
+            .windows
+            .iter()
+            .position(|w| matches!(w.kind, WinKind::Compose { .. }))
+        {
+            self.save_compose_draft(i)?;
+            self.close_win(i);
         }
         Ok(())
     }
@@ -442,7 +489,7 @@ impl App {
         }
     }
 
-    fn minimise(&mut self, i: usize) {
+    pub(super) fn minimise(&mut self, i: usize) {
         let w = &mut self.windows[i];
         w.restore = w.mode;
         w.mode = WinMode::Min;
@@ -461,78 +508,69 @@ impl App {
         }
     }
 
-    /// Keys for window `i`. Returns false to quit.
-    pub(super) fn win_key(&mut self, i: usize, key: KeyEvent) -> Result<bool> {
-        let ctrl = key.modifiers.contains(CTRL);
-        // Shared window keys.
-        match key.code {
-            KeyCode::Down if ctrl => {
-                self.minimise(i);
-                return Ok(true);
-            }
-            KeyCode::Char('t') if ctrl => {
-                self.cycle_mode(i);
-                return Ok(true);
-            }
-            _ => {}
-        }
-        if self.windows[i].typing() {
-            return self.compose_key(i, key);
-        }
-        let WinKind::Thread {
-            entries,
-            sel,
-            scroll,
-            ..
-        } = &mut self.windows[i].kind
-        else {
-            return Ok(true);
-        };
-        let picked = entries.get(*sel).map(|e| e.0.clone());
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.close_win(i),
-            KeyCode::Char('j') | KeyCode::Down => *sel = (*sel + 1).min(entries.len() - 1),
-            KeyCode::Char('k') | KeyCode::Up => *sel = sel.saturating_sub(1),
-            KeyCode::Char('g') | KeyCode::Home => *sel = 0,
-            KeyCode::Char('G') | KeyCode::End => *sel = entries.len() - 1,
-            KeyCode::Char('J') | KeyCode::Char(' ') | KeyCode::PageDown => {
-                *scroll = scroll.saturating_add(3)
-            }
-            KeyCode::Char('K') | KeyCode::PageUp => *scroll = scroll.saturating_sub(3),
-            KeyCode::Char('m') => self.cycle_mode(i),
-            KeyCode::Char('_') => self.minimise(i),
-            KeyCode::Char('.') => {
-                if let Some(it) = picked {
-                    self.popup = Some(post_menu(&it, true, self.dislike));
+    /// An action for window `i`; false: not one of its own.
+    pub(super) fn win_act(&mut self, i: usize, a: &str) -> Result<bool> {
+        match a {
+            "win.minimise" => self.minimise(i),
+            "win.mode" => self.cycle_mode(i),
+            _ if self.windows[i].typing() => return self.compose_act(i, a),
+            _ => {
+                let WinKind::Thread {
+                    entries,
+                    sel,
+                    scroll,
+                    ..
+                } = &mut self.windows[i].kind
+                else {
+                    return Ok(false);
+                };
+                let last = entries.len().saturating_sub(1);
+                let picked = entries.get(*sel).map(|e| e.0.clone());
+                match a {
+                    "back" => self.close_win(i),
+                    "list.down" => *sel = (*sel + 1).min(last),
+                    "list.up" => *sel = sel.saturating_sub(1),
+                    "list.top" => *sel = 0,
+                    "list.bottom" => *sel = last,
+                    "list.page_down" | "scroll.down" => *scroll = scroll.saturating_add(3),
+                    "list.page_up" | "scroll.up" => *scroll = scroll.saturating_sub(3),
+                    "post.menu" => {
+                        if let Some(it) = picked {
+                            self.popup = Some(post_menu(&it, true, self.dislike));
+                        }
+                    }
+                    _ if a.starts_with("post.") => {
+                        if let Some(it) = picked {
+                            return self.post_act(a, &it);
+                        }
+                    }
+                    _ => return Ok(false),
                 }
             }
-            KeyCode::Char(c) => {
-                if let Some(it) = picked {
-                    self.post_key(c, &it)?;
-                }
-            }
-            _ => {}
         }
         Ok(true)
     }
 
     /// Post actions shared by the feed, opened posts and the ⋯ menu.
-    pub(super) fn post_key(&mut self, c: char, it: &ItemRow) -> Result<()> {
-        match c {
-            'v' => {
+    /// False: `a` isn't a post action.
+    pub(super) fn post_act(&mut self, a: &str, it: &ItemRow) -> Result<bool> {
+        match a {
+            "post.reveal" => {
                 self.reveal = !self.reveal;
                 self.scroll = 0;
             }
-            'L' => self.show_links(),
-            '1'..='9' => self.open_link(c as usize - '0' as usize),
-            'r' => {
+            "post.links" => self.show_links(),
+            _ if a.starts_with("post.link") => {
+                self.open_link(a["post.link".len()..].parse().unwrap_or(0))
+            }
+            "post.reply" => {
                 if it.uuid.starts_with("local:") {
                     self.notice = Some("Not posted yet; reply once it's on the hub.".into());
                 } else {
                     self.compose(Some((it.uuid.clone(), it.author_name.clone())))?;
                 }
             }
-            'l' => {
+            "post.like" => {
                 if it.uuid.starts_with("local:") {
                     self.notice = Some("Not posted yet; like it once it's on the hub.".into());
                 } else {
@@ -542,9 +580,9 @@ impl App {
                     })?;
                 }
             }
-            'd' | 'b' => {
+            "post.dislike" | "post.repeat" => {
                 let x = super::post::reactions(&it.raw_json);
-                let (verb, on) = if c == 'd' {
+                let (verb, on) = if a == "post.dislike" {
                     (Verb::Dislike, !x.viewer_disliked)
                 } else {
                     (Verb::Repeat, !x.viewer_repeated)
@@ -563,9 +601,9 @@ impl App {
                     })?;
                 }
             }
-            _ => {}
+            _ => return Ok(false),
         }
-        Ok(())
+        Ok(true)
     }
 
     pub(super) fn show_links(&mut self) {
@@ -577,36 +615,69 @@ impl App {
         });
     }
 
-    fn compose_key(&mut self, i: usize, key: KeyEvent) -> Result<bool> {
-        let ctrl = key.modifiers.contains(CTRL);
+    /// Typed text for composer window `i` (autosaves every few keys).
+    pub(super) fn compose_type(&mut self, i: usize, key: KeyEvent) -> Result<()> {
+        let WinKind::Compose {
+            title,
+            body,
+            title_focus,
+            unsaved,
+            ..
+        } = &mut self.windows[i].kind
+        else {
+            return Ok(());
+        };
+        if *title_focus && key.code == KeyCode::Enter {
+            *title_focus = false;
+            return Ok(());
+        }
+        edit_key(if *title_focus { title } else { body }, key);
+        *unsaved += 1;
+        if *unsaved >= super::AUTOSAVE_EVERY {
+            self.save_compose_draft(i)?;
+        }
+        Ok(())
+    }
+
+    fn compose_act(&mut self, i: usize, a: &str) -> Result<bool> {
         let WinKind::Compose {
             target,
             title,
             body,
             title_focus,
             preview,
-            unsaved,
+            opts,
+            ..
         } = &mut self.windows[i].kind
         else {
-            return Ok(true);
+            return Ok(false);
         };
-        match key.code {
-            KeyCode::Char('s') if ctrl => {
+        match a {
+            "compose.send" => {
                 if body.is_blank() {
                     self.notice = Some("Nothing to send.".into());
                     return Ok(true);
                 }
                 let text = body.text();
+                let opts = opts.clone();
+                let ostr = |k: &str| opts[k].as_str().map(|s| s.trim().to_owned());
                 let (action, draft) = match target.clone() {
-                    Some((slot, _)) if super::notepad::of_slot(&slot).is_some() => (
-                        Action::NoteSave {
-                            uuid: super::notepad::of_slot(&slot)
-                                .filter(|u| !u.is_empty())
-                                .map(str::to_owned),
-                            body: text,
-                        },
-                        slot,
-                    ),
+                    Some((slot, _)) if super::notepad::of_slot(&slot).is_some() => {
+                        let uuid = super::notepad::of_slot(&slot)
+                            .filter(|u| !u.is_empty())
+                            .map(str::to_owned);
+                        // A new note's notebooks only when named; an edit's
+                        // when known (seeded or set), "" then clears them.
+                        let category = ostr("category").filter(|c| uuid.is_some() || !c.is_empty());
+                        (
+                            Action::NoteSave {
+                                uuid,
+                                body: text,
+                                category,
+                            },
+                            slot,
+                        )
+                    }
                     Some((slot, _)) if super::wiki::of_slot(&slot).is_some() => {
                         let (w, p) = super::wiki::of_slot(&slot).expect("guarded");
                         (
@@ -614,6 +685,7 @@ impl App {
                                 wiki: w.to_owned(),
                                 page: p.to_owned(),
                                 content: text,
+                                commit: ostr("commitMsg").unwrap_or_default(),
                             },
                             slot,
                         )
@@ -622,9 +694,27 @@ impl App {
                         let (c, uuid) = super::collection::of_slot(&slot).expect("guarded");
                         let t = title.text().trim().to_owned();
                         let page = if uuid.is_empty() {
-                            super::collection::create_body(self, c, &t, &text)
+                            let base = super::collection::create_body(self, c, &t, &text);
+                            let d = super::postopts::default_mode(self);
+                            match super::postopts::coll_create(c, &base, &opts, d) {
+                                Ok(p) => p,
+                                Err(e) => {
+                                    self.notice = Some(e);
+                                    return Ok(true);
+                                }
+                            }
                         } else {
-                            super::collection::edit_body(self, c, uuid, &t, &text)
+                            let mut p: Value = serde_json::from_str(&super::collection::edit_body(
+                                self, c, uuid, &t, &text,
+                            ))
+                            .unwrap_or_default();
+                            if let Some(s) = ostr("summary") {
+                                p["summary"] = s.into();
+                            }
+                            if let Some(cat) = ostr("category") {
+                                p["category"] = cat.into();
+                            }
+                            p.to_string()
                         };
                         (
                             Action::CollSave {
@@ -652,13 +742,23 @@ impl App {
                         },
                         parent,
                     ),
-                    None => (
-                        Action::Post {
-                            title: title.text().trim().to_owned(),
-                            body: text,
-                        },
-                        String::new(),
-                    ),
+                    None => {
+                        let title = title.text().trim().to_owned();
+                        match super::postopts::request(&opts, super::postopts::default_mode(self)) {
+                            Ok(r) => (
+                                Action::Post {
+                                    title,
+                                    body: text,
+                                    opts: r.to_string(),
+                                },
+                                String::new(),
+                            ),
+                            Err(e) => {
+                                self.notice = Some(e);
+                                return Ok(true);
+                            }
+                        }
+                    }
                 };
                 if let Some(a) = self.acct().cloned() {
                     self.store.save_draft(&a, &draft, "")?;
@@ -669,25 +769,28 @@ impl App {
                 self.close_win(i);
                 self.enqueue(action)?;
             }
-            KeyCode::Esc => {
+            "back" => {
                 // Never lose typed text: body and title go to drafts.
                 let typed = !body.is_blank() || !title.is_blank();
                 self.save_compose_draft(i)?;
                 if typed {
                     self.notice = Some("Draft saved.".into());
+                    self.kick(); // to the hub now, so the web has it
                 }
                 self.close_win(i);
             }
-            KeyCode::Char('p') if ctrl => *preview = !*preview,
-            KeyCode::Tab | KeyCode::BackTab if titled(target) => *title_focus = !*title_focus,
-            KeyCode::Enter if *title_focus => *title_focus = false,
-            _ => {
-                edit_key(if *title_focus { title } else { body }, key);
-                *unsaved += 1;
-                if *unsaved >= super::AUTOSAVE_EVERY {
-                    self.save_compose_draft(i)?;
-                }
+            "compose.preview" => *preview = !*preview,
+            "compose.audience" if super::postopts::Kind::of(target).has_audience() => {
+                let (slot, o) = (slot_of(target), opts.clone());
+                self.open_audience(&slot, &o);
             }
+            "compose.options" if super::postopts::Kind::of(target).has_options() => {
+                let kind = super::postopts::Kind::of(target);
+                let (slot, o) = (slot_of(target), opts.clone());
+                self.open_compose_options(&slot, kind, &o);
+            }
+            "compose.title" if titled(target) => *title_focus = !*title_focus,
+            _ => return Ok(false),
         }
         Ok(true)
     }
@@ -714,6 +817,14 @@ impl App {
         {
             if self.recipients_key(&mut r, key)? && self.popup.is_none() {
                 self.popup = Some(Popup::Recipients(r));
+            }
+            return Ok(());
+        }
+        if let Some(Popup::Audience(mut au)) =
+            self.popup.take_if(|p| matches!(p, Popup::Audience(_)))
+        {
+            if self.audience_key(&mut au, key)? && self.popup.is_none() {
+                self.popup = Some(Popup::Audience(au));
             }
             return Ok(());
         }
@@ -746,7 +857,10 @@ impl App {
             Popup::Layout { .. }
             | Popup::Settings(_)
             | Popup::Palette(_)
-            | Popup::Recipients(_) => {
+            | Popup::Recipients(_)
+            | Popup::Audience(_)
+            | Popup::Leader(_)
+            | Popup::Help { .. } => {
                 unreachable!("handled above")
             }
             Popup::Menu { items, list, .. } => {
@@ -912,6 +1026,9 @@ impl App {
             MenuAct::ConfirmDeleteEvent(id) => self.delete_event(id)?,
             MenuAct::ConfirmDeleteNote(uuid) => self.delete_note(uuid)?,
             MenuAct::ConfirmDeletePhoto(id) => self.enqueue(Action::PhotoDelete { id })?,
+            MenuAct::ConfirmDeleteBookmark(target) => {
+                self.enqueue(Action::BookmarkDelete { target })?
+            }
             MenuAct::DeleteSavedSearch(id) => self.enqueue(Action::SavedSearchDelete { id })?,
             MenuAct::ConnectTo(address) => {
                 self.notice = Some(format!("Connection request to {address} queued."));
@@ -923,12 +1040,18 @@ impl App {
             MenuAct::ConfirmDeletePage(plural, uuid) => {
                 self.enqueue(Action::CollDelete { plural, uuid })?
             }
+            MenuAct::Net(f) => self.apply_net(*f)?,
         }
         Ok(())
     }
 }
 
 /// Composers with a title field: new posts, articles and cards.
+/// A composer's draft slot ("" the new post).
+pub fn slot_of(target: &Option<(String, String)>) -> String {
+    target.as_ref().map(|t| t.0.clone()).unwrap_or_default()
+}
+
 pub fn titled(target: &Option<(String, String)>) -> bool {
     target.as_ref().is_none_or(|t| {
         super::collection::of_slot(&t.0).is_some() || super::recipients::of_slot(&t.0).is_some()

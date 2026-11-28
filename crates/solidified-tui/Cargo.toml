@@ -11,7 +11,7 @@ solidified-store.workspace = true
 solidified-sync.workspace = true
 solidified-dav.workspace = true
 solidified-render.workspace = true
-tokio = { workspace = true, features = ["net", "sync", "time", "io-util", "signal", "process"] }
+tokio = { workspace = true, features = ["net", "sync", "time", "io-util", "io-std", "signal", "process"] }
 serde_json.workspace = true
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "std"] }
@@ -30,6 +30,9 @@ ratatui-image = { version = "11.1.0", default-features = false, features = ["cro
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 rpassword = "7.5.5"
 # Pure-Rust Secret Service (zbus) on Linux, so no libdbus/OpenSSL; native stores elsewhere.
+# Messenger's Matrix tab (E2EE). Runs only in the on-demand `matrix-worker` process
+# (ARCHITECTURE "Matrix"); its sqlite store needs the workspace's rusqlite version.
+matrix-sdk = { version = "0.20.0", default-features = false, features = ["e2e-encryption", "automatic-room-key-forwarding", "sqlite", "rustls-aws-lc-rs"] }
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "crypto-rust", "tokio"] }
 
 [lints]

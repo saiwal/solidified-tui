@@ -1,6 +1,7 @@
 //! Ctrl+K (the web's command palette, `shared/views/search/CommandPalette.tsx`):
 //! jump to any app in the nav, or to a cached post or comment matching the
-//! text (the offline search index). The web also searches the hub's wiki,
+//! text (the offline search index), or run an action (bound or not; its key
+//! is shown). The web also searches the hub's wiki,
 //! articles, cards, notes and files; here only what is cached is searched.
 
 use anyhow::Result;
@@ -25,12 +26,15 @@ const POSTS: u32 = 8;
 pub struct Palette {
     pub input: editor::Editor,
     pub sel: usize,
+    /// Where it was opened: its actions are offered.
+    pub stack: Vec<super::keymap::Ctx>,
 }
 
 /// What an entry opens.
 #[derive(Clone)]
 enum Go {
     App(Target),
+    Act(&'static str),
     Post(Box<ItemRow>),
 }
 
@@ -41,7 +45,7 @@ struct Entry {
     go: Go,
 }
 
-fn entries(app: &App, q: &str) -> Vec<Entry> {
+fn entries(app: &App, q: &str, stack: &[super::keymap::Ctx]) -> Vec<Entry> {
     let q = q.trim();
     let ql = q.to_lowercase();
     let mut out: Vec<Entry> = app
@@ -59,6 +63,21 @@ fn entries(app: &App, q: &str) -> Vec<Entry> {
             go: Go::App(e.target.clone()),
         })
         .collect();
+    if !ql.is_empty() {
+        let acts = app.keymap.palette_actions(stack);
+        out.extend(
+            acts.into_iter()
+                .map(|(act, keys)| (act, super::keymap::label(act), keys))
+                .filter(|(act, label, _)| label.to_lowercase().contains(&ql) || act.contains(&ql))
+                .take(IDLE_APPS)
+                .map(|(act, label, keys)| Entry {
+                    group: "Actions",
+                    title: label,
+                    detail: keys,
+                    go: Go::Act(act),
+                }),
+        );
+    }
     if q.chars().count() >= 2
         && let Some(a) = app.acct()
     {
@@ -86,16 +105,18 @@ fn entries(app: &App, q: &str) -> Vec<Entry> {
 
 impl App {
     pub(super) fn open_palette(&mut self) {
+        let stack = self.contexts();
         self.popup = Some(Popup::Palette(Box::new(Palette {
             input: editor::Editor::single_line(""),
             sel: 0,
+            stack,
         })));
     }
 
     /// Keys while the palette is open. Returns false once it closed.
     pub(super) fn palette_key(&mut self, p: &mut Palette, key: KeyEvent) -> Result<bool> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let n = entries(self, &p.input.text()).len();
+        let n = entries(self, &p.input.text(), &p.stack).len();
         match key.code {
             KeyCode::Esc => return Ok(false),
             KeyCode::Char('k') if ctrl => return Ok(false),
@@ -104,7 +125,7 @@ impl App {
             KeyCode::Up | KeyCode::BackTab => p.sel = p.sel.saturating_sub(1),
             KeyCode::Char('p') if ctrl => p.sel = p.sel.saturating_sub(1),
             KeyCode::Enter => {
-                let mut all = entries(self, &p.input.text());
+                let mut all = entries(self, &p.input.text(), &p.stack);
                 if p.sel < all.len() {
                     let go = all.swap_remove(p.sel).go;
                     self.notice = None;
@@ -118,6 +139,9 @@ impl App {
                                 Ok(()) => format!("Opened {url} (no terminal view for it)"),
                                 Err(e) => format!("Couldn't open {url}: {e}"),
                             });
+                        }
+                        Go::Act(act) => {
+                            self.dispatch(act)?;
                         }
                         Go::Post(it) => {
                             self.focus = super::Focus::Main;
@@ -143,7 +167,7 @@ pub fn draw(f: &mut Frame, app: &mut App, body: Rect) {
         return;
     };
     let mut p = (**p).clone(); // the editor's view needs it mutable
-    let all = entries(app, &p.input.text());
+    let all = entries(app, &p.input.text(), &p.stack);
     let w = body.width.min(80);
     let rows = all.len() as u16
         + all

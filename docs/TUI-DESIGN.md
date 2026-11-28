@@ -56,7 +56,13 @@ col 0  1  2 …5  6  7  8 …
   the action line all start here; nothing hangs left of it.
 - **Measure:** body text wraps at **76 columns** at most, however wide the
   panel. Windows are at most **100 columns** wide, centred. Long lines are the
-  first thing that makes a terminal UI tiring to read.
+  first thing that makes a terminal UI tiring to read. Widget rows are cut
+  (`…`) at the measure too.
+- **Centred column:** the card feed and its page widgets (composer, profile
+  card) sit in one centred column, the grid plus the measure wide
+  (`post::column`), like the web's content column, so a wide terminal doesn't
+  leave the text hugging the left edge. Pages that need the width (calendar,
+  lists with a preview) use the full main column.
 - **Nesting** (thread replies) indents by **3 cells per level**, with a thread
   guide `│` in the `rule` tone under the parent's avatar. Depth is capped at
   **4** levels; deeper replies stay at level 4 and say whom they answer
@@ -94,9 +100,10 @@ Mirrors the web's `PostCard` (`hubzilla-spa/src/shared/stream/components/PostCar
   the last activity; everything else shows when it was written.
 - **Action bar**, under the text: `👍 likes`, `👎 dislikes` (only while the
   channel's `dislike` feature is on), `↻ repeats` (not on private posts),
-  `💬 replies`. On a thread top it sits under a rule and every reaction shows,
-  a bare icon at zero, like the web's buttons; on a comment only non-zero
-  counts show. Your own reaction adds `(you)` in the accent. Keys (feed and post
+  `💬 replies`. On a thread's hero (and the list preview) it sits under a rule
+  and every reaction shows, a bare icon at zero, like the web's buttons; on a
+  feed card or a comment only non-zero counts show, without the rule, so a
+  quiet post has no bar. Your own reaction adds `(you)` in the accent. Keys (feed and post
   window, also in the ⋯ menu): `l` like, `d` dislike, `b` repeat (only on public posts). Link counts are
   not shown here (they read as repeats); `L` lists links.
 
@@ -152,10 +159,12 @@ Mirrors the web's `PostCard` (`hubzilla-spa/src/shared/stream/components/PostCar
 
 - **Cards** (default): the item layout above, body cut to 8 lines with
   `… more` in muted, one blank line between cards, no rules.
-- **List** (`V`): two-line rows — avatar, `Name · when`, then the first line of
+- **List** (`␣ u v`): two-line rows — avatar, `Name · when`, then the first line of
   text — and the preview on the right with the same header as a card.
 - The panel title says what the list is and how it is sorted
   (`Network · latest activity`); the hint bar says what keys do.
+- Web-only nav entries (`↗`) are muted; the account at the nav's foot is the
+  channel in bold, the hub muted and cut to fit.
 
 ## Chat
 
@@ -173,6 +182,14 @@ Mirrors the web's `PostCard` (`hubzilla-spa/src/shared/stream/components/PostCar
 - Popups (⋯ menu, links, confirmations) are small, titled, and list their key
   letter first. Their selection is the same `▌` + `raised` as everywhere. A destructive choice asks first and its safe answer is the
   default selection.
+- The which-key popup (after the leader) is docked full width at the bottom,
+  titled with the keys so far (`␣ g  Go`), entries in columns sorted by key:
+  key in accent, groups `+Label` in the title style (the `+` keeps them apart
+  with `NO_COLOR`). Keys are actions resolved through contexts
+  (`tui/keymap.rs`): a new key is an action id in `ACTIONS` plus a default in
+  `DEFAULTS` (bare letters belong to a view's context, global ones are chords
+  or leader sequences), handled in the view's `*_act`. Hint lines name action
+  ids (`draw::hint_actions`), never literal keys, so rebinding shows there too.
 - Messages after an action ("Approving Amy.", "Draft saved.", errors that
   aren't outbox failures) are toasts (the web's `ToastContainer`): set
   `App::notice`; it shows bottom right over everything (≤ 48 columns, 4
@@ -180,7 +197,34 @@ Mirrors the web's `PostCard` (`hubzilla-spa/src/shared/stream/components/PostCar
   clears itself. One at a time, the newest wins. Never put lasting state in a
   toast: that belongs on the status line, an empty state, or the banner.
 - Widgets are regions: border + title, rows on the same grid (avatar optional).
-  A widget the terminal can't draw is a one-line `· web only` stub.
+  A widget the terminal can't draw is a one-line `· web only` stub. The post
+  composer is the exception: one borderless line on the card grid
+  (`✎  Write a post…` with its key at the right), no box.
+- Repeated rows collapse: notifications from the same person with the same
+  message are one row with `×N`. Toggles in a widget are `●` on / `○` off
+  (bold when on), not `[x]` / `[ ]`.
+- Profile fields read label → value: the label muted, the value in the text
+  tone.
+
+## Frame
+
+- Regions (nav, main, widget column, windows, popups, toasts) have
+  **rounded** borders (`BorderType::Rounded`) in the `rule` tone; the focused
+  region's border is the accent. Neighbouring regions are one blank column
+  apart, so borders never touch.
+- Window titles say what the window holds, nothing about its mode (`Post`,
+  `Post · 3 comments`); a mode change is said once, as a toast.
+- Media in a post is one line: `▣ image · caption [n]` (the caption, else the
+  file name), cut with `…` to fit, never the raw URL.
+
+## Bottom line
+
+- One row: the view's keys on the left, the status on the right
+  (`3 unread · 2 queued`). Keys are bold in the text tone, what they do muted,
+  as many as fit before the fixed tail `? keys  ␣ more`. Popups and text
+  fields show their own plain hint instead.
+- The status leaves out what the offline banner already says (daemon not
+  running, offline).
 
 ## Page headers
 
@@ -193,6 +237,14 @@ Mirrors the web's `PostCard` (`hubzilla-spa/src/shared/stream/components/PostCar
   note may sit at the right. ←/→ switch (the old letter key stays as an alias).
 - Only real halves get a switcher. Web switchers for views the terminal
   lacks (board/kanban, map, week/day) are not mirrored as dead segments.
+
+- A module with sub-pages (the web's `SubPageLayout`: Directory, Settings,
+  Admin) shows its sections as a list column left of the page, titled with
+  the module; the shown section is marked `▌` + accent, sections without a
+  terminal page are muted with `↗`. Its page's border title names the
+  section. Sections are not repeated as a switcher.
+- Settings rows (`tui/sheet.rs`): label, then the value in accent + bold
+  when Enter changes it, plain when read-only; a muted note below.
 
 ## Empty, loading, offline
 

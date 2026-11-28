@@ -238,7 +238,8 @@ pub fn kind(id: &str) -> Kind {
         "network.savedSearch" => Kind::SavedSearches,
         "chat.rooms_list" | "chat.rooms_list_right" => Kind::ChatRooms,
         "channel.connections" => Kind::Connections,
-        "hq.drafts" => Kind::Drafts,
+        "hq.drafts" | "notepad.drafts" | "articles.drafts" | "cards.drafts" | "webpages.drafts"
+        | "wiki.drafts" => Kind::Drafts,
         "hq.messages" => Kind::Messages,
         "hq.composer" | "hq.composer_header" | "hq.quick_compose" | "hq.quick_compose_right" => {
             Kind::Composer
@@ -281,33 +282,16 @@ pub fn kind(id: &str) -> Kind {
     }
 }
 
-/// Local stream filters (the cache can answer these; the web's other chips
-/// need the hub).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Filter {
-    Starred,
-    Unread,
-    Mine,
-}
-
-impl Filter {
-    pub const ALL: [Filter; 3] = [Filter::Starred, Filter::Unread, Filter::Mine];
-
-    fn label(self) -> &'static str {
-        match self {
-            Filter::Starred => "Starred",
-            Filter::Unread => "Unread",
-            Filter::Mine => "My posts",
-        }
-    }
-
-    pub fn keep(self, r: &ItemRow, me: &str) -> bool {
-        match self {
-            Filter::Starred => r.flags.contains("\"starred\""),
-            Filter::Unread => r.flags.contains("\"unseen\""),
-            Filter::Mine => r.author_addr == me,
-        }
-    }
+/// The draft scope kind a module's drafts widget lists (`None`: all, HQ's).
+fn drafts_kind(id: &str) -> Option<&'static str> {
+    Some(match id.split('.').next()? {
+        "notepad" => "note",
+        "articles" => "article",
+        "cards" => "card",
+        "webpages" => "webpage",
+        "wiki" => "wiki",
+        _ => return None,
+    })
 }
 
 /// What Enter on a widget row does.
@@ -315,7 +299,10 @@ impl Filter {
 pub enum Act {
     Notification(NotificationRow),
     Search(String),
-    Filter(Filter),
+    /// Stream filters (`tui/netfilter.rs`): a chip, a picker, the refine form.
+    NetToggle(&'static str),
+    NetMenu(&'static str),
+    NetRefine,
     ToggleDirect,
     ClearFilters,
     Room(ChatRoomRow),
@@ -523,45 +510,111 @@ fn rows_of(app: &App, p: &Placed) -> Vec<Row> {
     };
     let s = &app.store;
     match kind {
-        Kind::Notifications => s
-            .notifications(a, ROWS)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|n| {
-                let photo = n.photo.clone();
-                Row {
-                    pic: None,
-                    label: n.name.clone(),
-                    detail: n.message.clone(),
-                    strong: !n.seen,
-                    act: Act::Notification(n),
+        Kind::Notifications => {
+            // Runs of the same person doing the same thing ("voted on your
+            // poll" three times) are one row: the newest, with a count.
+            let mut runs: Vec<(solidified_store::NotificationRow, usize, bool)> = Vec::new();
+            for n in s.notifications(a, ROWS).unwrap_or_default() {
+                match runs.last_mut() {
+                    Some((first, k, unseen))
+                        if first.name == n.name && first.message == n.message =>
+                    {
+                        *k += 1;
+                        *unseen |= !n.seen;
+                    }
+                    _ => {
+                        let unseen = !n.seen;
+                        runs.push((n, 1, unseen));
+                    }
                 }
-                .avatar(&photo)
-            })
-            .collect(),
-        Kind::Filters => {
-            let mut v: Vec<Row> = Filter::ALL
-                .iter()
-                .map(|f| {
-                    let on = app.filters.contains(f);
+            }
+            runs.into_iter()
+                .map(|(n, k, unseen)| {
+                    let photo = n.photo.clone();
+                    let detail = match k {
+                        1 => n.message.clone(),
+                        k => format!("{} ×{k}", n.message),
+                    };
                     Row {
                         pic: None,
-                        label: format!("[{}] {}", if on { "x" } else { " " }, f.label()),
-                        detail: String::new(),
-                        strong: on,
-                        act: Act::Filter(*f),
+                        label: n.name.clone(),
+                        detail,
+                        strong: unseen,
+                        act: Act::Notification(n),
                     }
+                    .avatar(&photo)
                 })
-                .collect();
-            let dm = app.stream == "direct";
-            v.push(Row {
+                .collect()
+        }
+        Kind::Filters => {
+            let f = &app.net;
+            let chip = |on: bool, label: &str, act| Row {
                 pic: None,
-                label: format!("[{}] Direct messages", if dm { "x" } else { " " }),
+                label: format!("{} {label}", if on { "●" } else { "○" }),
                 detail: String::new(),
-                strong: dm,
-                act: Act::ToggleDirect,
-            });
-            if !app.filters.is_empty() || dm {
+                strong: on,
+                act,
+            };
+            let dm = app.stream == "direct";
+            let mut v: Vec<Row> = super::netfilter::CHIPS[..3]
+                .iter()
+                .map(|(k, l)| chip(f.on(k), l, Act::NetToggle(k)))
+                .collect();
+            v.push(chip(dm, "Direct messages", Act::ToggleDirect));
+            v.extend(
+                super::netfilter::CHIPS[3..]
+                    .iter()
+                    .map(|(k, l)| chip(f.on(k), l, Act::NetToggle(k))),
+            );
+            let pick = |label: &str, cur: &str, set: bool, act| Row {
+                pic: None,
+                label: format!("{label}: {cur} ▸"),
+                detail: String::new(),
+                strong: set,
+                act,
+            };
+            v.push(pick(
+                "From",
+                f.source_label(),
+                f.source.is_some(),
+                Act::NetMenu("from"),
+            ));
+            let p = |k: &str| f.p.get(k).map(String::as_str);
+            v.push(pick(
+                "Folder",
+                p("file").unwrap_or("any"),
+                f.on("file"),
+                Act::NetMenu("file"),
+            ));
+            v.push(pick(
+                "Language",
+                p("lang").unwrap_or("any"),
+                f.on("lang"),
+                Act::NetMenu("lang"),
+            ));
+            let mut refine: Vec<String> = Vec::new();
+            if let Some(t) = p("tag") {
+                refine.push(format!("#{t}"));
+            }
+            match (p("dbegin"), p("dend")) {
+                (None, None) => {}
+                (b, e) => refine.push(format!("{}–{}", b.unwrap_or(""), e.unwrap_or(""))),
+            }
+            if let Some(c) = p("cmax") {
+                let l = super::netfilter::CLOSENESS.iter().find(|o| o.0 == c);
+                refine.push(l.map_or(c, |o| o.1).to_owned());
+            }
+            v.push(pick(
+                "Refine",
+                &if refine.is_empty() {
+                    "tag, dates, closeness".to_owned()
+                } else {
+                    refine.join(" · ")
+                },
+                !refine.is_empty(),
+                Act::NetRefine,
+            ));
+            if !f.is_empty() || dm {
                 v.push(row("Clear filters", "", Act::ClearFilters));
             }
             v
@@ -607,8 +660,34 @@ fn rows_of(app: &App, p: &Placed) -> Vec<Row> {
             .drafts(a)
             .unwrap_or_default()
             .into_iter()
-            .map(|(target, body)| {
-                let label = if target.is_empty() {
+            .filter(|(target, _, scope)| match drafts_kind(p.def.id) {
+                None => true,
+                // A local draft not pushed yet has no scope: its slot tells.
+                Some(k) => {
+                    let sc = if scope.is_empty() {
+                        solidified_store::scope_of(target, &a.hub).unwrap_or_default()
+                    } else {
+                        scope.clone()
+                    };
+                    sc.split(':').next() == Some(k)
+                }
+            })
+            .map(|(target, body, scope)| {
+                // A hub draft no composer holds: named by what it's for.
+                let loose = match scope.split(':').next().unwrap_or("") {
+                    _ if !target.starts_with("draft:") => None,
+                    "post" => Some("New post"),
+                    "dm" => Some("Message"),
+                    "note" => Some("Note"),
+                    "article" => Some("Article"),
+                    "card" => Some("Card"),
+                    "webpage" => Some("Webpage"),
+                    "wiki" => Some("Wiki page"),
+                    _ => Some("Draft"),
+                };
+                let label = if let Some(l) = loose {
+                    l.to_owned()
+                } else if target.is_empty() {
                     "New post".to_owned()
                 } else if target.starts_with(super::notepad::SLOT) {
                     "Note".to_owned()
@@ -624,7 +703,20 @@ fn rows_of(app: &App, p: &Placed) -> Vec<Row> {
                         None => "Reply".to_owned(),
                     }
                 };
-                row(label, plain_text(&body), Act::Draft(target))
+                // Titled drafts lead with their title, as on the web.
+                let title = s
+                    .draft(a, &format!("{target}#title"))
+                    .ok()
+                    .flatten()
+                    .filter(|t| !t.trim().is_empty());
+                match title {
+                    Some(t) => row(
+                        t,
+                        format!("{label} · {}", plain_text(&body)),
+                        Act::Draft(target),
+                    ),
+                    None => row(label, plain_text(&body), Act::Draft(target)),
+                }
             })
             .collect(),
         Kind::Messages => s

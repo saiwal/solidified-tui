@@ -6,9 +6,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Flex, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap};
-use solidified_render::{Options, plain_text, render};
-use solidified_store::{OutboxKind, OutboxState};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Wrap};
+use solidified_render::{Options, Theme, plain_text, render};
+use solidified_store::{OutboxKind, OutboxRow, OutboxState};
 
 use ratatui::layout::Size;
 use ratatui_image::{Image, Resize};
@@ -25,13 +25,18 @@ fn count(n: u32, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// `s` on one line, at most `max` chars, ending in `…` when cut.
 fn one_line(s: &str, max: usize) -> String {
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(max)
-        .collect()
+    let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    if s.chars().count() <= max {
+        return s;
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.truncate(out.trim_end().len());
+    if max > 0 {
+        out.push('…');
+    }
+    out
 }
 
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
@@ -52,6 +57,7 @@ pub(super) fn panel(app: &App, title: &str) -> Block<'static> {
 pub(super) fn block(app: &App, title: &str, focused: bool) -> Block<'static> {
     let t = &app.theme;
     Block::bordered()
+        .border_type(BorderType::Rounded)
         .border_style(if focused { t.border_focus } else { t.border })
         .title(Span::styled(format!(" {title} "), t.title))
 }
@@ -99,6 +105,7 @@ pub(super) fn switcher(
 /// Pop-ups are always bordered, in the focus colour, on the base background.
 pub(super) fn popup(app: &App, title: String) -> Block<'static> {
     Block::bordered()
+        .border_type(BorderType::Rounded)
         .border_style(app.theme.border_focus)
         .style(app.theme.base)
         .title(Span::styled(format!(" {title} "), app.theme.title))
@@ -130,6 +137,15 @@ pub(super) fn columns(area: Rect, nav_focused: bool, side_focused: bool) -> Colu
         Constraint::Length(if show_side { SIDE_W } else { 0 }),
     ])
     .areas(rest);
+    // One blank column between regions, so borders don't touch.
+    let mut main = main;
+    if show_nav {
+        main.x += 1;
+        main.width = main.width.saturating_sub(1);
+    }
+    if show_side {
+        main.width = main.width.saturating_sub(1);
+    }
     let drawer = |left: bool, w: u16| {
         let w = w.min(area.width);
         Rect {
@@ -191,6 +207,8 @@ fn draw_nav(f: &mut Frame, app: &mut App, area: Rect, left_bottom: &[Placed]) {
                 t.selected
             } else if here {
                 t.accent.add_modifier(Modifier::BOLD)
+            } else if matches!(e.target, Target::Web(_)) {
+                t.muted
             } else {
                 t.base
             };
@@ -216,27 +234,68 @@ fn draw_nav(f: &mut Frame, app: &mut App, area: Rect, left_bottom: &[Placed]) {
     let h = list.height as usize;
     let scroll = (sel_line + 1).saturating_sub(h) as u16;
     f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), list);
-    let me = app
-        .acct()
-        .map(|a| {
-            format!(
-                "{}@{}",
-                a.channel,
-                a.hub.split("://").nth(1).unwrap_or(&a.hub)
-            )
-        })
-        .unwrap_or_else(|| "no account".into());
-    f.render_widget(
-        Line::from(Span::styled(one_line(&me, list.width as usize), t.muted)),
-        who,
-    );
+    // The channel in full, the hub after it muted and cut to fit.
+    let w = list.width as usize;
+    let me = match app.acct() {
+        Some(a) => {
+            let name = one_line(&a.channel, w);
+            let hub = a.hub.split("://").nth(1).unwrap_or(&a.hub);
+            let room = w.saturating_sub(name.chars().count());
+            Line::from(vec![
+                Span::styled(name, t.base.add_modifier(Modifier::BOLD)),
+                Span::styled(one_line(&format!("@{hub}"), room), t.muted),
+            ])
+        }
+        None => Line::from(Span::styled("no account", t.muted)),
+    };
+    f.render_widget(me, who);
+}
+
+/// The post composer widget: one quiet line on the card grid (no box), the
+/// placeholder where a post's text would start and its key at the right.
+fn draw_composer_line(f: &mut Frame, app: &App, area: Rect, focused: bool) {
+    let t = &app.theme;
+    // Inside where a panel's border would be, so it lines up with the cards.
+    let col = post::column(Rect {
+        x: area.x + 1,
+        width: area.width.saturating_sub(2),
+        height: 1,
+        ..area
+    });
+    let key = app
+        .hint_pairs(&["compose"])
+        .into_iter()
+        .next()
+        .map(|(k, _)| k)
+        .unwrap_or_default();
+    let left = vec![
+        Span::styled(if focused { "▌ " } else { "  " }, t.accent),
+        Span::styled(" ✎  ", t.accent),
+        Span::raw("  "),
+        Span::styled("Write a post…", t.muted.add_modifier(Modifier::ITALIC)),
+    ];
+    let used: usize = left.iter().map(Span::width).sum::<usize>() + key.chars().count();
+    let mut spans = left;
+    spans.push(Span::raw(
+        " ".repeat((col.width as usize).saturating_sub(used + 1)),
+    ));
+    spans.push(Span::styled(key, t.muted));
+    let line = Line::from(spans);
+    let line = if focused {
+        post::raise(line, col.width, t)
+    } else {
+        line
+    };
+    f.render_widget(Paragraph::new(line).style(t.base), col);
 }
 
 /// A widget's box height: its rows (and detail lines) plus borders, at most
 /// `cap`; a "web only" stub is one line.
 fn widget_height(w: &Placed, rows: &[Row], cap: u16) -> u16 {
-    if w.kind() == Kind::WebOnly {
-        return 1;
+    match w.kind() {
+        Kind::WebOnly => return 1,
+        Kind::Composer => return 2, // its line and a blank one
+        _ => {}
     }
     let lines: usize = rows.iter().map(row_height).sum();
     ((lines.max(1) + 2) as u16).min(cap)
@@ -290,6 +349,10 @@ fn draw_widget(f: &mut Frame, app: &mut App, area: Rect, w: &Placed, rows: &[Row
         return;
     }
     let focused = app.focus == Focus::Widget(w.wkey());
+    if kind == Kind::Composer {
+        draw_composer_line(f, app, area, focused);
+        return;
+    }
     let title = match kind {
         Kind::Notifications => format!("{} · {} unread", w.def.label, app.unread),
         _ => widgets::title(app, w),
@@ -352,12 +415,18 @@ fn draw_widget(f: &mut Frame, app: &mut App, area: Rect, w: &Placed, rows: &[Row
                 Some(Pic::Avatar(_)) => " ".repeat(AVATAR_W as usize + 2),
                 None => String::new(),
             };
-            let width =
-                (inner.width.saturating_sub(post::GUTTER) as usize).saturating_sub(indent.len());
-            let style = if r.strong {
-                t.base.add_modifier(Modifier::BOLD)
+            let width = (inner.width.saturating_sub(post::GUTTER) as usize)
+                .saturating_sub(indent.len())
+                .min(post::MEASURE as usize);
+            // Profile fields read label → value: the label quiet, the value
+            // in the text tone (a plain row is the other way round).
+            let field = kind == Kind::Profile && r.pic.is_none() && !r.strong;
+            let (style, detail_style) = if field {
+                (t.muted, t.base)
+            } else if r.strong {
+                (t.base.add_modifier(Modifier::BOLD), t.muted)
             } else {
-                t.base
+                (t.base, t.muted)
             };
             // Unread notifications: weight plus a dot, not colour alone.
             let dot = kind == Kind::Notifications && r.strong;
@@ -376,7 +445,10 @@ fn draw_widget(f: &mut Frame, app: &mut App, area: Rect, w: &Placed, rows: &[Row
             if !r.detail.is_empty() {
                 lines.push(Line::from(vec![
                     bar(),
-                    Span::styled(format!("{indent}{}", one_line(&r.detail, width)), t.muted),
+                    Span::styled(
+                        format!("{indent}{}", one_line(&r.detail, width)),
+                        detail_style,
+                    ),
                 ]));
             }
             if r.pic.is_some() && lines.len() < 2 {
@@ -485,8 +557,34 @@ fn draw_side(f: &mut Frame, app: &mut App, area: Rect, right: &[Placed]) {
 
 /// What the feed shows: the stream, or a search over the cache.
 pub(super) fn feed_label(app: &App) -> String {
+    let base = feed_base_label(app);
+    if app.search.is_some() || app.net.is_empty() || !matches!(app.stream, "network" | "direct") {
+        return base;
+    }
+    if !app.net_local {
+        return format!("{base} · filtered");
+    }
+    // Not answered by the hub (yet): say so, and what the cache couldn't check.
+    let state = if app.net_loading() {
+        "⟳ filtering on the hub… showing cached"
+    } else {
+        "cached"
+    };
+    let gaps = app.net.local_gaps();
+    if gaps.is_empty() {
+        format!("{base} · filtered ({state})")
+    } else {
+        format!(
+            "{base} · filtered ({state}; not checked: {})",
+            gaps.join(", ")
+        )
+    }
+}
+
+fn feed_base_label(app: &App) -> String {
     match (&app.search, app.stream) {
         (Some(q), _) => format!("Search \u{201c}{q}\u{201d}"),
+        (None, "direct") if app.matrix_on => "Direct messages │ → Matrix".into(),
         (None, "direct") => "Direct messages".into(),
         (None, "channel") => "Channel".into(),
         (None, "pubstream") => "Public stream".into(),
@@ -495,16 +593,19 @@ pub(super) fn feed_label(app: &App) -> String {
 }
 
 pub(super) fn key_hint(app: &App) -> String {
-    let restore = if app.windows.iter().any(|w| w.mode == WinMode::Min) {
-        "  Ctrl+↑ restore"
-    } else {
-        ""
-    };
     match &app.popup {
         Some(Popup::Links { .. }) => return " Enter or 1-9 open in browser  Esc back".into(),
-        Some(Popup::Palette(_)) => return " type to filter  ↑/↓ move  Enter go  Esc close".into(),
+        Some(Popup::Leader(_)) => return " press a key  Backspace up  Esc close".into(),
+        Some(Popup::Help { .. }) => return " j/k scroll  any other key closes".into(),
+        Some(Popup::Palette(_)) => {
+            return " type to filter (apps, actions, posts)  ↑/↓ move  Enter go  Esc close".into();
+        }
         Some(Popup::Recipients(_)) => {
             return " type to filter  ↑/↓ move  Enter add/remove, or write  Esc cancel".into();
+        }
+        Some(Popup::Audience(_)) => {
+            return " type to find  ↑/↓ move  Enter choose · allow → deny → neither  Esc done"
+                .into();
         }
         Some(Popup::Menu { .. }) => {
             return " Enter or the letter runs it  j/k move  Esc close".into();
@@ -524,135 +625,262 @@ pub(super) fn key_hint(app: &App) -> String {
         }
         None => {}
     }
-    if let Some(i) = app.active_win() {
-        let w = &app.windows[i];
-        return match &w.kind {
-            WinKind::Thread { .. } => format!(
-                " j/k select  r reply  l like{}  b repeat  . actions  J/K scroll  v reveal  L links  m modal/dock/page  _ minimise  Esc close{restore}",
-                if app.dislike { "  d dislike" } else { "" }
-            ),
-            WinKind::Compose { target, .. } => format!(
-                " Ctrl+S send  Esc close (keeps a draft){}  Ctrl+P preview  Ctrl+T modal/dock/page  Ctrl+↓ minimise",
-                if super::windows::titled(target) {
-                    "  Tab title/body"
-                } else {
-                    ""
-                }
-            ),
-        };
+    if let (Mode::Matrix(m), None) = (&app.mode, app.active_win())
+        && let Some(h) = m.modal_hint()
+    {
+        return h.into();
     }
-    let typing = app.search_input.is_some()
-        || matches!(app.mode, Mode::Connections { input: Some(_), .. })
-        || matches!(&app.mode, Mode::Wiki(v) if v.input.is_some() && app.focus == Focus::Main)
-        || matches!(&app.mode, Mode::Directory(d) if d.input.is_some() && app.focus == Focus::Main)
-        || matches!(&app.mode, Mode::Photos(p) if p.input.is_some() && app.focus == Focus::Main)
-        || matches!(&app.mode, Mode::Jellyfin(j) if j.typing() && app.focus == Focus::Main);
+    let (acts, typing) = hint_actions(app);
+    let mut k = app.hint(&acts);
     if !typing {
-        match app.focus {
-            Focus::Nav => {
-                return " j/k move  Enter open (↗ opens the web)  Esc content  Tab next panel  E edit layout  q quit"
-                    .into();
-            }
-            Focus::Widget(id) => {
-                let kind = app.page().find(id).map_or(Kind::WebOnly, Placed::kind);
-                let extra = match kind {
-                    Kind::Notifications => "  a mark all read  n all notifications",
-                    Kind::Pomodoro => "  (Enter start/pause)  x reset",
-                    Kind::Tasks => "  (Enter done/undone)  n new task",
-                    Kind::Links | Kind::Embed | Kind::Rss => "  (Enter opens on the web)",
-                    Kind::Filters => "  (Enter toggles)",
-                    Kind::SavedSearches => "  (Enter searches the cache)  d remove",
-                    Kind::Connections => "  (Enter shows their posts)",
-                    _ => "",
-                };
-                return format!(
-                    " j/k move  Enter open{extra}  c post  Esc content  Tab next panel  E edit layout  q quit"
-                );
-            }
-            Focus::Main | Focus::Window(_) => {}
-        }
+        let tail = app.hint(&["help"]);
+        k = format!("{k}  {tail}  {} more", app.keymap.leader_label());
     }
-    let k = main_hint(app);
-    if typing {
-        k
-    } else {
-        format!("{k}  Tab panels{restore}")
+    if app.windows.iter().any(|w| w.mode == WinMode::Min) {
+        k.push_str("  ");
+        k.push_str(&app.hint(&["window.restore"]));
     }
+    format!(" {}", k.trim_start())
 }
 
-fn main_hint(app: &App) -> String {
+/// The bottom row: the view's keys on the left (key in the base tone and
+/// bold, what it does muted, as many as fit before `? keys  ␣ more`), the
+/// status on the right. Popups and text fields keep their plain hint line.
+fn bottom_line(app: &App, width: u16) -> Line<'static> {
+    let t = &app.theme;
+    let status = status_spans(app, t.muted);
+    let status_w: usize = status.iter().map(Span::width).sum();
+    let room = (width as usize).saturating_sub(status_w + 2);
+    let mut left: Vec<Span<'static>> = match styled_hint(app, Some(room)) {
+        Some(spans) => spans,
+        None => vec![Span::styled(one_line(&key_hint(app), room), t.muted)],
+    };
+    let used: usize = left.iter().map(Span::width).sum();
+    left.push(Span::raw(
+        " ".repeat((width as usize).saturating_sub(used + status_w)),
+    ));
+    left.extend(status);
+    Line::from(left)
+}
+
+/// The view's keys as styled spans fitting `room` columns, or `None` where
+/// a popup, a modal or a text field owns the keys (`key_hint` says those).
+fn styled_hint(app: &App, room: Option<usize>) -> Option<Vec<Span<'static>>> {
+    let room = room?;
+    if app.popup.is_some()
+        || matches!(&app.mode, Mode::Matrix(m) if app.active_win().is_none() && m.modal_hint().is_some())
+    {
+        return None;
+    }
+    let (acts, typing) = hint_actions(app);
+    if typing {
+        return None;
+    }
+    let t = &app.theme;
+    let pair = |k: String, l: String| {
+        vec![
+            Span::styled(k, t.base.add_modifier(Modifier::BOLD)),
+            Span::styled(format!(" {l}"), t.muted),
+            Span::styled("  ", t.muted),
+        ]
+    };
+    let mut tail = Vec::new();
+    for (k, l) in app.hint_pairs(&["help"]) {
+        tail.extend(pair(k, l));
+    }
+    tail.extend(pair(app.keymap.leader_label(), "more".into()));
+    if app.windows.iter().any(|w| w.mode == WinMode::Min) {
+        for (k, l) in app.hint_pairs(&["window.restore"]) {
+            tail.extend(pair(k, l));
+        }
+    }
+    let width = |v: &[Span]| v.iter().map(Span::width).sum::<usize>();
+    let mut out = vec![Span::raw(" ")];
+    let budget = room.saturating_sub(width(&tail) + 1);
+    for (k, l) in app.hint_pairs(&acts) {
+        let p = pair(k, l);
+        if width(&out) + width(&p) > budget {
+            break;
+        }
+        out.extend(p);
+    }
+    out.extend(tail);
+    out.pop(); // trailing separator
+    Some(out)
+}
+
+/// The actions the hint line names here (the keys come from the keymap),
+/// and whether a text field has the keys.
+fn hint_actions(app: &App) -> (Vec<&'static str>, bool) {
+    if let Some(i) = app.active_win() {
+        return match &app.windows[i].kind {
+            WinKind::Thread { .. } => {
+                let mut v = vec!["post.reply", "post.like"];
+                if app.dislike {
+                    v.push("post.dislike");
+                }
+                v.extend([
+                    "post.repeat",
+                    "post.menu",
+                    "scroll.down",
+                    "post.links",
+                    "win.mode",
+                    "win.minimise",
+                    "back",
+                ]);
+                (v, false)
+            }
+            WinKind::Compose { target, .. } => {
+                let mut v = vec!["compose.send", "back"];
+                if super::windows::titled(target) {
+                    v.push("compose.title");
+                }
+                let kind = super::postopts::Kind::of(target);
+                if kind.has_audience() {
+                    v.push("compose.audience");
+                }
+                if kind.has_options() {
+                    v.push("compose.options");
+                }
+                v.extend(["compose.preview", "win.mode", "win.minimise"]);
+                (v, true)
+            }
+        };
+    }
+    let v: Vec<&'static str> = match app.focus {
+        Focus::Nav | Focus::Sections => vec!["list.down", "open", "back", "focus.next"],
+        Focus::Widget(id) => {
+            let kind = app.page().find(id).map_or(Kind::WebOnly, Placed::kind);
+            let mut v = vec!["list.down", "open"];
+            v.extend(match kind {
+                Kind::Notifications => &["notif.all_read"][..],
+                Kind::Pomodoro => &["widget.reset"],
+                Kind::Tasks => &["item.new"],
+                Kind::SavedSearches => &["item.delete"],
+                _ => &[],
+            });
+            v.extend(["widget.settings", "back", "focus.next"]);
+            v
+        }
+        Focus::Main | Focus::Window(_) => main_actions(app),
+    };
+    let typing = app.typing_any();
+    (v, typing)
+}
+
+fn main_actions(app: &App) -> Vec<&'static str> {
+    if app.search_input.is_some() {
+        return vec!["line.submit", "back"];
+    }
     match &app.mode {
-        Mode::Feed if app.search_input.is_some() => " Enter search cached posts  Esc cancel".into(),
         Mode::Feed => {
-            let mut k = " Enter open  c post  r reply  l like  d dislike  b repeat  . actions  / search  s sync  J/K scroll  v reveal  L links  S sort  V cards/list  t theme  q quit"
-                .to_owned();
-            if !app.dislike {
-                k = k.replace("  d dislike", "");
-            }
-            if app.stream == "direct" {
-                k = k.replace("c post", "c new message");
-            }
+            let mut v = vec![];
             if app.search.is_some() {
-                k.insert_str(0, " Esc end search  + save it ");
+                v.extend(["back", "feed.save_search"]);
             }
-            if app.accounts.len() > 1 {
-                k.push_str("  A account");
+            v.extend(["open", "compose", "post.reply", "post.like"]);
+            if app.dislike {
+                v.push("post.dislike");
             }
-            k
+            v.extend([
+                "post.repeat",
+                "post.menu",
+                "search",
+                "scroll.down",
+                "post.links",
+            ]);
+            if app.stream == "direct" && app.matrix_on {
+                v.push("tab.next");
+            }
+            v
         }
-        Mode::Outbox { .. } => " Enter retry  d discard (text goes to drafts)  Esc back".into(),
-        Mode::Notifications { .. } => {
-            " Enter mark read + open post  o open on web  a mark all read  Esc back".into()
-        }
-        Mode::Files { .. } => " D confirm held deletes  j/k scroll  Esc back".into(),
-        Mode::Hq => " Tab to a widget  q quit".into(),
-        Mode::Calendar(_) => {
-            " j/k event  Enter details  n new event  e edit  d delete  h/l or [/] month  t today  T new task  Esc back  q quit"
-                .into()
-        }
-        Mode::Notepad { .. } => {
-            " j/k note  n new  Enter/e edit  d delete  s sync  Esc back (or show all)  q quit".into()
-        }
-        Mode::Wiki(v) if v.input.is_some() => " Enter ok  Esc cancel".into(),
-        Mode::Directory(d) if d.input.is_some() => " Enter search  Esc cancel".into(),
-        Mode::Photos(p) if p.input.is_some() => " Enter save  Esc cancel".into(),
-        Mode::Jellyfin(j) if j.typing() => " Enter search  Esc cancel".into(),
-        Mode::Jellyfin(_) => {
-            " Enter open/play  ←/→ tabs  / search  i mix  Space pause  </> prev/next  [/] seek  +/- vol  x stop  * fav  l lyrics  P share  A profile  Esc back"
-                .into()
-        }
-        Mode::Photos(p) if p.album.is_none() => {
-            " j/k album  Enter open  s sync  Esc back  q quit".into()
-        }
-        Mode::Photos(_) => {
-            " j/k photo  t title  D description  d delete  s sync  Esc albums  q quit".into()
-        }
-        Mode::Directory(_) => {
-            " j/k move  Enter connect  / search  ←/→ Everyone/Suggested  Esc back  q quit".into()
-        }
-        Mode::Wiki(v) if v.wiki.is_none() => {
-            " j/k select  Enter open  n new wiki  s sync  Esc back  q quit".into()
-        }
-        Mode::Wiki(_) => {
-            " j/k page  J/K scroll  Enter/e edit  n new page  d delete  s sync  Esc wikis  q quit"
-                .into()
-        }
-        Mode::Collection {
-            coll: super::collection::Coll::Webpages,
-            ..
-        } => {
-            " j/k select  J/K scroll  o view on the web  n new  Enter/e edit  d delete  s sync  Esc back (or show all)  q quit"
-                .into()
-        }
-        Mode::Collection { .. } => {
-            " j/k select  J/K scroll  o comments  n new  Enter/e edit  d delete  s sync  Esc back (or show all)  q quit"
-                .into()
-        }
-        Mode::Chat { .. } => " Enter open room  j/k move  Esc back".into(),
-        Mode::ChatRoom { .. } => " Enter send  PgUp/PgDn scroll  Esc rooms".into(),
-        Mode::Connections { input: Some(_), .. } => " Enter send request  Esc cancel".into(),
+        Mode::Outbox { .. } => vec!["outbox.retry", "outbox.discard", "back"],
+        Mode::Notifications { .. } => vec!["open", "notif.web", "notif.all_read", "back"],
+        Mode::Files { .. } => vec!["files.confirm", "list.down", "back"],
+        Mode::Hq => vec!["focus.next"],
+        Mode::Sheet(_) => vec!["list.down", "open", "back"],
+        Mode::Calendar(_) => vec![
+            "list.down",
+            "open",
+            "item.new",
+            "item.edit",
+            "item.delete",
+            "cal.next",
+            "cal.prev",
+            "cal.today",
+            "cal.task",
+            "back",
+        ],
+        Mode::Notepad { .. } => vec!["list.down", "item.new", "item.edit", "item.delete", "back"],
+        Mode::Wiki(v) if v.input.is_some() => vec!["line.submit", "back"],
+        Mode::Directory(d) if d.input.is_some() => vec!["line.submit", "back"],
+        Mode::Photos(p) if p.input.is_some() => vec!["line.submit", "back"],
+        Mode::Bookmarks(b) if b.input.is_some() => vec!["line.submit", "back"],
+        Mode::Bookmarks(_) => vec![
+            "list.down",
+            "open",
+            "item.new",
+            "item.edit",
+            "item.delete",
+            "back",
+        ],
+        Mode::Jellyfin(j) if j.typing() => vec!["line.submit", "back"],
+        Mode::Matrix(m) => m.hint_actions(),
+        Mode::Jellyfin(_) => vec![
+            "open",
+            "tab.next",
+            "search",
+            "jf.mix",
+            "player.toggle",
+            "player.next",
+            "player.fwd",
+            "player.vol+",
+            "player.stop",
+            "player.fav",
+            "jf.lyrics",
+            "jf.share",
+            "jf.audience",
+            "back",
+        ],
+        Mode::Photos(p) if p.album.is_none() => vec!["list.down", "open", "back"],
+        Mode::Photos(_) => vec![
+            "list.down",
+            "photo.title",
+            "photo.desc",
+            "item.delete",
+            "back",
+        ],
+        Mode::Directory(_) => vec!["list.down", "open", "search", "back"],
+        Mode::Wiki(v) if v.wiki.is_none() => vec!["list.down", "open", "item.new", "back"],
+        Mode::Wiki(_) => vec![
+            "list.down",
+            "scroll.down",
+            "item.edit",
+            "item.new",
+            "item.delete",
+            "back",
+        ],
+        Mode::Collection { .. } => vec![
+            "list.down",
+            "scroll.down",
+            "coll.open",
+            "item.new",
+            "item.edit",
+            "item.delete",
+            "back",
+        ],
+        Mode::Chat { .. } => vec!["open", "list.down", "back"],
+        Mode::ChatRoom { .. } => vec!["chat.send", "chat.older", "back"],
+        Mode::Connections { input: Some(_), .. } => vec!["line.submit", "back"],
         Mode::Connections { .. } => {
-            " Enter their posts  a approve  n connect to…  ←/→ All/Pending/Forums  j/k move  Esc back".into()
+            vec![
+                "open",
+                "conn.approve",
+                "conn.connect",
+                "tab.next",
+                "list.down",
+                "back",
+            ]
         }
     }
 }
@@ -661,8 +889,10 @@ fn main_hint(app: &App) -> String {
 pub(super) fn status_spans(app: &App, base: Style) -> Vec<Span<'static>> {
     let t = &app.theme;
     let bold = base.add_modifier(Modifier::BOLD);
-    let mut spans: Vec<Span> = vec![Span::styled(" ", base)];
+    let mut spans: Vec<Span> = Vec::new();
+    // The banner already says "not running" / "offline".
     match &app.daemon {
+        _ if banner(app).is_some() => {}
         Daemon::NotRunning => spans.push(Span::styled("daemon not running", bold.patch(t.warning))),
         Daemon::Running {
             online,
@@ -682,17 +912,27 @@ pub(super) fn status_spans(app: &App, base: Style) -> Vec<Span<'static>> {
             }
         }
     }
+    let sep = |spans: &Vec<Span>| if spans.is_empty() { "" } else { " · " };
     if app.unread > 0 {
-        spans.push(Span::styled(format!(" · {} unread (n)", app.unread), bold));
+        spans.push(Span::styled(
+            format!("{}{} unread", sep(&spans), app.unread),
+            bold,
+        ));
     }
     if app.queued > 0 {
-        spans.push(Span::styled(format!(" · {} queued", app.queued), base));
+        spans.push(Span::styled(
+            format!("{}{} queued", sep(&spans), app.queued),
+            base,
+        ));
     }
     if app.failed > 0 {
         spans.push(Span::styled(
-            format!(" · {} FAILED (o)", app.failed),
+            format!("{}{} FAILED (o)", sep(&spans), app.failed),
             bold.patch(t.danger),
         ));
+    }
+    if !spans.is_empty() {
+        spans.push(Span::raw(" "));
     }
     spans
 }
@@ -721,11 +961,10 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     f.render_widget(Block::new().style(app.theme.base), area);
     let pills = app.windows.iter().any(|w| w.mode == WinMode::Min);
     let banner = banner(app);
-    let [top, body, pill_row, status, keys] = Layout::vertical([
+    let [top, body, pill_row, keys] = Layout::vertical([
         Constraint::Length(u16::from(banner.is_some())),
         Constraint::Min(3),
         Constraint::Length(u16::from(pills)),
-        Constraint::Length(1),
         Constraint::Length(1),
     ])
     .areas(area);
@@ -742,8 +981,7 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             top,
         );
     }
-    f.render_widget(Line::from(status_spans(app, app.theme.base)), status);
-    f.render_widget(Line::from(key_hint(app)).style(app.theme.muted), keys);
+    f.render_widget(bottom_line(app, keys.width), keys);
 
     let page = app.page();
     let in_slot =
@@ -764,17 +1002,30 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
         let all: Vec<_> = page.top.iter().chain(&page.footer).cloned().collect();
         draw_widgets(f, app, cols.main, &all, u16::MAX);
     } else {
+        // The card feed is one centred column (its widgets with it), like
+        // the web's content column; other pages use the full width.
+        let area = if matches!(app.mode, Mode::Feed) && app.view == crate::config::FeedView::Cards {
+            let c = post::column(cols.main);
+            Rect {
+                x: c.x.saturating_sub(1),
+                width: (c.width + 2).min(cols.main.width),
+                ..c
+            }
+        } else {
+            cols.main
+        };
         let [top, main, bottom] = Layout::vertical([
             Constraint::Max(height(app, &page.top, 10)),
             Constraint::Fill(1),
             Constraint::Max(height(app, &page.footer, 10)),
         ])
-        .areas(cols.main);
+        .areas(area);
         draw_widgets(f, app, top, &page.top, 10);
         draw_widgets(f, app, bottom, &page.footer, 10);
         if matches!(app.mode, Mode::Feed) {
             draw_feed(f, app, main);
         }
+        let main = super::sheet::draw_sections(f, app, main);
         draw_overlay(f, app, main);
     }
     if let Some(r) = cols.nav {
@@ -827,7 +1078,10 @@ fn draw_toast(f: &mut Frame, app: &App, body: Rect) {
         height: h.min(body.height),
     };
     f.render_widget(Clear, area);
-    let block = Block::bordered().border_style(t.border).style(t.raised);
+    let block = Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(t.border)
+        .style(t.raised);
     let inner_area = block.inner(area);
     f.render_widget(block, area);
     f.render_widget(
@@ -919,9 +1173,10 @@ fn draw_pills(f: &mut Frame, app: &App, row: Rect) {
     );
 }
 
-/// A window's frame: titled, highlighted while it has the keys.
-fn win_block(app: &App, title: String, mode: WinMode, focused: bool) -> Block<'static> {
-    block(app, &format!("{title} · {}", mode.label()), focused).style(app.theme.base)
+/// A window's frame: titled, highlighted while it has the keys. (Its mode is
+/// said once, as a toast, when it changes.)
+fn win_block(app: &App, title: String, focused: bool) -> Block<'static> {
+    block(app, &title, focused).style(app.theme.base)
 }
 
 /// The search being typed, as a one-line box over the top of `area`.
@@ -950,7 +1205,6 @@ fn draw_search_input(f: &mut Frame, app: &mut App, area: Rect) {
 /// rule, then replies on the grid, nested by `post::LEVEL` with guides.
 fn draw_thread(f: &mut Frame, app: &mut App, body: Rect, wi: usize, focused: bool) {
     let t = app.theme.clone();
-    let mode = app.windows[wi].mode;
     let WinKind::Thread { entries, sel, .. } = &app.windows[wi].kind else {
         return;
     };
@@ -958,8 +1212,10 @@ fn draw_thread(f: &mut Frame, app: &mut App, body: Rect, wi: usize, focused: boo
     let comments = entries.len() as u32 - 1;
     let block = win_block(
         app,
-        format!("Post · {}", count(comments, "comment", "comments")),
-        mode,
+        match comments {
+            0 => "Post".into(),
+            n => format!("Post · {}", count(n, "comment", "comments")),
+        },
         focused,
     );
     let inner = block.inner(body);
@@ -969,6 +1225,7 @@ fn draw_thread(f: &mut Frame, app: &mut App, body: Rect, wi: usize, focused: boo
     // with the post; a reply too deep to indent says whom it answers.
     let level = |d: usize| d.saturating_sub(1).min(post::MAX_LEVEL);
     let mut laid = post::Laid::default();
+    let mut images: Vec<(usize, u16, (String, u16))> = Vec::new();
     let mut sel_line = 0;
     for (i, (it, depth)) in entries.iter().enumerate() {
         if i == sel {
@@ -998,6 +1255,29 @@ fn draw_thread(f: &mut Frame, app: &mut App, body: Rect, wi: usize, focused: boo
         );
         if i == sel {
             app.links = rendered.links.clone();
+        }
+        // Inline images, as in the preview: blank rows (carrying the entry's
+        // margin) under each placeholder, the picture drawn over them below.
+        let mut e = e;
+        let (x, bw) = (post::content_x(lv), post::body_width(lv, width));
+        let mut inserted = 0;
+        for m in rendered.media.iter().filter(|m| m.kind == MediaKind::Image) {
+            let Some((key, rows)) = image_rows(app, &m.url, bw) else {
+                continue;
+            };
+            let at = e.body + m.line + inserted + 1;
+            let Some(src) = e.lines.get(at - 1) else {
+                continue;
+            };
+            let margin = Line::from(src.spans.iter().take(lv + 3).cloned().collect::<Vec<_>>());
+            let margin = if i == sel {
+                post::raise(margin, width, &t)
+            } else {
+                margin
+            };
+            e.lines.splice(at..at, std::iter::repeat_n(margin, rows));
+            images.push((laid.lines.len() + at, x, key));
+            inserted += rows;
         }
         laid.append(e);
         if i == 0 {
@@ -1042,6 +1322,23 @@ fn draw_thread(f: &mut Frame, app: &mut App, body: Rect, wi: usize, focused: boo
         body,
     );
     draw_avatars(f, app, inner, scroll as usize, &laid.avatars);
+    // Only images fully in view are drawn; a half-visible one stays blank.
+    let (top, height) = (scroll as usize, inner.height as usize);
+    for (at, x, key) in images {
+        let Some(Img::Ready(p)) = app.images.get(&key) else {
+            continue;
+        };
+        let size = p.size();
+        if at >= top && at + size.height as usize <= top + height && x < inner.width {
+            let area = Rect::new(
+                inner.x + x,
+                inner.y + (at - top) as u16,
+                size.width.min(inner.width - x),
+                size.height,
+            );
+            f.render_widget(Image::new(p), area);
+        }
+    }
 }
 
 /// One row of a list on the grid.
@@ -1167,6 +1464,8 @@ fn draw_feed(f: &mut Frame, app: &mut App, body: Rect) {
             "No accounts. Run `solidified-tui login`."
         } else if app.search.is_some() {
             "No cached post or comment matches. / searches again, Esc ends the search."
+        } else if app.net_loading() {
+            "Filtering on the hub…"
         } else if app.stream == "channel" {
             "Nothing on your wall cached yet. Press s to sync, or c to write a post."
         } else if app.stream == "pubstream" {
@@ -1401,19 +1700,8 @@ fn draw_feed(f: &mut Frame, app: &mut App, body: Rect) {
     let mut slots: Vec<(usize, (String, u16))> = Vec::new();
     let mut inserted = 0;
     for m in media.iter().filter(|m| m.kind == MediaKind::Image) {
-        let key = (m.url.clone(), inner.width);
-        if !app.images.contains_key(&key) {
-            let path = crate::media::path_for(&app.media_dir, &m.url);
-            let img = app
-                .picker
-                .as_ref()
-                .and_then(|p| load_image(p, &path, Size::new(inner.width, IMAGE_ROWS)))
-                .map_or(Img::Unavailable, Img::Ready);
-            app.images.insert(key.clone(), img);
-        }
-        if let Some(Img::Ready(p)) = app.images.get(&key) {
+        if let Some((key, rows)) = image_rows(app, &m.url, inner.width) {
             let at = header + m.line + inserted + 1;
-            let rows = p.size().height as usize;
             lines.splice(at..at, std::iter::repeat_n(Line::default(), rows));
             slots.push((at, key));
             inserted += rows;
@@ -1463,6 +1751,7 @@ fn draw_cards(f: &mut Frame, app: &mut App, body: Rect) {
     let block = panel(app, &format!("{} · {}", feed_label(app), app.sort.label()));
     let inner = block.inner(body);
     f.render_widget(block.style(t.base), body);
+    let inner = post::column(inner);
     let sel = app.list.selected().unwrap_or(0).min(app.rows.len() - 1);
     if app.shown.as_deref() != Some(app.rows[sel].uuid.as_str()) {
         app.shown = Some(app.rows[sel].uuid.clone());
@@ -1522,6 +1811,26 @@ fn draw_cards(f: &mut Frame, app: &mut App, body: Rect) {
 /// Tallest inline image, in rows.
 const IMAGE_ROWS: u16 = 14;
 
+/// The cached picture of `url` fitted to `width` cells, loaded once: its
+/// `app.images` key and height in rows. `None`: nothing to draw (no image
+/// protocol, not downloaded yet, or undecodable).
+fn image_rows(app: &mut App, url: &str, width: u16) -> Option<((String, u16), usize)> {
+    let key = (url.to_owned(), width);
+    if !app.images.contains_key(&key) {
+        let path = crate::media::path_for(&app.media_dir, url);
+        let img = app
+            .picker
+            .as_ref()
+            .and_then(|p| load_image(p, &path, Size::new(width, IMAGE_ROWS)))
+            .map_or(Img::Unavailable, Img::Ready);
+        app.images.insert(key.clone(), img);
+    }
+    match app.images.get(&key) {
+        Some(Img::Ready(p)) => Some((key, p.size().height as usize)),
+        _ => None,
+    }
+}
+
 /// Decodes a cached image, bounded, and resizes it to the cell area at once:
 /// the full-resolution bitmap lives only for the duration of this call.
 fn load_image(
@@ -1551,10 +1860,11 @@ fn load_image(
 fn draw_compose(f: &mut Frame, app: &mut App, area: Rect, wi: usize, focused: bool) {
     let t = app.theme.clone();
     let colors = app.color != solidified_render::ColorMode::None;
-    let mode = app.windows[wi].mode;
-    let WinKind::Compose { target, .. } = &app.windows[wi].kind else {
+    let WinKind::Compose { target, opts, .. } = &app.windows[wi].kind else {
         return;
     };
+    // A new post's audience and options, above its title (`postopts`).
+    let opts_line = super::postopts::line(app, super::postopts::Kind::of(target), opts);
     let heading = match target {
         Some((slot, _)) if super::notepad::of_slot(slot) == Some("") => "New note (BBCode)".into(),
         Some((slot, _)) if super::notepad::of_slot(slot).is_some() => "Edit note (BBCode)".into(),
@@ -1572,7 +1882,7 @@ fn draw_compose(f: &mut Frame, app: &mut App, area: Rect, wi: usize, focused: bo
         Some((_, who)) => format!("Reply to {who}"),
         None => "New post (BBCode)".into(),
     };
-    let block = win_block(app, heading, mode, focused);
+    let block = win_block(app, heading, focused);
     let inner = block.inner(area);
     f.render_widget(block, area);
     let WinKind::Compose {
@@ -1588,13 +1898,25 @@ fn draw_compose(f: &mut Frame, app: &mut App, area: Rect, wi: usize, focused: bo
     };
 
     let mut rest = inner;
+    if let Some((who, more)) = opts_line {
+        let [orow, b] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(rest);
+        let mut spans = vec![Span::styled(who.clone(), t.accent)];
+        if !more.is_empty() {
+            if !who.is_empty() {
+                spans.push(Span::styled(" · ", t.rule));
+            }
+            spans.push(Span::styled(more, t.muted));
+        }
+        f.render_widget(Line::from(spans), orow);
+        rest = b;
+    }
     if super::windows::titled(target) {
         let [trow, sep, b] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
         ])
-        .areas(inner);
+        .areas(rest);
         let dm = target
             .as_ref()
             .is_some_and(|t| super::recipients::of_slot(&t.0).is_some());
@@ -1741,38 +2063,107 @@ fn draw_chat_room(f: &mut Frame, app: &mut App, body: Rect) {
     let inner = block.inner(area);
     f.render_widget(Clear, area);
     f.render_widget(block, area);
-    let [log, sep, input_area] = Layout::vertical([
-        Constraint::Min(1),
-        Constraint::Length(1),
-        Constraint::Length(3),
-    ])
-    .areas(inner);
-    // On the grid: initials avatar and `Name · when` once per run of one
-    // author's messages (within 10 minutes), text at the measure.
-    let width = log
+    let now = chrono::Utc::now().naive_utc();
+    let me = me.clone();
+    let scroll = *scroll;
+    let mut lines: Vec<ChatLine> = Vec::new();
+    for m in msgs {
+        let mine = !me.is_empty() && m.author_hash == me;
+        let name = if mine { t.accent } else { t.base };
+        lines.push(ChatLine {
+            who: m.author_name.clone(),
+            key: m.author_hash.clone(),
+            head: vec![
+                Span::styled(m.author_name.clone(), name.add_modifier(Modifier::BOLD)),
+                Span::styled(" · ", t.rule),
+                Span::styled(post::when(&m.created, now), t.muted),
+            ],
+            at: chrono::NaiveDateTime::parse_from_str(&m.created, "%Y-%m-%d %H:%M:%S").ok(),
+            text: plain_text(&m.body),
+            style: t.base,
+            ..Default::default()
+        });
+    }
+    lines.extend(queued.iter().map(|q| queued_line(&t, q, "o")));
+    let (rows, _) = chat_lines(app, inner, &lines);
+    if let Mode::ChatRoom { input, .. } = &mut app.mode {
+        draw_chat_pane(
+            f,
+            &t,
+            inner,
+            rows,
+            scroll,
+            "  No messages yet. Type below.",
+            input,
+        );
+    }
+}
+
+/// One message for [`chat_lines`].
+#[derive(Default)]
+pub(super) struct ChatLine {
+    /// The name the initials avatar is drawn from.
+    pub who: String,
+    /// Groups a run of one author's messages.
+    pub key: String,
+    pub head: Vec<Span<'static>>,
+    pub at: Option<chrono::NaiveDateTime>,
+    pub text: String,
+    pub style: Style,
+    /// Lines in the content column before / after the text (a quoted reply,
+    /// reactions).
+    pub pre: Vec<Line<'static>>,
+    pub post: Vec<Line<'static>>,
+    /// Marked with the selection bar.
+    pub selected: bool,
+}
+
+/// A queued (or failed) message of ours: the state in words.
+pub(super) fn queued_line(t: &Theme, q: &OutboxRow, fix: &str) -> ChatLine {
+    let state = match q.state {
+        OutboxState::Failed => {
+            Span::styled(format!("  FAILED: {} ({fix})", q.last_error), t.danger)
+        }
+        _ => Span::styled("  sending…", t.muted.add_modifier(Modifier::ITALIC)),
+    };
+    ChatLine {
+        who: "You".into(),
+        key: String::new(),
+        head: vec![
+            Span::styled("You", t.accent.add_modifier(Modifier::BOLD)),
+            state,
+        ],
+        at: None,
+        text: q.body.clone(),
+        style: t.muted,
+        ..Default::default()
+    }
+}
+
+/// Messages on the grid for a chat pane `inner` (log + rule + input):
+/// initials avatar and the head once per run of one author's messages
+/// (within 10 minutes), text at the measure. Also returns the rows of the
+/// selected message (start, end), to scroll it into view.
+pub(super) fn chat_lines(
+    app: &App,
+    inner: Rect,
+    msgs: &[ChatLine],
+) -> (Vec<Line<'static>>, Option<(usize, usize)>) {
+    let mut sel = None;
+    let width = inner
         .width
         .saturating_sub(post::content_x(0))
         .clamp(2, post::MEASURE) as usize;
-    let now = chrono::Utc::now().naive_utc();
-    let me = me.clone();
-    let room_msgs = msgs.clone();
-    let queued = queued.clone();
-    let mut rows: Vec<Line> = Vec::new();
+    let mut rows: Vec<Line<'static>> = Vec::new();
     let mut last: Option<(String, chrono::NaiveDateTime)> = None;
-    let mut push = |app: &App,
-                    who: &str,
-                    key: &str,
-                    head: Vec<Span<'static>>,
-                    at: Option<chrono::NaiveDateTime>,
-                    text: &str,
-                    style: Style| {
-        let same = match (&last, at) {
-            (Some((k, t0)), Some(t1)) => k == key && (t1 - *t0).num_minutes() < 10,
+    for m in msgs {
+        let same = match (&last, m.at) {
+            (Some((k, t0)), Some(t1)) => *k == m.key && (t1 - *t0).num_minutes() < 10,
             _ => false,
         };
-        let (_, cells) = app.person_cells(who, None);
+        let (_, cells) = app.person_cells(&m.who, None);
         let mut body: Vec<String> = Vec::new();
-        for para in text.lines() {
+        for para in m.text.lines() {
             let chars: Vec<char> = para.chars().collect();
             for (s, e) in super::editor::wrap(&chars, width) {
                 body.push(chars[s..e].iter().collect());
@@ -1784,9 +2175,12 @@ fn draw_chat_room(f: &mut Frame, app: &mut App, body: Rect) {
             if !rows.is_empty() {
                 rows.push(Line::default());
             }
-            content.push(head);
+            content.push(m.head.clone());
         }
-        content.extend(body.into_iter().map(|b| vec![Span::styled(b, style)]));
+        content.extend(m.pre.iter().map(|l| l.spans.clone()));
+        content.extend(body.into_iter().map(|b| vec![Span::styled(b, m.style)]));
+        content.extend(m.post.iter().map(|l| l.spans.clone()));
+        let start = rows.len();
         for (n, c) in content.into_iter().enumerate() {
             let av = if same {
                 pad()
@@ -1795,54 +2189,52 @@ fn draw_chat_room(f: &mut Frame, app: &mut App, body: Rect) {
             } else {
                 pad()
             };
-            let mut spans = vec![Span::raw("  "), av, Span::raw("  ")];
+            let bar = if m.selected {
+                Span::styled("▌ ", app.theme.accent)
+            } else {
+                Span::raw("  ")
+            };
+            let mut spans = vec![bar, av, Span::raw("  ")];
             spans.extend(c);
-            rows.push(Line::from(spans));
+            let line = Line::from(spans);
+            rows.push(if m.selected {
+                line.style(app.theme.raised)
+            } else {
+                line
+            });
         }
-        last = at.map(|t1| (key.to_owned(), t1));
-    };
-    for m in &room_msgs {
-        let mine = !me.is_empty() && m.author_hash == me;
-        let name = if mine { t.accent } else { t.base };
-        let at = chrono::NaiveDateTime::parse_from_str(&m.created, "%Y-%m-%d %H:%M:%S").ok();
-        let head = vec![
-            Span::styled(m.author_name.clone(), name.add_modifier(Modifier::BOLD)),
-            Span::styled(" · ", t.rule),
-            Span::styled(post::when(&m.created, now), t.muted),
-        ];
-        push(
-            app,
-            &m.author_name,
-            &m.author_hash,
-            head,
-            at,
-            &plain_text(&m.body),
-            t.base,
-        );
+        if m.selected {
+            sel = Some((start, rows.len()));
+        }
+        last = m.at.map(|t1| (m.key.clone(), t1));
     }
-    for q in &queued {
-        let state = match q.state {
-            OutboxState::Failed => {
-                Span::styled(format!("  FAILED: {} (o)", q.last_error), t.danger)
-            }
-            _ => Span::styled("  sending…", t.muted.add_modifier(Modifier::ITALIC)),
-        };
-        let head = vec![
-            Span::styled("You", t.accent.add_modifier(Modifier::BOLD)),
-            state,
-        ];
-        push(app, "You", "", head, None, &q.body, t.muted);
-    }
+    (rows, sel)
+}
+
+/// A chat pane in `inner`: the log bottom-aligned (scrolled up `scroll`
+/// rows), a rule, and the input with the cursor.
+pub(super) fn draw_chat_pane(
+    f: &mut Frame,
+    t: &Theme,
+    inner: Rect,
+    mut rows: Vec<Line<'static>>,
+    scroll: usize,
+    empty: &str,
+    input: &mut super::editor::Editor,
+) {
+    let [log, sep, input_area] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(1),
+        Constraint::Length(3),
+    ])
+    .areas(inner);
     if rows.is_empty() {
-        rows.push(Line::from(Span::styled(
-            "  No messages yet. Type below.",
-            t.muted,
-        )));
+        rows.push(Line::from(Span::styled(empty.to_owned(), t.muted)));
     }
     let h = log.height as usize;
     let end = rows
         .len()
-        .saturating_sub((*scroll).min(rows.len().saturating_sub(h)));
+        .saturating_sub(scroll.min(rows.len().saturating_sub(h)));
     let start = end.saturating_sub(h);
     f.render_widget(Paragraph::new(rows[start..end].to_vec()).style(t.base), log);
     f.render_widget(
@@ -1852,29 +2244,27 @@ fn draw_chat_room(f: &mut Frame, app: &mut App, body: Rect) {
         ]),
         sep,
     );
-    if let Mode::ChatRoom { input, .. } = &mut app.mode {
-        let (lines, cur) = input.view(
-            input_area.width.saturating_sub(4).max(2) as usize,
-            input_area.height as usize,
-        );
-        let text: Vec<Line> = lines
-            .into_iter()
-            .enumerate()
-            .map(|(n, l)| {
-                Line::from(vec![
-                    Span::styled(if n == 0 { "› " } else { "  " }, t.accent),
-                    Span::raw(l),
-                ])
-            })
-            .collect();
-        let at = Rect {
-            x: input_area.x + post::GUTTER,
-            width: input_area.width.saturating_sub(post::GUTTER),
-            ..input_area
-        };
-        f.render_widget(Paragraph::new(text).style(t.base), at);
-        f.set_cursor_position((at.x + 2 + cur.1 as u16, at.y + cur.0 as u16));
-    }
+    let (lines, cur) = input.view(
+        input_area.width.saturating_sub(4).max(2) as usize,
+        input_area.height as usize,
+    );
+    let text: Vec<Line> = lines
+        .into_iter()
+        .enumerate()
+        .map(|(n, l)| {
+            Line::from(vec![
+                Span::styled(if n == 0 { "› " } else { "  " }, t.accent),
+                Span::raw(l),
+            ])
+        })
+        .collect();
+    let at = Rect {
+        x: input_area.x + post::GUTTER,
+        width: input_area.width.saturating_sub(post::GUTTER),
+        ..input_area
+    };
+    f.render_widget(Paragraph::new(text).style(t.base), at);
+    f.set_cursor_position((at.x + 2 + cur.1 as u16, at.y + cur.0 as u16));
 }
 
 /// The connection list, pending requests first. State is text: "PENDING",
@@ -2016,6 +2406,8 @@ fn outbox_what(r: &solidified_store::OutboxRow) -> String {
         OutboxKind::Approve => "approve connection request".into(),
         OutboxKind::Chat => format!("chat: {}", plain_text(&r.body)),
         OutboxKind::WidgetSlot => format!("widget layout: {}", r.target),
+        OutboxKind::DraftSave => "save a draft on the hub".into(),
+        OutboxKind::DraftDelete => "delete a draft on the hub".into(),
         OutboxKind::EventCreate | OutboxKind::EventEdit => {
             let ev: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
             format!("event: {}", ev["title"].as_str().unwrap_or(""))
@@ -2067,9 +2459,23 @@ fn outbox_what(r: &solidified_store::OutboxRow) -> String {
             format!("photo {field}: {}", r.body)
         }
         OutboxKind::PhotoDelete => "delete a photo".into(),
+        OutboxKind::BookmarkAdd => {
+            let b: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+            format!("bookmark {}", b["url"].as_str().unwrap_or(""))
+        }
+        OutboxKind::BookmarkEdit if r.target.starts_with("folder/") => {
+            "rename a bookmark folder".into()
+        }
+        OutboxKind::BookmarkEdit => "change a bookmark".into(),
+        OutboxKind::BookmarkDelete if r.target.starts_with("folder/") => {
+            "delete a bookmark folder".into()
+        }
+        OutboxKind::BookmarkDelete => "delete a bookmark".into(),
         OutboxKind::SavedSearchAdd => format!("save the search \u{201c}{}\u{201d}", r.target),
         OutboxKind::SavedSearchDelete => "remove a saved search".into(),
         OutboxKind::NpAudience => format!("show now playing to: {}", r.body),
+        OutboxKind::Setting => format!("setting {}: {}", r.target, r.body),
+        OutboxKind::MxSend => format!("Matrix message: {}", r.body),
     }
 }
 
@@ -2196,7 +2602,10 @@ fn draw_overlay(f: &mut Frame, app: &mut App, main: Rect) {
         Mode::Wiki(_) => super::wiki::draw(f, app, main),
         Mode::Directory(_) => super::directory::draw(f, app, main),
         Mode::Photos(_) => super::photos::draw(f, app, main),
+        Mode::Bookmarks(_) => super::bookmarks::draw(f, app, main),
         Mode::Jellyfin(_) => super::jellyfin::draw(f, app, main),
+        Mode::Sheet(_) => super::sheet::draw(f, app, main),
+        Mode::Matrix(_) => super::matrix::draw(f, app, main),
         Mode::Connections { .. } => draw_connections(f, app, main),
         Mode::Chat { .. } => draw_chat_rooms(f, app, main),
         Mode::ChatRoom { .. } => draw_chat_room(f, app, main),
@@ -2284,6 +2693,15 @@ fn draw_popup(f: &mut Frame, app: &mut App, body: Rect) {
     }
     if matches!(app.popup, Some(Popup::Recipients(_))) {
         return super::recipients::draw(f, app, body);
+    }
+    if matches!(app.popup, Some(Popup::Audience(_))) {
+        return super::postopts::draw(f, app, body);
+    }
+    if matches!(app.popup, Some(Popup::Leader(_))) {
+        return super::keymap::draw(f, app, body);
+    }
+    if matches!(app.popup, Some(Popup::Help { .. })) {
+        return super::keymap::draw_help(f, app, body);
     }
     let t = app.theme.clone();
     let (title, items, w, h): (String, Vec<ListItem>, u16, u16) = match &app.popup {
@@ -2383,7 +2801,15 @@ fn draw_popup(f: &mut Frame, app: &mut App, body: Rect) {
                 80,
             )
         }
-        Some(Popup::Settings(_) | Popup::Palette(_) | Popup::Recipients(_)) | None => return,
+        Some(
+            Popup::Settings(_)
+            | Popup::Palette(_)
+            | Popup::Recipients(_)
+            | Popup::Audience(_)
+            | Popup::Leader(_)
+            | Popup::Help { .. },
+        )
+        | None => return,
     };
     let area = if h == 0 {
         // A menu: just tall and wide enough for its entries, centred.
@@ -2426,7 +2852,15 @@ fn draw_popup(f: &mut Frame, app: &mut App, body: Rect) {
             ..
         })
         | Some(Popup::Layout { list: st, .. }) => f.render_stateful_widget(list, area, st),
-        Some(Popup::Settings(_) | Popup::Palette(_) | Popup::Recipients(_)) | None => {}
+        Some(
+            Popup::Settings(_)
+            | Popup::Palette(_)
+            | Popup::Recipients(_)
+            | Popup::Audience(_)
+            | Popup::Leader(_)
+            | Popup::Help { .. },
+        )
+        | None => {}
     }
 }
 
@@ -2440,11 +2874,13 @@ mod tests {
         let c = at(200, false, false);
         assert_eq!(
             (c.nav.unwrap().width, c.main.width, c.side.unwrap().width),
-            (NAV_W, 200 - NAV_W - SIDE_W, SIDE_W)
+            (NAV_W, 200 - NAV_W - SIDE_W - 2, SIDE_W)
         );
+        // A blank column on each side of the main column.
+        assert_eq!(c.main.x, NAV_W + 1);
         let c = at(120, false, false);
         assert!(c.nav.is_some() && c.side.is_none());
-        assert_eq!(c.main.width, 120 - NAV_W);
+        assert_eq!(c.main.width, 120 - NAV_W - 1);
         // Hidden widgets open as a drawer over the content's right edge.
         let side = at(120, false, true).side.unwrap();
         assert_eq!((side.x, side.width), (120 - SIDE_W, SIDE_W));

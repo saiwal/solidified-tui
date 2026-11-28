@@ -6,7 +6,6 @@
 use anyhow::Result;
 use chrono::{Datelike, Local, NaiveDate};
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
@@ -253,26 +252,21 @@ impl App {
     }
 
     /// Keys of the calendar page.
-    pub(super) fn calendar_key(&mut self, key: KeyEvent) -> Result<bool> {
+    pub(super) fn calendar_act(&mut self, a: &str) -> Result<bool> {
         let Mode::Calendar(cal) = &mut self.mode else {
-            return Ok(true);
+            return Ok(false);
         };
         let mut cal = *cal;
         let evs = events(self, &cal);
         let sel = evs.get(cal.sel.min(evs.len().saturating_sub(1))).cloned();
-        match key.code {
-            KeyCode::Char('q') => return Ok(false),
-            KeyCode::Esc => {
+        match a {
+            "back" => {
                 self.mode = Mode::Feed;
                 return Ok(true);
             }
-            KeyCode::Char('j') | KeyCode::Down => {
-                cal.sel = (cal.sel + 1).min(evs.len().saturating_sub(1))
-            }
-            KeyCode::Char('k') | KeyCode::Up => cal.sel = cal.sel.saturating_sub(1),
-            KeyCode::Char('h') | KeyCode::Char('[') | KeyCode::Left => cal.shift(-1),
-            KeyCode::Char('l') | KeyCode::Char(']') | KeyCode::Right => cal.shift(1),
-            KeyCode::Char('t') => {
+            "cal.prev" => cal.shift(-1),
+            "cal.next" => cal.shift(1),
+            "cal.today" => {
                 cal = Cal::today();
                 let today = Local::now().date_naive();
                 cal.sel = events(self, &cal)
@@ -280,12 +274,12 @@ impl App {
                     .position(|e| e.start().is_some_and(|s| s.date() >= today))
                     .unwrap_or(0);
             }
-            KeyCode::Enter => {
+            "open" => {
                 if let Some(e) = &sel {
                     self.popup = Some(event_menu(self, e));
                 }
             }
-            KeyCode::Char('n') => {
+            "item.new" => {
                 let today = Local::now().date_naive();
                 let day = sel
                     .as_ref()
@@ -296,22 +290,22 @@ impl App {
                         .or(Some(cal.first())));
                 self.open_event_form(None, day);
             }
-            KeyCode::Char('e') => match &sel {
+            "item.edit" => match &sel {
                 Some(e) if e.id() > 0 && e.ev["editable"] != false => {
                     self.open_event_form(Some(&e.ev), None)
                 }
                 Some(_) => self.notice = Some("Not yours to edit (or not sent yet).".into()),
                 None => {}
             },
-            KeyCode::Char('d') => {
+            "item.delete" => {
                 if let Some(e) = sel.filter(|e| e.id() > 0) {
                     let title = e.ev["title"].as_str().unwrap_or("").to_owned();
                     self.popup = Some(delete_confirm(e.id(), &title));
                 }
             }
-            KeyCode::Char('T') => self.open_task_form(),
-            KeyCode::Char('s') => self.sync_now(),
-            _ => {}
+            "cal.task" => self.open_task_form(),
+            _ if super::sel_act(&mut cal.sel, evs.len().saturating_sub(1), a) => {}
+            _ => return Ok(false),
         }
         if let Mode::Calendar(c) = &mut self.mode {
             *c = cal;

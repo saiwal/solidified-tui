@@ -4,7 +4,7 @@
 
 use unicode_width::UnicodeWidthChar;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Editor {
     lines: Vec<Vec<char>>,
     /// Cursor: line index and char column (0..=len).
@@ -18,19 +18,29 @@ pub struct Editor {
     single_line: bool,
 }
 
+/// Empty, with the one line every editor has (a derived default had none).
+impl Default for Editor {
+    fn default() -> Self {
+        Self {
+            lines: vec![Vec::new()],
+            row: 0,
+            col: 0,
+            want_col: None,
+            scroll: 0,
+            single_line: false,
+        }
+    }
+}
+
 impl Editor {
     pub fn new(text: &str) -> Self {
-        let mut e = Self {
-            lines: vec![Vec::new()],
-            ..Default::default()
-        };
+        let mut e = Self::default();
         e.insert_str(text);
         e
     }
 
     pub fn single_line(text: &str) -> Self {
         let mut e = Self {
-            lines: vec![Vec::new()],
             single_line: true,
             ..Default::default()
         };
