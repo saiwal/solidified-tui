@@ -11,6 +11,7 @@ use ratatui::widgets::ListState;
 use serde_json::Value;
 use solidified_store::{Action, ItemRow, Verb};
 
+use super::settings::{Field, FieldKind};
 use super::widgets::{self, EDIT_SLOTS};
 
 use super::{App, Daemon, Focus, TITLE_DRAFT, edit_key, editor, ipc, open_url, thread_entries};
@@ -53,6 +54,8 @@ impl WinMode {
     }
 }
 
+// A handful of windows at most: the composer's editors inline are fine.
+#[allow(clippy::large_enum_variant)]
 pub enum WinKind {
     /// A post and its comments, nested by reply.
     Thread {
@@ -74,9 +77,15 @@ pub enum WinKind {
         preview: bool,
         /// Edits since the draft was last saved (autosave, `AUTOSAVE_EVERY`).
         unsaved: u32,
-        /// A new post's audience and ⋯ options (`tui/postopts.rs`); null
-        /// for any other composer.
+        /// The composer's audience and options (`tui/postopts.rs`); null
+        /// for composers without any.
         opts: Value,
+        /// The options' fields show under the title (Ctrl+O hides them).
+        fields_open: bool,
+        /// The focused field (index into `postopts::visible`), being typed
+        /// into `field_ed`; `None`: the title or body has focus.
+        field: Option<usize>,
+        field_ed: editor::Editor,
     },
 }
 
@@ -427,6 +436,9 @@ impl App {
                 preview: false,
                 unsaved: 0,
                 opts,
+                fields_open: kind.has_options(),
+                field: None,
+                field_ed: editor::Editor::single_line(""),
             },
             self.composer_mode,
         );
@@ -615,8 +627,88 @@ impl App {
         });
     }
 
+    /// The fields composer `i` shows, and its kind.
+    fn compose_fields(&self, i: usize) -> (super::postopts::Kind, Vec<&'static Field>) {
+        let WinKind::Compose { target, .. } = &self.windows[i].kind else {
+            return (super::postopts::Kind::Plain, Vec::new());
+        };
+        let kind = super::postopts::Kind::of(target);
+        (kind, super::postopts::visible(self, kind))
+    }
+
+    /// Stores the focused field's typed text into composer `i`'s options.
+    /// False (with a toast) when it isn't valid; it keeps focus then.
+    fn commit_field(&mut self, i: usize) -> Result<bool> {
+        let (kind, fields) = self.compose_fields(i);
+        let WinKind::Compose {
+            opts,
+            field: Some(f),
+            field_ed,
+            ..
+        } = &mut self.windows[i].kind
+        else {
+            return Ok(true);
+        };
+        let Some(fl) = fields.get(*f) else {
+            return Ok(true);
+        };
+        if matches!(
+            fl.kind,
+            FieldKind::Bool | FieldKind::Choice(_) | FieldKind::Audience
+        ) {
+            return Ok(true);
+        }
+        if field_ed.text() == super::postopts::field_text(kind, opts, fl) {
+            return Ok(true);
+        }
+        match super::postopts::set_field(kind, &fields, opts, fl, &field_ed.text()) {
+            Ok(o) => {
+                *opts = o;
+                self.save_compose_draft(i)?;
+                Ok(true)
+            }
+            Err(e) => {
+                self.notice = Some(e);
+                Ok(false)
+            }
+        }
+    }
+
+    /// Moves composer `i`'s focus to field `to` (`None`: the body), storing
+    /// the field left first.
+    fn focus_field(&mut self, i: usize, to: Option<usize>) -> Result<()> {
+        if !self.commit_field(i)? {
+            return Ok(());
+        }
+        let (kind, fields) = self.compose_fields(i);
+        if let WinKind::Compose {
+            opts,
+            field,
+            field_ed,
+            title_focus,
+            ..
+        } = &mut self.windows[i].kind
+        {
+            *field = to.filter(|&f| f < fields.len());
+            *title_focus = false;
+            if let Some(f) = *field {
+                let text = super::postopts::field_text(kind, opts, fields[f]);
+                *field_ed = if fields[f].kind == FieldKind::Multi {
+                    editor::Editor::new(&text)
+                } else {
+                    editor::Editor::single_line(&text)
+                };
+                field_ed.doc_end();
+            }
+        }
+        Ok(())
+    }
+
     /// Typed text for composer window `i` (autosaves every few keys).
     pub(super) fn compose_type(&mut self, i: usize, key: KeyEvent) -> Result<()> {
+        if let WinKind::Compose { field: Some(f), .. } = self.windows[i].kind {
+            return self.field_type(i, f, key);
+        }
         let WinKind::Compose {
             title,
             body,
@@ -627,9 +719,13 @@ impl App {
         else {
             return Ok(());
         };
-        if *title_focus && key.code == KeyCode::Enter {
-            *title_focus = false;
-            return Ok(());
+        if *title_focus && matches!(key.code, KeyCode::Enter | KeyCode::Down) {
+            // On to the fields when they show, else the body.
+            let to = self.fields_after_title(i);
+            if let WinKind::Compose { title_focus, .. } = &mut self.windows[i].kind {
+                *title_focus = false;
+            }
+            return self.focus_field(i, to);
         }
         edit_key(if *title_focus { title } else { body }, key);
         *unsaved += 1;
@@ -639,12 +735,153 @@ impl App {
         Ok(())
     }
 
+    /// The first field, when composer `i` shows its fields.
+    fn fields_after_title(&self, i: usize) -> Option<usize> {
+        let open = matches!(
+            self.windows[i].kind,
+            WinKind::Compose {
+                fields_open: true,
+                ..
+            }
+        );
+        (open && !self.compose_fields(i).1.is_empty()).then_some(0)
+    }
+
+    /// A key in a focused field: ↑/↓ and Enter move between fields (Enter
+    /// flips a yes/no or pick-one field), anything else edits it.
+    fn field_type(&mut self, i: usize, f: usize, key: KeyEvent) -> Result<()> {
+        let (kind, fields) = self.compose_fields(i);
+        let Some(fl) = fields.get(f).copied() else {
+            return self.focus_field(i, None);
+        };
+        let pick = matches!(fl.kind, FieldKind::Bool | FieldKind::Choice(_));
+        // A multi-line field keeps ↑/↓ inside its text and Enter for new
+        // lines; Tab (or ↑/↓ past its first/last line) moves on.
+        let inside = match &self.windows[i].kind {
+            WinKind::Compose { field_ed, .. } if fl.kind == FieldKind::Multi => match key.code {
+                KeyCode::Up => !field_ed.at_top(),
+                KeyCode::Down => !field_ed.at_bottom(),
+                KeyCode::Enter => true,
+                _ => false,
+            },
+            _ => false,
+        };
+        if inside {
+            if let WinKind::Compose { field_ed, .. } = &mut self.windows[i].kind {
+                edit_key(field_ed, key);
+            }
+            return Ok(());
+        }
+        match key.code {
+            KeyCode::Up if f == 0 => {
+                if !self.commit_field(i)? {
+                    return Ok(());
+                }
+                if let WinKind::Compose {
+                    target,
+                    field,
+                    title_focus,
+                    ..
+                } = &mut self.windows[i].kind
+                {
+                    *field = None;
+                    *title_focus = titled(target);
+                }
+            }
+            KeyCode::Up => self.focus_field(i, Some(f - 1))?,
+            KeyCode::Down => self.focus_field(i, Some(f + 1))?,
+            KeyCode::Enter | KeyCode::Char(' ') if fl.kind == FieldKind::Audience => {
+                let (slot, o) = match &self.windows[i].kind {
+                    WinKind::Compose { target, opts, .. } => (slot_of(target), opts.clone()),
+                    _ => return Ok(()),
+                };
+                self.open_audience(&slot, &o);
+            }
+            _ if fl.kind == FieldKind::Audience => {}
+            KeyCode::Enter | KeyCode::Char(' ') if pick => {
+                if let WinKind::Compose { opts, .. } = &mut self.windows[i].kind {
+                    *opts = super::postopts::cycle_field(kind, &fields, opts, fl);
+                }
+                self.save_compose_draft(i)?;
+            }
+            KeyCode::Enter => self.focus_field(i, Some(f + 1))?,
+            _ if pick => {}
+            _ => {
+                if let WinKind::Compose { field_ed, .. } = &mut self.windows[i].kind {
+                    edit_key(field_ed, key);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn compose_act(&mut self, i: usize, a: &str) -> Result<bool> {
+        // Sending, leaving or moving on stores the field being typed first.
+        if matches!(
+            a,
+            "compose.send" | "back" | "compose.title" | "compose.options" | "compose.audience"
+        ) && !self.commit_field(i)?
+            && a != "back"
+        {
+            return Ok(true);
+        }
+        if a == "compose.title" {
+            // Tab: title → fields → body → title.
+            let (_, fields) = self.compose_fields(i);
+            let (titled_, open, title_focus, field) = match &self.windows[i].kind {
+                WinKind::Compose {
+                    target,
+                    fields_open,
+                    title_focus,
+                    field,
+                    ..
+                } => (titled(target), *fields_open, *title_focus, *field),
+                _ => return Ok(false),
+            };
+            let n = if open { fields.len() } else { 0 };
+            let next = if title_focus {
+                if n > 0 { Some(Some(0)) } else { Some(None) }
+            } else {
+                match field {
+                    Some(f) if f + 1 < n => Some(Some(f + 1)),
+                    Some(_) => Some(None),
+                    None if titled_ => None, // body → title
+                    None if n > 0 => Some(Some(0)),
+                    None => return Ok(true),
+                }
+            };
+            match next {
+                Some(to) => self.focus_field(i, to)?,
+                None => {
+                    if let WinKind::Compose {
+                        title_focus, field, ..
+                    } = &mut self.windows[i].kind
+                    {
+                        *field = None;
+                        *title_focus = true;
+                    }
+                }
+            }
+            return Ok(true);
+        }
+        if a == "compose.options" {
+            if let WinKind::Compose {
+                target,
+                fields_open,
+                field,
+                ..
+            } = &mut self.windows[i].kind
+                && super::postopts::Kind::of(target).has_options()
+            {
+                *fields_open = !*fields_open;
+                *field = None;
+            }
+            return Ok(true);
+        }
         let WinKind::Compose {
             target,
             title,
             body,
-            title_focus,
             preview,
             opts,
             ..
@@ -784,12 +1021,6 @@ impl App {
                 let (slot, o) = (slot_of(target), opts.clone());
                 self.open_audience(&slot, &o);
             }
-            "compose.options" if super::postopts::Kind::of(target).has_options() => {
-                let kind = super::postopts::Kind::of(target);
-                let (slot, o) = (slot_of(target), opts.clone());
-                self.open_compose_options(&slot, kind, &o);
-            }
-            "compose.title" if titled(target) => *title_focus = !*title_focus,
             _ => return Ok(false),
         }
         Ok(true)

@@ -28,7 +28,7 @@ use ratatui::widgets::{Clear, Paragraph};
 use serde_json::{Map, Value, json};
 
 use super::collection::Coll;
-use super::settings::{Field, FieldKind, Form, Target};
+use super::settings::{Field, FieldKind};
 use super::windows::{Popup, WinKind};
 use super::{App, edit_key, editor};
 
@@ -49,70 +49,52 @@ const fn f(key: &'static str, label: &'static str, kind: FieldKind) -> Field {
     Field { key, label, kind }
 }
 
-const SUMMARY: Field = f("summary", "Summary", FieldKind::Text);
-const SLUG: Field = f(
-    "slug",
-    "Address (slug; empty: from the title)",
-    FieldKind::Text,
-);
-const CATEGORY: Field = f("category", "Categories (comma-separated)", FieldKind::Text);
-const EXPIRY: Field = f("expiry", "Expires (YYYY-MM-DD HH:MM)", FieldKind::Text);
-const PUBLISH: Field = f(
-    "publishAt",
-    "Publish at (YYYY-MM-DD HH:MM)",
-    FieldKind::Text,
-);
-const NOCOMMENT: Field = f("noComment", "Disable comments", FieldKind::Bool);
+const AUDIENCE: Field = f("aclMode", "Audience", FieldKind::Audience);
+const SUMMARY: Field = f("summary", "Summary", FieldKind::Multi);
+const SLUG: Field = f("slug", "Slug", FieldKind::Text);
+const CATEGORY: Field = f("category", "Categories", FieldKind::Text);
+const EXPIRY: Field = f("expiry", "Expires", FieldKind::Text);
+const PUBLISH: Field = f("publishAt", "Publish at", FieldKind::Text);
+const NOCOMMENT: Field = f("noComment", "No comments", FieldKind::Bool);
 
 static POST: &[Field] = &[
+    AUDIENCE,
     SUMMARY,
     CATEGORY,
     f("location", "Location", FieldKind::Text),
     EXPIRY,
     PUBLISH,
     NOCOMMENT,
-    f("localOnly", "Local only (not delivered)", FieldKind::Bool),
-    f(
-        "pollAnswers",
-        "Poll answers (one per line, 2–10)",
-        FieldKind::Multi,
-    ),
+    f("localOnly", "Local only", FieldKind::Bool),
+    // One line, answers split by ";" (the form keeps them one per line).
+    f("pollAnswers", "Poll answers", FieldKind::Text),
     f("pollFor", "Poll open for", FieldKind::Number),
     f("pollUnit", "Poll unit", FieldKind::Choice(UNITS)),
-    f("pollMultiple", "Several answers allowed", FieldKind::Bool),
+    f("pollMultiple", "Several answers", FieldKind::Bool),
 ];
 static ARTICLE_NEW: &[Field] = &[
+    AUDIENCE,
     SUMMARY,
     SLUG,
     CATEGORY,
     f("series", "Series", FieldKind::Text),
-    f("seriesOrder", "Part # in the series", FieldKind::Number),
+    f("seriesOrder", "Part #", FieldKind::Number),
     EXPIRY,
     PUBLISH,
     NOCOMMENT,
 ];
 static CARD_NEW: &[Field] = &[
+    AUDIENCE,
     SUMMARY,
     SLUG,
     CATEGORY,
     f("deck", "Deck", FieldKind::Text),
-    f("deckOrder", "Position in the deck", FieldKind::Number),
+    f("deckOrder", "Position", FieldKind::Number),
 ];
-static WEBPAGE_NEW: &[Field] = &[
-    SUMMARY,
-    f(
-        "slug",
-        "Page address (empty: from the title)",
-        FieldKind::Text,
-    ),
-];
+static WEBPAGE_NEW: &[Field] = &[AUDIENCE, SUMMARY, f("slug", "Address", FieldKind::Text)];
 static ITEM_EDIT: &[Field] = &[SUMMARY, CATEGORY];
 static WEBPAGE_EDIT: &[Field] = &[SUMMARY];
-static NOTE: &[Field] = &[f(
-    "category",
-    "Notebooks (comma-separated)",
-    FieldKind::Text,
-)];
+static NOTE: &[Field] = &[f("category", "Notebooks", FieldKind::Text)];
 static WIKI: &[Field] = &[f("commitMsg", "Commit message", FieldKind::Text)];
 
 /// Which composer a slot belongs to.
@@ -550,6 +532,113 @@ pub fn line(app: &App, kind: Kind, opts: &Value) -> Option<(String, String)> {
 
 const DATES: [&str; 2] = ["expiry", "publishAt"];
 
+/// The fields a composer of `kind` shows inline (features applied).
+pub fn visible(app: &App, kind: Kind) -> Vec<&'static Field> {
+    let hide = if matches!(kind, Kind::Post | Kind::Coll { .. }) {
+        hidden(app)
+    } else {
+        Vec::new()
+    };
+    kind.fields(&hide)
+}
+
+/// What an empty field shows (muted).
+pub fn placeholder(key: &str) -> &'static str {
+    match key {
+        "expiry" | "publishAt" => "YYYY-MM-DD HH:MM",
+        "category" => "a, b",
+        "slug" => "from the title",
+        "pollAnswers" => "yes; no; maybe",
+        "pollFor" => "1",
+        _ => "",
+    }
+}
+
+/// A field's value as one line of text (poll answers joined by "; ").
+pub fn field_text(kind: Kind, opts: &Value, fl: &Field) -> String {
+    let c = to_form(kind, opts);
+    let v = &c[fl.key];
+    match fl.kind {
+        FieldKind::Bool => if v == true { "yes" } else { "no" }.into(),
+        FieldKind::Number => v.as_u64().map(|n| n.to_string()).unwrap_or_default(),
+        FieldKind::Choice(o) => {
+            let cur = v.as_str().unwrap_or(o[0].0);
+            o.iter()
+                .find(|x| x.0 == cur)
+                .map_or(cur, |x| x.1)
+                .to_owned()
+        }
+        _ if fl.key == "pollAnswers" => v
+            .as_str()
+            .unwrap_or("")
+            .lines()
+            .collect::<Vec<_>>()
+            .join("; "),
+        _ => v.as_str().unwrap_or("").to_owned(),
+    }
+}
+
+/// Sets a typed field from its line of text, or says what's wrong.
+pub fn set_field(
+    kind: Kind,
+    fields: &[&Field],
+    opts: &Value,
+    fl: &Field,
+    text: &str,
+) -> Result<Value, String> {
+    let mut c = to_form(kind, opts);
+    let t = text.trim();
+    c[fl.key] = match fl.kind {
+        FieldKind::Number if t.is_empty() => Value::Null,
+        FieldKind::Number => t
+            .parse::<u64>()
+            .map(Value::from)
+            .map_err(|_| format!("{}: a number, please.", fl.label))?,
+        _ if fl.key == "pollAnswers" => t
+            .split(';')
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .into(),
+        _ => t.into(),
+    };
+    from_form(kind, &keys_of(fields), opts, &c)
+}
+
+/// A yes/no or pick-one field flipped to its next value.
+pub fn cycle_field(kind: Kind, fields: &[&Field], opts: &Value, fl: &Field) -> Value {
+    let mut c = to_form(kind, opts);
+    c[fl.key] = match fl.kind {
+        FieldKind::Bool => (c[fl.key] != true).into(),
+        FieldKind::Choice(o) => {
+            let cur = c[fl.key].as_str().unwrap_or(o[0].0);
+            let i = o.iter().position(|x| x.0 == cur).map_or(0, |i| i + 1);
+            o[i % o.len()].0.into()
+        }
+        _ => return opts.clone(),
+    };
+    from_form(kind, &keys_of(fields), opts, &c).unwrap_or_else(|_| opts.clone())
+}
+
+/// `hide` for `from_form`: every field of the kind not in `fields`.
+fn keys_of(fields: &[&Field]) -> Vec<&'static str> {
+    let shown: Vec<&str> = fields.iter().map(|f| f.key).collect();
+    [
+        POST,
+        ARTICLE_NEW,
+        CARD_NEW,
+        WEBPAGE_NEW,
+        ITEM_EDIT,
+        NOTE,
+        WIKI,
+    ]
+    .iter()
+    .flat_map(|l| l.iter())
+    .map(|f| f.key)
+    .filter(|k| !shown.contains(k))
+    .collect()
+}
+
 /// The options as the ⋯ form's flat config.
 fn to_form(kind: Kind, opts: &Value) -> Value {
     let mut c = json!({});
@@ -594,7 +683,7 @@ pub fn from_form(kind: Kind, hide: &[&str], opts: &Value, c: &Value) -> Result<V
     let m = o.as_object_mut().expect("an object");
     for fl in kind.fields(hide) {
         let k = fl.key;
-        if k.starts_with("poll") {
+        if k.starts_with("poll") || fl.kind == FieldKind::Audience {
             continue;
         }
         match fl.kind {
@@ -733,23 +822,6 @@ impl App {
         if let Some(a) = self.acct().cloned() {
             self.want_docs(&a);
         }
-    }
-
-    /// Ctrl+O in a composer: its ⋯ options as a form.
-    pub(super) fn open_compose_options(&mut self, slot: &str, kind: Kind, opts: &Value) {
-        let hide = if matches!(kind, Kind::Post | Kind::Coll { .. }) {
-            hidden(self)
-        } else {
-            Vec::new()
-        };
-        self.popup = Some(Popup::Settings(Box::new(Form::new(
-            Target::ComposeOpts {
-                slot: slot.to_owned(),
-                kind,
-                hide,
-            },
-            to_form(kind, opts),
-        ))));
     }
 
     /// The options of the composer for `slot`.

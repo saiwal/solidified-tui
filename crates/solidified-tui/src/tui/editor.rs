@@ -56,6 +56,16 @@ impl Editor {
             .join("\n")
     }
 
+    /// The cursor is on the first / last line (multi-line fields hand ↑/↓
+    /// on to the next field there).
+    pub fn at_top(&self) -> bool {
+        self.row == 0
+    }
+
+    pub fn at_bottom(&self) -> bool {
+        self.row + 1 == self.lines.len()
+    }
+
     pub fn is_blank(&self) -> bool {
         self.lines
             .iter()

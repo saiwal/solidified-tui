@@ -1860,11 +1860,57 @@ fn load_image(
 fn draw_compose(f: &mut Frame, app: &mut App, area: Rect, wi: usize, focused: bool) {
     let t = app.theme.clone();
     let colors = app.color != solidified_render::ColorMode::None;
-    let WinKind::Compose { target, opts, .. } = &app.windows[wi].kind else {
+    let WinKind::Compose {
+        target,
+        opts,
+        fields_open,
+        field,
+        ..
+    } = &app.windows[wi].kind
+    else {
         return;
     };
-    // A new post's audience and options, above its title (`postopts`).
-    let opts_line = super::postopts::line(app, super::postopts::Kind::of(target), opts);
+    // The audience above the title; the options' fields under it, or (hidden
+    // with Ctrl+O) what's set, beside the audience (`postopts`).
+    let kind = super::postopts::Kind::of(target);
+    let fields = if *fields_open {
+        super::postopts::visible(app, kind)
+    } else {
+        Vec::new()
+    };
+    let line = super::postopts::line(app, kind, opts);
+    // (label, value, focused, placeholder, typed in the field's editor)
+    type Row = (&'static str, String, bool, &'static str, bool);
+    let field_rows: Vec<Row> = fields
+        .iter()
+        .enumerate()
+        .map(|(n, fl)| {
+            let focused = *field == Some(n);
+            let typed = focused
+                && matches!(
+                    fl.kind,
+                    super::settings::FieldKind::Text
+                        | super::settings::FieldKind::Number
+                        | super::settings::FieldKind::Multi
+                );
+            let v = if typed {
+                String::new() // the editor draws it
+            } else if fl.kind == super::settings::FieldKind::Audience {
+                line.as_ref().map(|l| l.0.clone()).unwrap_or_default()
+            } else {
+                super::postopts::field_text(kind, opts, fl)
+            };
+            (
+                fl.label,
+                v,
+                focused,
+                super::postopts::placeholder(fl.key),
+                typed,
+            )
+        })
+        .collect();
+    // With the fields hidden, one line under the title says what's set.
+    let opts_line = line.filter(|_| fields.is_empty());
     let heading = match target {
         Some((slot, _)) if super::notepad::of_slot(slot) == Some("") => "New note (BBCode)".into(),
         Some((slot, _)) if super::notepad::of_slot(slot).is_some() => "Edit note (BBCode)".into(),
@@ -1888,9 +1934,7 @@ fn draw_compose(f: &mut Frame, app: &mut App, area: Rect, wi: usize, focused: bo
     let WinKind::Compose {
         target,
         title,
-        body,
         title_focus,
-        preview,
         ..
     } = &mut app.windows[wi].kind
     else {
@@ -1898,18 +1942,6 @@ fn draw_compose(f: &mut Frame, app: &mut App, area: Rect, wi: usize, focused: bo
     };
 
     let mut rest = inner;
-    if let Some((who, more)) = opts_line {
-        let [orow, b] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(rest);
-        let mut spans = vec![Span::styled(who.clone(), t.accent)];
-        if !more.is_empty() {
-            if !who.is_empty() {
-                spans.push(Span::styled(" · ", t.rule));
-            }
-            spans.push(Span::styled(more, t.muted));
-        }
-        f.render_widget(Line::from(spans), orow);
-        rest = b;
-    }
     if super::windows::titled(target) {
         let [trow, sep, b] = Layout::vertical([
             Constraint::Length(1),
@@ -1950,6 +1982,121 @@ fn draw_compose(f: &mut Frame, app: &mut App, area: Rect, wi: usize, focused: bo
         }
         rest = b;
     }
+    if let Some((who, more)) = opts_line {
+        let [orow, b] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)]).areas(rest);
+        let mut spans = vec![Span::styled(who.clone(), t.accent)];
+        if !more.is_empty() {
+            if !who.is_empty() {
+                spans.push(Span::styled(" · ", t.rule));
+            }
+            spans.push(Span::styled(more, t.muted));
+        }
+        f.render_widget(Line::from(spans), orow);
+        rest = b;
+    }
+    if !field_rows.is_empty() {
+        let lw = field_rows
+            .iter()
+            .map(|r| r.0.chars().count())
+            .max()
+            .unwrap_or(0)
+            + 2;
+        let vw = (rest.width as usize).saturating_sub(lw + 2).max(2);
+        // Each field's value rows (a summary wraps: up to 5 rows while typed,
+        // 3 otherwise) and, for the focused one, the cursor in them.
+        // A field's value rows and the cursor in them (row, column).
+        type Block = (Vec<Span<'static>>, Option<(usize, usize)>);
+        let mut blocks: Vec<Block> = Vec::new();
+        let mut heights = Vec::new();
+        for (_, v, _, ph, typed) in &field_rows {
+            let (rows, cur): (Vec<Span<'static>>, _) = if *typed {
+                let WinKind::Compose { field_ed, .. } = &mut app.windows[wi].kind else {
+                    return;
+                };
+                let (text, cur) = field_ed.view(vw, 5);
+                (
+                    text.into_iter().map(|r| Span::styled(r, t.base)).collect(),
+                    Some(cur),
+                )
+            } else if v.is_empty() {
+                (vec![Span::styled(*ph, t.rule)], None)
+            } else {
+                let mut rows: Vec<String> = v
+                    .lines()
+                    .flat_map(|l| {
+                        let cs: Vec<char> = l.chars().collect();
+                        super::editor::wrap(&cs, vw)
+                            .into_iter()
+                            .map(|(a, b)| cs[a..b].iter().collect::<String>())
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+                if rows.len() > 3 {
+                    rows.truncate(3);
+                    rows[2].push('…');
+                }
+                (
+                    rows.into_iter().map(|r| Span::styled(r, t.base)).collect(),
+                    None,
+                )
+            };
+            heights.push(rows.len().max(1));
+            blocks.push((rows, cur));
+        }
+        let n: usize = heights.iter().sum();
+        let [frows, sep, b] = Layout::vertical([
+            Constraint::Length((n as u16).min(rest.height.saturating_sub(2))),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .areas(rest);
+        let mut y = frows.y;
+        for ((label, _, focused, _, _), (rows, cur)) in field_rows.iter().zip(blocks) {
+            for (r, span) in rows.into_iter().enumerate() {
+                if y >= frows.y + frows.height {
+                    break;
+                }
+                let lead = if r == 0 {
+                    format!("{label:<lw$}")
+                } else {
+                    " ".repeat(lw)
+                };
+                let line = Line::from(vec![
+                    Span::styled(if *focused { "▌ " } else { "  " }, t.accent),
+                    Span::styled(lead, t.muted),
+                    span,
+                ]);
+                f.render_widget(
+                    line,
+                    Rect {
+                        y,
+                        height: 1,
+                        ..frows
+                    },
+                );
+                if cur.is_some_and(|c| c.0 == r) {
+                    let c = cur.expect("checked");
+                    f.set_cursor_position((frows.x + 2 + lw as u16 + c.1 as u16, y));
+                }
+                y += 1;
+            }
+        }
+        f.render_widget(
+            Line::from(Span::styled("─".repeat(sep.width as usize), t.border)),
+            sep,
+        );
+        rest = b;
+    }
+    let WinKind::Compose {
+        body,
+        title_focus,
+        preview,
+        field,
+        ..
+    } = &mut app.windows[wi].kind
+    else {
+        return;
+    };
 
     let (edit_area, preview_area) = if *preview {
         let [e, p] = if rest.width >= 80 {
@@ -1967,7 +2114,7 @@ fn draw_compose(f: &mut Frame, app: &mut App, area: Rect, wi: usize, focused: bo
         .map(|r| Line::from(Span::styled(r, t.base)))
         .collect();
     f.render_widget(Paragraph::new(lines).style(t.base), edit_area);
-    if !*title_focus {
+    if !*title_focus && field.is_none() {
         f.set_cursor_position((edit_area.x + cur.1 as u16, edit_area.y + cur.0 as u16));
     }
 

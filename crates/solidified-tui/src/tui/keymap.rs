@@ -257,7 +257,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("compose.preview", "preview"),
     ("compose.title", "title / body"),
     ("compose.audience", "audience"),
-    ("compose.options", "options"),
+    ("compose.options", "show/hide fields"),
     ("line.submit", "ok"),
     ("chat.send", "send"),
     ("chat.older", "scroll up"),

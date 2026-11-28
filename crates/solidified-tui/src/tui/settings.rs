@@ -30,6 +30,8 @@ pub enum FieldKind {
     SavedSearch,
     /// One of our chat rooms (id).
     Room,
+    /// A composer's audience (`postopts`): Enter opens its picker.
+    Audience,
 }
 
 pub struct Field {
@@ -206,13 +208,6 @@ pub enum Target {
     Task,
     /// The stream filters' refinements (`tui/netfilter.rs`).
     NetRefine,
-    /// A composer's ⋯ options (`tui/postopts.rs`): its slot and kind, and
-    /// the fields the channel's features hide.
-    ComposeOpts {
-        slot: String,
-        kind: super::postopts::Kind,
-        hide: Vec<&'static str>,
-    },
 }
 
 /// A small form: typed fields over a JSON object (`config`).
@@ -317,7 +312,6 @@ impl Form {
             Target::Event(_) => EVENT_FIELDS.iter().collect(),
             Target::Task => TASK_FIELDS.iter().collect(),
             Target::NetRefine => REFINE_FIELDS.iter().collect(),
-            Target::ComposeOpts { kind, hide, .. } => kind.fields(hide),
         }
     }
 
@@ -331,13 +325,6 @@ impl Form {
             Target::Event(Some(_)) => "Edit event".into(),
             Target::Task => "New task".into(),
             Target::NetRefine => "Refine the stream".into(),
-            Target::ComposeOpts { kind, .. } => match kind {
-                super::postopts::Kind::Post => "Post options".into(),
-                super::postopts::Kind::Note => "Note options".into(),
-                super::postopts::Kind::Wiki => "Wiki page options".into(),
-                super::postopts::Kind::Coll { c, .. } => format!("{} options", c.one()),
-                super::postopts::Kind::Plain => "Options".into(),
-            },
         }
     }
 }
@@ -470,6 +457,7 @@ fn text(app: &App, field: &Field, c: &Value) -> String {
                 .find(|r| Some(r.id) == id)
                 .map_or("(pick one)".into(), |r| r.name)
         }
+        FieldKind::Audience => String::new(),
     }
 }
 
@@ -591,16 +579,6 @@ impl App {
             KeyCode::Char('s') => {
                 return match &form.target {
                     Target::Widget { .. } => self.save_settings(form).map(|()| false),
-                    Target::ComposeOpts { slot, kind, hide } => {
-                        let cur = self.compose_opts(slot);
-                        match super::postopts::from_form(*kind, hide, &cur, &form.config) {
-                            Ok(o) => self.set_compose_opts(&slot.clone(), o).map(|()| false),
-                            Err(e) => {
-                                self.notice = Some(e);
-                                Ok(true)
-                            }
-                        }
-                    }
                     Target::NetRefine => match self.save_refine(&form.config) {
                         Ok(()) => {
                             let f = self.net.clone();
