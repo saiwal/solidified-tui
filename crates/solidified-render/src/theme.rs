@@ -206,6 +206,7 @@ impl Theme {
             mark: Style::new().fg(c(&p.warning_fg)?).bg(c(&p.warning)?),
             dim: fg(&p.subtle)?,
             media: fg(&p.accent)?.add_modifier(Modifier::BOLD),
+            icons: &crate::icons::UNICODE,
         };
         Ok(Self {
             id: id.into(),

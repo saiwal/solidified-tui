@@ -410,7 +410,7 @@ pub fn describe(ev: &Value) -> Option<(&'static str, String)> {
             }
         }
         "m.sticker" => ("file", format!("[sticker] {body}")),
-        "m.room.encrypted" => ("encrypted", "🔒 can't decrypt this message (yet)".into()),
+        "m.room.encrypted" => ("encrypted", "can't decrypt this message (yet)".into()),
         "m.call.invite"
         | "m.call.notify"
         | "m.rtc.notification"

@@ -308,7 +308,7 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
             )];
             if v["is_private"].as_bool() == Some(true) {
                 meta.push(Span::styled(" · ", t.rule));
-                meta.push(Span::styled("🔒", t.muted));
+                meta.push(Span::styled(t.body.icons.lock, t.muted));
             }
             if !n.is_empty() {
                 meta.push(Span::raw("  "));

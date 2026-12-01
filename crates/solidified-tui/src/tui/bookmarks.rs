@@ -459,7 +459,7 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
             }
             Row::Item { v, note: n, .. } => {
                 let mut head = vec![Span::raw("  ")];
-                for (flag, badge) in [("is_chat", "chat"), ("private", "🔒")] {
+                for (flag, badge) in [("is_chat", "chat"), ("private", t.body.icons.lock)] {
                     if v[flag].as_bool() == Some(true) {
                         head.push(Span::styled(badge, t.accent));
                         head.push(Span::raw(" "));

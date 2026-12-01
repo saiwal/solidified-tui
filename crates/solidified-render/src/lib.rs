@@ -1,9 +1,11 @@
 //! BBCode to ratatui text, theme palettes.
 
+pub mod icons;
 pub mod layout;
 pub mod parse;
 pub mod theme;
 
+pub use icons::Icons;
 pub use layout::{
     Media, MediaKind, Options, Rendered, Styles, decode_entities, html_to_text, media_urls, render,
 };

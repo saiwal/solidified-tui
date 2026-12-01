@@ -1533,7 +1533,10 @@ fn draw_feed(f: &mut Frame, app: &mut App, body: Rect) {
                 Span::styled(post::when(ts, now), t.muted),
             ];
             if r.comment_count > 0 {
-                meta.push(Span::styled(format!("  💬 {}", r.comment_count), t.muted));
+                meta.push(Span::styled(
+                    format!("  {} {}", t.body.icons.reply, r.comment_count),
+                    t.muted,
+                ));
             }
             if !r.parent_mid.is_empty() && r.parent_mid != r.mid {
                 meta.push(Span::styled("  ↳ comment", t.muted));

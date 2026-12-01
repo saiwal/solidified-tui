@@ -22,6 +22,8 @@ pub struct Styles {
     pub mark: Style,
     pub dim: Style,
     pub media: Style,
+    /// The app's icons (`[ui] icons`).
+    pub icons: &'static crate::Icons,
 }
 
 impl Default for Styles {
@@ -35,6 +37,7 @@ impl Default for Styles {
             mark: Style::new().add_modifier(Modifier::REVERSED),
             dim: Style::new().add_modifier(Modifier::DIM),
             media: Style::new().add_modifier(Modifier::BOLD),
+            icons: &crate::icons::UNICODE,
         }
     }
 }
@@ -494,7 +497,10 @@ impl<'a> Ctx<'a> {
                 self.block_break();
             }
             "crypt" => self.with_style(st.dim, &[Node::Text("[encrypted content]".into())]),
-            "attachment" => self.with_style(st.media, &[Node::Text("📎 attachment".into())]),
+            "attachment" => self.with_style(
+                st.media,
+                &[Node::Text(format!("{} attachment", st.icons.attach))],
+            ),
             "map" => self.with_style(st.dim, &[Node::Text("[map]".into())]),
             // Viewer-conditional content: we are a logged-in viewer, not the page owner.
             "observer" if t.arg == "0" => {}
@@ -517,9 +523,9 @@ impl<'a> Ctx<'a> {
             .or_else(|| (!t.arg.is_empty() && size.is_none() && !arg_url).then(|| t.arg.clone()))
             .unwrap_or_else(|| file_name(&url));
         let (icon, label) = match kind {
-            MediaKind::Image => ("▣", "image"),
-            MediaKind::Video => ("▶", "video"),
-            MediaKind::Audio => ("♪", "audio"),
+            MediaKind::Image => (self.o.styles.icons.image, "image"),
+            MediaKind::Video => (self.o.styles.icons.video, "video"),
+            MediaKind::Audio => (self.o.styles.icons.audio, "audio"),
         };
         self.gap_before();
         let n = self.link(&url);

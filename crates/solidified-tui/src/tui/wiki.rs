@@ -92,7 +92,7 @@ pub fn wikis(app: &App) -> Vec<Entry> {
             let s = |k: &str| w[k].as_str().unwrap_or("").to_owned();
             let mut detail = format_label(&s("mime_type")).to_owned();
             if w["is_private"].as_bool() == Some(true) {
-                detail.push_str(" · 🔒");
+                detail.push_str(&format!(" · {}", app.theme.body.icons.lock));
             }
             Entry {
                 url: s("url_name"),

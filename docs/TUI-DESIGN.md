@@ -39,11 +39,11 @@ same columns, so the eye finds the same things in the same place:
 
 ```
 col 0  1  2 …5  6  7  8 …
-    ▌  ·  AVAT  ·  ·  🔒 Name                     ★  ✎  3h
+    ▌  ·  AVAT  ·  ·  ⊘ Name                     ★  ✎  3h
     ▌  ·  AVAT  ·  ·  name@hub.example
     ▌  ·  ·  ·  ·  ·  Title, then text wrapped at the measure
     ▌  ·  ·  ·  ·  ·  ──────────────────────────────────
-    ▌  ·  ·  ·  ·  ·  👍 2   👎   ↻   💬 5
+    ▌  ·  ·  ·  ·  ·  ▲ 2   ▼   ↻   ↩ 5
 ```
 
 - **Selection gutter** (cols 0–1): `▌` in the accent on every line of the
@@ -91,16 +91,16 @@ and blinking or reversed text for anything but the terminal theme's selection.
 
 Mirrors the web's `PostCard` (`hubzilla-spa/src/shared/stream/components/PostCard.tsx`):
 
-- **Line 1:** `🔒` for restricted, then the name (bold) on the left; on the
-  right, at the measure: badges (`✉ direct`, `📌`, `★`, `● new`, `queued`,
-  `FAILED`), `✎` when edited, then **when**.
+- **Line 1:** the `lock` icon for restricted, then the name (bold) on the left; on the
+  right, at the measure: badges (`dm` direct, `pin`, `star`, `new`, `queued`,
+  `FAILED`; icons from "Glyphs"), `✎` when edited, then **when**.
 - **Line 2:** the author's address (muted), plus `↳ Name` / `↳ comment` context.
 - **When** is relative and short: `now`, `5m`, `3h`, `2d`, then `24 Nov`, and
   `24 Nov 2025` for other years (`post::when`). Lists sorted by activity show
   the last activity; everything else shows when it was written.
-- **Action bar**, under the text: `👍 likes`, `👎 dislikes` (only while the
-  channel's `dislike` feature is on), `↻ repeats` (not on private posts),
-  `💬 replies`. On a thread's hero (and the list preview) it sits under a rule
+- **Action bar**, under the text: `like`, `dislike` (only while the
+  channel's `dislike` feature is on), `repeat` (not on private posts),
+  `reply` icons with their counts. On a thread's hero (and the list preview) it sits under a rule
   and every reaction shows, a bare icon at zero, like the web's buttons; on a
   feed card or a comment only non-zero counts show, without the rule, so a
   quiet post has no bar. Your own reaction adds `(you)` in the accent. Keys (feed and post
@@ -123,12 +123,12 @@ Mirrors the web's `PostCard` (`hubzilla-spa/src/shared/stream/components/PostCar
 ## Threads (the post window)
 
 ```
-  AV  🔒 Ann                              2d
+  AV  ⊘ Ann                              2d
   AV  ann@hub.example
       Title of the post
       Body at the measure, wrapping …
       ──────────────────────────────────────
-      👍 3 (you)   ↻   💬 3
+      ▲ 3 (you)   ↻   ↩ 3
 
   ─────────────── 3 comments ───────────────
 
@@ -143,7 +143,7 @@ Mirrors the web's `PostCard` (`hubzilla-spa/src/shared/stream/components/PostCar
   AV  Cy                                 5h
   AV  cy@hub.example
       Another first-level reply
-      👍 1
+      ▲ 1
 ```
 
 - The top post is the **hero**: full text, its action line, then the rule.
@@ -260,21 +260,33 @@ Mirrors the web's `PostCard` (`hubzilla-spa/src/shared/stream/components/PostCar
 
 ## Glyphs
 
+Structural glyphs are fixed:
+
 | Glyph | Meaning |
 |---|---|
 | `▌` | selected item (gutter) / current nav entry |
 | `│` | thread guide |
 | `─` | section rule |
 | `·` | separator |
-| `🔒` | restricted audience |
-| `✉` | direct message |
-| `📌` | pinned |
-| `★` | starred |
-| `●` | new / unread |
-| `👍` `👎` `↻` `💬` | likes, dislikes, repeats, comments (`♥` on articles/cards) |
 | `↳` | reply to someone not shown directly above |
 | `↗` | opens in the browser |
 | `…` | text continues |
+| `✎` | edited |
+
+Icons come from `[ui] icons` (`solidified-render/src/icons.rs`, reached as
+`theme.body.icons`); never write an icon literal in a view. Every set is
+single-colour text, so icons take theme colours and keep columns aligned.
+Colour emoji appear only in user content (post bodies, Matrix reactions).
+
+| Field | `unicode` (default) | `nerd` | `text` |
+|---|---|---|---|
+| `like` / `dislike` | `▲` `▼` | thumbs up / down | `+` `-` |
+| `repeat` / `reply` (comment count) | `↻` `↩` | retweet / comment | `rt` `re` |
+| `lock` (restricted) / `public` | `⊘` `◎` | lock / globe | `private` `public` |
+| `pin` / `star` | `⚲` `★` | thumbtack / star | `pinned` `*` |
+| `dm` / `new` | `✉` `●` | envelope / circle | `dm` `new` |
+| `attach` / `notebook` | `▤` `§` | paperclip / book | `@` `in` |
+| `image` / `video` / `audio` | `▣` `▶` `♪` | picture / camera / music | `#` `>` `~` |
 
 Use only these in item chrome; a new meaning gets a row here first.
 

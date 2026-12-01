@@ -559,13 +559,16 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         )
         .lines,
     );
-    let counts: Vec<String> = [("♥", "like_count"), ("💬", "comment_count")]
-        .iter()
-        .filter_map(|(g, k)| {
-            let n = p.v[k].as_i64().unwrap_or(0);
-            (n > 0).then(|| format!("{g} {n}"))
-        })
-        .collect();
+    let counts: Vec<String> = [
+        (t.body.icons.like, "like_count"),
+        (t.body.icons.reply, "comment_count"),
+    ]
+    .iter()
+    .filter_map(|(g, k)| {
+        let n = p.v[k].as_i64().unwrap_or(0);
+        (n > 0).then(|| format!("{g} {n}"))
+    })
+    .collect();
     if !counts.is_empty() {
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(counts.join("  "), t.muted)));
@@ -579,7 +582,7 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     );
 }
 
-/// `when · 🔒 · Series #2 · categories  state`, defaults left out.
+/// `when · lock · Series #2 · categories  state`, defaults left out.
 fn meta(
     t: &solidified_render::Theme,
     c: Coll,
@@ -595,7 +598,7 @@ fn meta(
         now,
     )];
     if p.v["item_private"].as_i64().unwrap_or(0) > 0 {
-        parts.push("🔒".into());
+        parts.push(t.body.icons.lock.into());
     }
     let g = &p.v[c.group()];
     if let Some(name) = g["name"].as_str() {

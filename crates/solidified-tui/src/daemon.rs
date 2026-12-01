@@ -247,6 +247,9 @@ async fn serve(
     let watched = Arc::new(AtomicBool::new(false));
     let mut desktop_broken = false;
     let mut confirm_deletes = false;
+    // A manual sync also refreshes the hub docs (nav, layout, window modes),
+    // so a change made on the web shows without waiting `HUB_DOCS_EVERY`.
+    let mut force_nav = false;
     let mut fetch_thread: Option<String> = None;
     let mut fetch_docs: Option<(Account, Vec<String>)> = None;
     // The chat view's account and open room; `chat_refresh`: rooms list wanted.
@@ -281,7 +284,10 @@ async fn serve(
         tokio::select! {
             _ = tokio::time::sleep_until(wake.into()) => {}
             cmd = cmd_rx.recv() => match cmd {
-                Some(Cmd::SyncNow) => next_pull = Instant::now(),
+                Some(Cmd::SyncNow) => {
+                    force_nav = true;
+                    next_pull = Instant::now();
+                }
                 Some(Cmd::ConfirmDeletes) => {
                     confirm_deletes = true;
                     next_pull = Instant::now();
@@ -458,9 +464,14 @@ async fn serve(
         for s in &mut sessions {
             let now = unix_now();
             let r = if pulling {
-                sync_account(&s.client, &mut store, &s.acct, now)
-                    .await
-                    .map(|(f, p)| (f, p.changed))
+                match sync_account(&s.client, &mut store, &s.acct, now).await {
+                    Ok((f, p)) if force_nav => {
+                        solidified_sync::pull_nav(&s.client, &mut store, &s.acct)
+                            .await
+                            .map(|_| (f, p.changed + 1))
+                    }
+                    r => r.map(|(f, p)| (f, p.changed)),
+                }
             } else {
                 match flush_outbox(&s.client, &mut store, &s.acct, now).await {
                     // Our chat message went out: show it with the hub's copy now.
@@ -581,6 +592,7 @@ async fn serve(
             let _ = store.prune_sent(7);
             // A confirmation covers exactly one pass; later deletes need their own.
             confirm_deletes = false;
+            force_nav = false;
         }
         status["accounts"] = json!(sessions.len());
         status_tx.send_replace(status.clone());

@@ -490,7 +490,11 @@ pub fn line(app: &App, kind: Kind, opts: &Value) -> Option<(String, String)> {
         rest.push(format!("/{}", s(opts, "slug")));
     }
     if !s(opts, "category").is_empty() {
-        let what = if kind == Kind::Note { "📓" } else { "#" };
+        let what = if kind == Kind::Note {
+            app.theme.body.icons.notebook
+        } else {
+            "#"
+        };
         rest.push(format!("{what} {}", s(opts, "category")));
     }
     for (k, what) in [("series", "series"), ("deck", "deck")] {
@@ -521,15 +525,20 @@ pub fn line(app: &App, kind: Kind, opts: &Value) -> Option<(String, String)> {
     }
     let n = files(opts).len();
     if n > 0 {
-        rest.push(format!("📎 {n} file{}", if n == 1 { "" } else { "s" }));
+        rest.push(format!(
+            "{} {n} file{}",
+            app.theme.body.icons.attach,
+            if n == 1 { "" } else { "s" }
+        ));
     }
     if !s(opts, "commitMsg").is_empty() {
         rest.push(format!("“{}”", s(opts, "commitMsg")));
     }
     let who = if kind.has_audience() {
         let m = mode(opts, default_mode(app));
-        let icon = if m == "public" { "🌐 " } else { "🔒 " };
-        format!("{icon}{}", audience(app, opts))
+        let ic = app.theme.body.icons;
+        let icon = if m == "public" { ic.public } else { ic.lock };
+        format!("{icon} {}", audience(app, opts))
     } else {
         String::new()
     };

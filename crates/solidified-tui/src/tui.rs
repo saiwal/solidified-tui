@@ -908,7 +908,8 @@ impl App {
 
     fn set_theme(&mut self, id: &str) {
         match Theme::load(id, self.themes_dir.as_deref(), self.color) {
-            Ok(t) => {
+            Ok(mut t) => {
+                t.body.icons = self.theme.body.icons;
                 self.notice = Some(format!(
                     "Theme: {} (set [ui] theme = \"{id}\" in config.toml to keep it)",
                     t.name
@@ -1365,7 +1366,9 @@ pub fn run(
     let color = ui.color.mode();
     let themes_dir = crate::config::themes_dir();
     // Fail before entering the alternate screen, so the message is readable.
-    let theme = Theme::load(&ui.theme, themes_dir.as_deref(), color).map_err(anyhow::Error::msg)?;
+    let mut theme =
+        Theme::load(&ui.theme, themes_dir.as_deref(), color).map_err(anyhow::Error::msg)?;
+    theme.body.icons = ui.icons.icons();
     let (keymap, kb_warn) = keymap::Keymap::load(crate::config::path().as_deref());
     let (tx, rx) = channel();
     let mut app = App {

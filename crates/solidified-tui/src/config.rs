@@ -17,6 +17,7 @@
 //! images = true              # inline images (the daemon caches them; Kitty/Sixel/iTerm2/halfblocks)
 //! sort = "activity"          # feed order: activity | newest | replies | likes (␣ u s cycles)
 //! view = "cards"             # feed look: cards (the web's default) | list (list + preview; ␣ u v switches)
+//! icons = "unicode"          # unicode | nerd (needs a Nerd Font) | text (words and ASCII)
 //!
 //! [[files]]                  # one table per synced folder (WebDAV, SYNC-DESIGN Part B)
 //! local = "~/Hubzilla"       # created on the first sync if missing
@@ -76,6 +77,28 @@ pub struct UiConfig {
     pub images: bool,
     pub sort: SortSetting,
     pub view: FeedView,
+    pub icons: IconSetting,
+}
+
+/// `[ui] icons`: the set the app's own icons come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IconSetting {
+    #[default]
+    Unicode,
+    Nerd,
+    Text,
+}
+
+impl IconSetting {
+    pub fn icons(self) -> &'static solidified_render::Icons {
+        use solidified_render::icons;
+        match self {
+            IconSetting::Unicode => &icons::UNICODE,
+            IconSetting::Nerd => &icons::NERD,
+            IconSetting::Text => &icons::TEXT,
+        }
+    }
 }
 
 /// How the feed shows posts.
@@ -98,6 +121,7 @@ impl Default for UiConfig {
             images: true,
             sort: SortSetting::Activity,
             view: FeedView::Cards,
+            icons: IconSetting::Unicode,
         }
     }
 }
@@ -308,6 +332,10 @@ mod tests {
         let c = load(Some(&p)).unwrap();
         assert!(!c.notifications.desktop && c.notifications.hub);
         assert_eq!(c.ui.theme, "terminal");
+        assert_eq!(c.ui.icons, IconSetting::Unicode);
+
+        std::fs::write(&p, "[ui]\nicons = \"nerd\"\n").unwrap();
+        assert_eq!(load(Some(&p)).unwrap().ui.icons, IconSetting::Nerd);
 
         std::fs::write(
             &p,
@@ -326,6 +354,7 @@ mod tests {
             "[notifications]\nquiet_hours = \"late\"\n",
             "[notifications]\nmax_individual = 0\n",
             "[ui]\nsort = \"hot\"\n",
+            "[ui]\nicons = \"emoji\"\n",
             "[[files]]\nlocal = \"relative/dir\"\n",
             "[[files]]\nlocal = \"/a/b\"\n[[files]]\nlocal = \"/a/b/c\"\n",
             "[[files]]\nlocal = \"/a\"\nlocl = \"x\"\n",

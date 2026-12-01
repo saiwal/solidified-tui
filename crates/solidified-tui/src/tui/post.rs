@@ -245,7 +245,7 @@ impl App {
         // edited mark and time on the right; the address under the name.
         let mut left = Vec::new();
         if has("private") && !has("direct_message") {
-            left.push(Span::styled("🔒 ", t.muted));
+            left.push(Span::styled(format!("{} ", t.body.icons.lock), t.muted));
         }
         left.push(Span::styled(
             r.author_name.clone(),
@@ -256,16 +256,19 @@ impl App {
             right.push(Span::styled(format!("{s}  "), style));
         };
         if has("direct_message") {
-            badge("✉ direct", t.accent);
+            badge(&format!("{} direct", t.body.icons.dm), t.accent);
         }
         if has("pinned") {
-            badge("📌", t.accent);
+            badge(t.body.icons.pin, t.accent);
         }
         if has("starred") {
-            badge("★", t.accent);
+            badge(t.body.icons.star, t.accent);
         }
         if has("unseen") {
-            badge("● new", t.accent.add_modifier(Modifier::BOLD));
+            badge(
+                &format!("{} new", t.body.icons.new),
+                t.accent.add_modifier(Modifier::BOLD),
+            );
         }
         match r.local_state.as_str() {
             "pending" => badge("queued", t.warning.add_modifier(Modifier::ITALIC)),
@@ -328,18 +331,23 @@ impl App {
             }
             bar.push(Span::styled(s, if me { t.accent } else { t.muted }));
         };
-        act("👍", r.like_count, r.viewer_liked, hero);
+        act(t.body.icons.like, r.like_count, r.viewer_liked, hero);
         if self.dislike {
-            act("👎", x.dislike_count, x.viewer_disliked, hero);
+            act(
+                t.body.icons.dislike,
+                x.dislike_count,
+                x.viewer_disliked,
+                hero,
+            );
         }
         // Private posts can't be repeated (the web hides the button).
         act(
-            "↻",
+            t.body.icons.repeat,
             x.announce_count,
             x.viewer_repeated,
             hero && !has("private"),
         );
-        act("💬", r.comment_count, false, false);
+        act(t.body.icons.reply, r.comment_count, false, false);
         if !bar.is_empty() {
             if hero {
                 content.push(Line::from(Span::styled("─".repeat(bw as usize), t.rule)));
