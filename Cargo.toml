@@ -5,6 +5,8 @@ members = ["crates/*"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/saiwal/solidified-tui"
 rust-version = "1.96" # matrix-sdk 0.20 (Messenger's Matrix tab)
 
 [workspace.dependencies]
@@ -30,3 +32,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The profile that 'dist' builds with: the release one (fat LTO for size).
+[profile.dist]
+inherits = "release"

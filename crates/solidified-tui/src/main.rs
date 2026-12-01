@@ -13,6 +13,7 @@ mod mxworker;
 mod notify;
 mod player;
 mod secrets;
+mod service;
 mod tui;
 
 use std::io::{BufRead, IsTerminal, Read, Write};
@@ -64,8 +65,12 @@ enum Cmd {
         #[arg(long)]
         account: Option<String>,
     },
-    /// Run the background sync daemon in the foreground
-    Daemon,
+    /// Run the background sync daemon in the foreground, or `daemon install`
+    /// to start it at login (systemd user unit / launchd agent)
+    Daemon {
+        #[command(subcommand)]
+        action: Option<DaemonCmd>,
+    },
     /// Show daemon state and queued or failed actions
     Status,
     /// Synced folders: status, or `files sync [--confirm-deletes]`
@@ -98,6 +103,14 @@ enum Cmd {
         #[arg(long, default_value_t = 0)]
         since: u64,
     },
+}
+
+#[derive(Subcommand)]
+enum DaemonCmd {
+    /// Start the daemon at login and now (systemd user unit / launchd agent)
+    Install,
+    /// Stop it and remove the service file
+    Uninstall,
 }
 
 #[derive(Subcommand)]
@@ -199,7 +212,13 @@ fn main() -> Result<()> {
             title,
             account,
         } => post(text, title, account.as_deref()),
-        Cmd::Daemon => daemon::run(&ensure_data_dir()?),
+        Cmd::Daemon { action: None } => daemon::run(&ensure_data_dir()?),
+        Cmd::Daemon {
+            action: Some(DaemonCmd::Install),
+        } => service::install(&ensure_data_dir()?),
+        Cmd::Daemon {
+            action: Some(DaemonCmd::Uninstall),
+        } => service::uninstall(),
         Cmd::Status => status(),
         Cmd::Keys { check } => tui::keys(check),
         Cmd::Files { action: None } => {

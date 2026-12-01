@@ -483,6 +483,8 @@ pub fn widget_doc_path(name: &str, nick: &str) -> Option<String> {
         "wikis" => format!("/spa/wiki/{nick}"),
         // The bookmarks page (`Handlers/Bookmarks.php` getAllBookmarks): `{menus}`.
         "bookmarks" => "/spa/bookmarks".into(),
+        // The channels page (`Handlers/Manage.php` get): the account's channels.
+        "manage" => "/spa/manage".into(),
         // The photos page (`Handlers/Photos.php`): albums, one album's photos.
         "photos" => format!("/spa/photos/{nick}/albums"),
         a if a.starts_with("album:") => {

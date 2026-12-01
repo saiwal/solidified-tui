@@ -115,6 +115,9 @@ enum Cmd {
     /// The TUI's chat view: refresh the account's rooms and poll `room` (if
     /// any) while it stays open. `None`: chat closed.
     ChatWatch(Option<(Account, Option<i64>)>),
+    /// Sign another channel of `from`'s hub account in as its own account
+    /// (the TUI's channels page).
+    AddChannel(Account, String),
 }
 
 /// Message poll interval while a chat room is open in the TUI.
@@ -294,6 +297,22 @@ async fn serve(
                 }
                 Some(Cmd::FetchThread(uuid)) => fetch_thread = Some(uuid),
                 Some(Cmd::FetchDocs(acct, docs)) => fetch_docs = Some((acct, docs)),
+                Some(Cmd::AddChannel(from, nick)) => {
+                    let ev = match add_channel(&store, &http, &from, &nick).await {
+                        Ok(()) => {
+                            info!(account = %nick, hub = %from.hub, "channel signed in");
+                            next_pull = Instant::now();
+                            json!({"v": 1, "event": "changed", "resource": "accounts",
+                                   "hub": from.hub, "added": nick})
+                        }
+                        Err(e) => {
+                            warn!(account = %nick, "sign in: {e:#}");
+                            json!({"v": 1, "event": "changed", "resource": "accounts",
+                                   "error": format!("Couldn't sign {nick} in: {e:#}")})
+                        }
+                    };
+                    let _ = events.send(ev.to_string());
+                }
                 Some(Cmd::ChatWatch(w)) => {
                     // Leaving a room (closed, or switched): tell the hub.
                     if let Some((acct, Some(room))) = &chat
@@ -661,6 +680,7 @@ async fn deliver(
                 OutboxKind::SavedSearchDelete => "saved search removal",
                 OutboxKind::NpAudience => "now-playing visibility",
                 OutboxKind::Setting => "setting",
+                OutboxKind::ManageDefault => "default channel",
                 OutboxKind::MxSend => "Matrix message",
                 OutboxKind::DraftSave => "draft",
                 OutboxKind::DraftDelete => "draft deletion",
@@ -724,6 +744,50 @@ async fn load_sessions(
         }
     }
     Ok(have)
+}
+
+/// Logs `nick` in with `from`'s stored password (one hub account shares it
+/// across its channels) and stores it as a new account. A login by nick lands
+/// on that channel (`Handlers/Login.php`), and so does every re-login, since
+/// `Session::load` uses the nick as the username; so this never needs core's
+/// session-wide channel switch (`POST /spa/manage {switch_to}`).
+async fn add_channel(
+    store: &Store,
+    http: &solidified_api::HttpClient,
+    from: &Account,
+    nick: &str,
+) -> Result<()> {
+    let acct = Account {
+        hub: from.hub.clone(),
+        channel: nick.to_owned(),
+    };
+    if store.accounts()?.contains(&acct) {
+        return Ok(());
+    }
+    let f = from.clone();
+    let password = tokio::task::spawn_blocking(move || secrets::load(&f, Kind::Password))
+        .await??
+        .context("no stored password for this channel; use `solidified-tui login`")?;
+    let hub = solidified_api::Hub::parse(&from.hub)?;
+    let creds = solidified_api::Credentials {
+        username: nick.to_owned(),
+        password: password.clone(),
+    };
+    let (auth, got) = SessionAuth::login(http.clone(), hub.clone(), creds).await?;
+    if got != nick {
+        bail!("the hub signed in {got:?}, not {nick:?}");
+    }
+    let client = Client::new(http.clone(), hub, auth);
+    let viewer = client.viewer().await?;
+    let session = client.auth().session().to_string();
+    let a = acct.clone();
+    tokio::task::spawn_blocking(move || {
+        secrets::save(&a, Kind::Session, &session)?;
+        secrets::save(&a, Kind::Password, &password)
+    })
+    .await??;
+    store.add_account(&acct, &viewer.name)?;
+    Ok(())
 }
 
 /// The IPC side of Matrix.
@@ -835,6 +899,29 @@ async fn handle(
                     let _ = cmds.send(Cmd::ChatWatch(None));
                     reply(true, Value::Null)
                 }
+            },
+            // {"hub","channel","nick"}: sign the account's channel `nick` in.
+            "add_channel" => match (
+                req["hub"].as_str(),
+                req["channel"].as_str(),
+                req["nick"].as_str(),
+            ) {
+                (Some(hub), Some(channel), Some(nick))
+                    if solidified_api::Hub::parse(hub).is_ok()
+                        && !nick.is_empty()
+                        && nick.len() <= 255
+                        && nick
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || "_-.".contains(c)) =>
+                {
+                    let from = Account {
+                        hub: hub.into(),
+                        channel: channel.into(),
+                    };
+                    let _ = cmds.send(Cmd::AddChannel(from, nick.to_owned()));
+                    reply(true, Value::Null)
+                }
+                _ => reply(false, json!("add_channel needs hub, channel and a nick")),
             },
             // {"hub","channel","docs":[names]}: widget documents to refresh.
             "fetch_docs" => match (

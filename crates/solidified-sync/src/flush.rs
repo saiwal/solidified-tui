@@ -452,6 +452,11 @@ async fn send<A: AuthProvider>(
             store.finish_simple(row.id)?;
             store.forget_docs(acct, &format!("w:set_{section}"))?;
         }
+        OutboxKind::ManageDefault => {
+            client.manage_set_default(parse_id(&row.body)?).await?;
+            store.finish_simple(row.id)?;
+            store.forget_docs(acct, "w:manage")?;
+        }
         OutboxKind::SavedSearchAdd | OutboxKind::SavedSearchDelete => {
             if row.kind == OutboxKind::SavedSearchAdd {
                 let params = serde_json::from_str(&row.body).unwrap_or_default();

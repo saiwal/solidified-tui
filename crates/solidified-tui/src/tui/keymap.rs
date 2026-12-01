@@ -71,6 +71,7 @@ pub enum Ctx {
     Collection,
     Directory,
     Photos,
+    Manage,
     Jellyfin,
     Player,
     Matrix,
@@ -83,7 +84,7 @@ pub enum Ctx {
     Global,
 }
 
-const CTXS: [(Ctx, &str, &str); 25] = [
+const CTXS: [(Ctx, &str, &str); 26] = [
     (Ctx::Composer, "composer", "Composer"),
     (Ctx::Line, "line", "Text line"),
     (Ctx::Chat, "chat", "Chat line"),
@@ -99,6 +100,7 @@ const CTXS: [(Ctx, &str, &str); 25] = [
     (Ctx::Collection, "collection", "Articles, cards, webpages"),
     (Ctx::Directory, "directory", "Directory"),
     (Ctx::Photos, "photos", "Photos"),
+    (Ctx::Manage, "manage", "Channels"),
     (Ctx::Jellyfin, "jellyfin", "Jellyfin"),
     (Ctx::Player, "player", "Player"),
     (Ctx::Matrix, "matrix", "Matrix messages"),
@@ -130,7 +132,7 @@ impl Ctx {
     }
 }
 
-const PAGES: [(&str, Module); 20] = [
+const PAGES: [(&str, Module); 21] = [
     ("go.network", Module::Network),
     ("go.messenger", Module::Direct),
     ("go.notifications", Module::Notifications),
@@ -150,6 +152,7 @@ const PAGES: [(&str, Module); 20] = [
     ("go.pubstream", Module::Pubstream),
     ("go.photos", Module::Photos),
     ("go.bookmarks", Module::Bookmarks),
+    ("go.manage", Module::Manage),
     ("go.jellyfin", Module::Jellyfin),
 ];
 
@@ -240,6 +243,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("cal.today", "today"),
     ("cal.task", "new task"),
     ("coll.open", "comments / web"),
+    ("manage.default", "make default"),
     ("photo.title", "title"),
     ("photo.desc", "description"),
     ("jf.mix", "instant mix"),
@@ -328,6 +332,7 @@ const DEFAULTS: &[(Ctx, &str, &str)] = &[
     (Ctx::Feed, "/", "search"),
     (Ctx::Feed, "+", "feed.save_search"),
     (Ctx::Outbox, "r", "outbox.retry"),
+    (Ctx::Manage, "*", "manage.default"),
     (Ctx::Outbox, "d", "outbox.discard"),
     (Ctx::Notifications, "a", "notif.all_read"),
     (Ctx::Notifications, "o", "notif.web"),
@@ -410,6 +415,7 @@ const LEADER: &[(&str, &str)] = &[
     ("gW", "go.wiki"),
     ("gP", "go.photos"),
     ("gB", "go.bookmarks"),
+    ("gA", "go.manage"),
     ("gj", "go.jellyfin"),
     ("j", "+Jellyfin"),
     ("jp", "player.toggle"),
@@ -998,7 +1004,8 @@ impl App {
                 .nav_entries()
                 .iter()
                 .any(|e| e.target == Target::Module(m));
-            if !listed && m != Module::Files {
+            // Channels is reached by key or palette only, as on the web.
+            if !listed && !matches!(m, Module::Files | Module::Manage) {
                 self.notice = Some(format!(
                     "{} isn't in your nav (not installed or switched off on the hub).",
                     m.label()
@@ -1154,6 +1161,7 @@ impl App {
                     Mode::Photos(_) => vec![Photos, Items, List, Page],
                     Mode::Bookmarks(b) if b.input.is_some() => vec![Line],
                     Mode::Bookmarks(_) => vec![Items, List, Page],
+                    Mode::Manage(_) => vec![Manage, Items, List, Page],
                     Mode::Jellyfin(j) if j.typing() => vec![Line],
                     Mode::Jellyfin(_) => vec![Jellyfin, Player, Tabs, List, Page],
                     Mode::Sheet(_) => vec![List, Page],

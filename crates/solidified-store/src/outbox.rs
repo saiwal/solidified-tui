@@ -191,6 +191,11 @@ pub enum Action {
         target: String,
         body: String,
     },
+    /// Make one of the account's channels its default (`POST /spa/manage
+    /// {set_default}`); a queued one is replaced.
+    ManageDefault {
+        channel_id: i64,
+    },
 }
 
 /// Reactions besides like. Their state lives in the item's JSON (no columns):
@@ -294,6 +299,7 @@ pub enum OutboxKind {
     SavedSearchDelete,
     NpAudience,
     Setting,
+    ManageDefault,
     MxSend,
     /// Push a draft to the hub (`target` = its draft row).
     DraftSave,
@@ -338,6 +344,7 @@ impl OutboxKind {
             OutboxKind::SavedSearchDelete => "saved_search_delete",
             OutboxKind::NpAudience => "np_audience",
             OutboxKind::Setting => "setting",
+            OutboxKind::ManageDefault => "manage_default",
             OutboxKind::MxSend => "mx_send",
             OutboxKind::DraftSave => "draft_save",
             OutboxKind::DraftDelete => "draft_delete",
@@ -379,6 +386,7 @@ impl OutboxKind {
             "saved_search_delete" => OutboxKind::SavedSearchDelete,
             "np_audience" => OutboxKind::NpAudience,
             "setting" => OutboxKind::Setting,
+            "manage_default" => OutboxKind::ManageDefault,
             "mx_send" => OutboxKind::MxSend,
             "draft_save" => OutboxKind::DraftSave,
             "draft_delete" => OutboxKind::DraftDelete,
@@ -1057,6 +1065,14 @@ impl Store {
             Action::Setting { target, body } => {
                 replace_or_insert(&tx, acct, OutboxKind::Setting, target, body, None)?
             }
+            Action::ManageDefault { channel_id } => replace_or_insert(
+                &tx,
+                acct,
+                OutboxKind::ManageDefault,
+                "default",
+                &channel_id.to_string(),
+                None,
+            )?,
             Action::WikiCreate { name } => insert(
                 &tx,
                 acct,
@@ -1627,6 +1643,7 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
         | OutboxKind::SavedSearchDelete
         | OutboxKind::NpAudience
         | OutboxKind::Setting
+        | OutboxKind::ManageDefault
         | OutboxKind::MxSend
         | OutboxKind::DraftSave
         | OutboxKind::DraftDelete => {}

@@ -179,6 +179,16 @@ impl<A: AuthProvider> Client<A> {
         .map(drop)
     }
 
+    /// `POST /spa/manage {set_default}` (`Handlers/Manage.php` setDefaultChannel):
+    /// the account's default channel; 404 for a channel not on this account.
+    /// Idempotent.
+    pub async fn manage_set_default(&self, channel_id: i64) -> Result<(), ApiError> {
+        let body = json!({ "set_default": channel_id });
+        self.request(Method::POST, "/spa/manage", Some(&body))
+            .await
+            .map(drop)
+    }
+
     /// `POST /spa/widget-layout {"layout": …}` (`Handlers/WidgetLayout.php`):
     /// replaces the whole shared layout; `Null` clears it. Idempotent.
     pub async fn save_widget_layout(&self, layout: &Value) -> Result<(), ApiError> {

@@ -824,6 +824,7 @@ fn main_actions(app: &App) -> Vec<&'static str> {
             "item.delete",
             "back",
         ],
+        Mode::Manage(_) => vec!["list.down", "open", "manage.default", "item.new", "back"],
         Mode::Jellyfin(j) if j.typing() => vec!["line.submit", "back"],
         Mode::Matrix(m) => m.hint_actions(),
         Mode::Jellyfin(_) => vec![
@@ -2625,6 +2626,7 @@ fn outbox_what(r: &solidified_store::OutboxRow) -> String {
         OutboxKind::SavedSearchDelete => "remove a saved search".into(),
         OutboxKind::NpAudience => format!("show now playing to: {}", r.body),
         OutboxKind::Setting => format!("setting {}: {}", r.target, r.body),
+        OutboxKind::ManageDefault => format!("make channel {} the default", r.body),
         OutboxKind::MxSend => format!("Matrix message: {}", r.body),
     }
 }
@@ -2753,6 +2755,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App, main: Rect) {
         Mode::Directory(_) => super::directory::draw(f, app, main),
         Mode::Photos(_) => super::photos::draw(f, app, main),
         Mode::Bookmarks(_) => super::bookmarks::draw(f, app, main),
+        Mode::Manage(_) => super::manage::draw(f, app, main),
         Mode::Jellyfin(_) => super::jellyfin::draw(f, app, main),
         Mode::Sheet(_) => super::sheet::draw(f, app, main),
         Mode::Matrix(_) => super::matrix::draw(f, app, main),

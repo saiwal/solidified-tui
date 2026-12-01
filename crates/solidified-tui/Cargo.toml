@@ -4,6 +4,8 @@ description = "Terminal client for Hubzilla-Solidified: tui, daemon and CLI."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 solidified-api.workspace = true

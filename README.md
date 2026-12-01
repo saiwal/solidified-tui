@@ -15,7 +15,15 @@ An offline-first terminal client for [Hubzilla](https://hubzilla.org) hubs that 
 
 ## Install
 
-You need Rust 1.89 or newer (stable).
+Arch Linux: `yay -S solidified-tui-bin` (AUR). Prebuilt binaries for Linux (x86_64, aarch64) and macOS (Intel, Apple Silicon) are on the
+[releases page](https://github.com/saiwal/solidified-tui/releases), with an installer that puts
+the binary in `~/.local/bin`:
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/saiwal/solidified-tui/releases/latest/download/solidified-tui-installer.sh | sh
+```
+
+From source (Rust 1.96 or newer, stable):
 
 ```sh
 git clone https://github.com/saiwal/solidified-tui
@@ -30,7 +38,7 @@ Linux, an OS keyring is required (Secret Service, e.g. GNOME Keyring or KWallet)
 
 ```sh
 solidified-tui login hub.example.org --user alice   # prompts for the password
-solidified-tui daemon &                              # background sync + notifications
+solidified-tui daemon install                        # background sync + notifications, at login
 solidified-tui                                       # open the UI
 ```
 
@@ -45,6 +53,7 @@ you can read cached content and queue writes, and a banner shows that you are of
 | `login <hub> --user <name> [--password-stdin]` | Log in; credentials go to the keyring |
 | `logout [channel[@host]]` | Forget an account's credentials (cached posts stay) |
 | `daemon` | Run the sync daemon in the foreground (log: `<data dir>/daemon.log`) |
+| `daemon install` / `uninstall` | Start the daemon at login (systemd user unit / launchd agent) |
 | `sync` | Send queued actions and fetch new content now |
 | `post [text\|-]` | Queue a post (BBCode; `-` or no text reads stdin) |
 | `status` | Daemon state and queued or failed actions |
@@ -141,8 +150,14 @@ copies, and a mass-delete guard holds large deletions until you run
 
 ## Status
 
-Developed and tested on Linux. macOS should work but is untested. Not built yet: Windows IPC (the daemon), `daemon install`
-(systemd/launchd units), OAuth2 login and packaging.
+Developed and tested on Linux. macOS should work but is untested. Not built yet: Windows IPC (the daemon)
+and OAuth2 login.
+
+Releases: `dist` (`dist-workspace.toml`, `.github/workflows/release.yml`). Bump the workspace
+version, then push a `vX.Y.Z` tag; CI builds the archives and the installer and publishes the
+GitHub release. `dist plan` shows what a tag would build. Then update the AUR package
+`solidified-tui-bin`: `scripts/aur-bump.sh X.Y.Z` (sets the version, checksums and `.SRCINFO` in
+`packaging/aur/`), and push both files to the AUR repo.
 
 ## Development
 

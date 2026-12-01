@@ -28,6 +28,8 @@ pub enum Module {
     Directory,
     Photos,
     Bookmarks,
+    /// The account's channels (`/manage`; hidden from the nav, like the web's).
+    Manage,
     Jellyfin,
     /// Sections only (`tui/sheet.rs`), like Admin.
     Settings,
@@ -56,6 +58,7 @@ impl Module {
             Module::Directory => "Directory",
             Module::Photos => "Photos",
             Module::Bookmarks => "Bookmarks",
+            Module::Manage => "Channels",
             Module::Jellyfin => "Jellyfin",
             Module::Settings => "Settings",
             Module::Admin => "Admin",
@@ -86,6 +89,7 @@ impl Module {
             Module::Directory => "directory",
             Module::Photos => "photos",
             Module::Bookmarks => "bookmarks",
+            Module::Manage => "manage",
             Module::Jellyfin => "jellyfin",
             Module::Settings => "settings",
             Module::Admin => "admin",
@@ -114,6 +118,7 @@ impl Module {
             "directory" => Module::Directory,
             "photos" => Module::Photos,
             "bookmarks" => Module::Bookmarks,
+            "manage" => Module::Manage,
             "jellyfin" => Module::Jellyfin,
             "settings" => Module::Settings,
             "admin" => Module::Admin,

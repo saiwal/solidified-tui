@@ -9,6 +9,7 @@ mod draw;
 mod editor;
 mod jellyfin;
 mod keymap;
+mod manage;
 mod matrix;
 mod nav;
 mod netfilter;
@@ -184,6 +185,8 @@ enum Mode {
     Directory(directory::Dir),
     Photos(photos::Photos),
     Bookmarks(bookmarks::Bm),
+    /// The channels page: selected row.
+    Manage(usize),
     Jellyfin(jellyfin::Jf),
     /// A settings or admin section.
     Sheet(sheet::Sheet),
@@ -682,6 +685,7 @@ impl App {
             Mode::Directory(d) => vec![d.doc()],
             Mode::Photos(p) => vec![p.doc()],
             Mode::Bookmarks(_) => vec!["bookmarks".into()],
+            Mode::Manage(_) => vec!["manage".into()],
             Mode::Jellyfin(_) => vec!["jf_np".into()],
             Mode::Sheet(s) => s.doc().into_iter().collect(),
             Mode::Feed if self.stream == "pubstream" => vec!["pubstream".into()],
@@ -1132,6 +1136,7 @@ impl App {
             Mode::Directory(_) => Module::Directory,
             Mode::Photos(_) => Module::Photos,
             Mode::Bookmarks(_) => Module::Bookmarks,
+            Mode::Manage(_) => Module::Manage,
             Mode::Jellyfin(_) => Module::Jellyfin,
             Mode::Sheet(s) => s.module,
             Mode::Matrix(_) => Module::Direct,
@@ -1225,6 +1230,11 @@ impl App {
             Module::Photos => {
                 if !matches!(self.mode, Mode::Photos(_)) {
                     self.mode = Mode::Photos(photos::Photos::new());
+                }
+            }
+            Module::Manage => {
+                if !matches!(self.mode, Mode::Manage(_)) {
+                    self.mode = Mode::Manage(0);
                 }
             }
             Module::Bookmarks => {
@@ -1517,6 +1527,9 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>)
             Msg::Input(_) => {} // resize: just redraw
             Msg::Daemon(v) => match v["event"].as_str() {
                 Some("changed") => {
+                    if v["resource"] == "accounts" {
+                        app.accounts_changed(&v)?;
+                    }
                     app.reload()?;
                     if v["resource"] == "jellyfin" {
                         app.jf_want();
@@ -1923,6 +1936,7 @@ impl App {
             Mode::Directory(_) => return self.directory_act(a),
             Mode::Photos(_) => return self.photos_act(a),
             Mode::Bookmarks(_) => return self.bookmarks_act(a),
+            Mode::Manage(_) => return self.manage_act(a),
             Mode::Jellyfin(_) => return self.jellyfin_act(a),
             Mode::Sheet(_) => return self.sheet_act(a),
             Mode::Matrix(_) => return self.matrix_act(a),

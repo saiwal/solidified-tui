@@ -1,0 +1,31 @@
+# Maintainer: Saiwal <sk at utsukta dot org>
+# Binary package: repackages the GitHub release built by `dist` (see README "Status").
+# Bump with scripts/aur-bump.sh, never by hand.
+pkgname=solidified-tui-bin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Offline-first terminal client for Hubzilla hubs running the Solidified theme"
+arch=('x86_64' 'aarch64')
+url="https://github.com/saiwal/solidified-tui"
+license=('MIT')
+depends=('gcc-libs' 'glibc')
+optdepends=(
+  'org.freedesktop.secrets: keyring for sessions (gnome-keyring, kwallet, keepassxc)'
+  'mpv: Jellyfin player'
+  'xdg-utils: open links in the browser'
+)
+provides=('solidified-tui')
+conflicts=('solidified-tui')
+options=('!strip' '!debug')
+_rel="$url/releases/download/v$pkgver"
+source_x86_64=("$pkgname-$pkgver-x86_64.tar.xz::$_rel/solidified-tui-x86_64-unknown-linux-gnu.tar.xz")
+source_aarch64=("$pkgname-$pkgver-aarch64.tar.xz::$_rel/solidified-tui-aarch64-unknown-linux-gnu.tar.xz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  cd "solidified-tui-$CARCH-unknown-linux-gnu"
+  install -Dm755 solidified-tui -t "$pkgdir/usr/bin"
+  install -Dm644 LICENSE -t "$pkgdir/usr/share/licenses/$pkgname"
+  install -Dm644 README.md -t "$pkgdir/usr/share/doc/$pkgname"
+}

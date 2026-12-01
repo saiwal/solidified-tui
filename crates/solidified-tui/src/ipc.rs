@@ -4,6 +4,8 @@
 //! Requests:  `{"v":1,"id":N,"op":"ping"|"status"|"sync_now"|"flush"|"subscribe_events"}`;
 //! also `fetch_thread {uuid}`, `confirm_deletes`, `chat_watch {hub, channel, room?}` (`{}` closes chat),
 //! `fetch_docs {hub, channel, docs: [names]}` (widget data, see `solidified_sync::widget_doc_path`).
+//! `add_channel {hub, channel, nick}` (sign in another channel of that hub account; answered by a
+//! `changed` event with `resource: "accounts"` and `added` or `error`).
 //! Responses: `{"v":1,"id":N,"ok":true,"data":…}` or `{"v":1,"id":N,"ok":false,"error":"…"}`
 //! Events (after `subscribe_events`): `{"v":1,"event":"changed"|"status",…}`
 //!
