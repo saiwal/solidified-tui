@@ -93,14 +93,13 @@ async fn send<A: AuthProvider>(
                 // Target: "" a plain post, `{…}` a post with options
                 // (audience, poll, …), `[…]` a DM's recipients.
                 None if !row.target.starts_with('[') => {
-                    let opts: Value = match row.target.as_str() {
+                    let mut opts: Value = match row.target.as_str() {
                         "" => json!({}),
                         t => serde_json::from_str(t)
                             .map_err(|e| ApiError::Invalid(format!("post options: {e}")))?,
                     };
-                    client
-                        .create_post(&row.title, &row.body, &opts, key)
-                        .await?
+                    let body = upload_files(client, store, acct, row, &mut opts).await?;
+                    client.create_post(&row.title, &body, &opts, key).await?
                 }
                 None => {
                     let to: Vec<String> = serde_json::from_str(&row.target)
@@ -109,6 +108,7 @@ async fn send<A: AuthProvider>(
                 }
             };
             store.finish_post(acct, row.id, &item_row(&server))?;
+            remove_files(&row.target);
         }
         OutboxKind::Comment => {
             let found = match row.state {
@@ -683,10 +683,72 @@ async fn find_post<A: AuthProvider>(
 
 fn is_ours(item: &Item, acct: &Account, row: &OutboxRow) -> bool {
     let host = acct.hub.split("://").nth(1).unwrap_or(&acct.hub);
+    let (theirs, ours) = (fingerprint(&item.body), fingerprint(&row.body));
     item.author.address == format!("{}@{host}", acct.channel)
         && item.created.as_str() >= row.lookup_since.as_str()
         && item.title.trim() == row.title.trim()
-        && fingerprint(&item.body) == fingerprint(&row.body)
+        // Attached photos add their file names after the text.
+        && (theirs == ours || (has_files(&row.target) && theirs.starts_with(&ours)))
+}
+
+fn has_files(target: &str) -> bool {
+    target.starts_with('{') && target.contains("\"files\"")
+}
+
+/// Uploads a post's attachments (target `{"files": [{"path"}, …]}`, copies
+/// the TUI made in the data dir) that aren't up yet, recording each one's
+/// BBCode in the row as it lands, and returns the body with them appended.
+/// `files` is taken out of `opts`.
+async fn upload_files<A: AuthProvider>(
+    client: &Client<A>,
+    store: &Store,
+    acct: &Account,
+    row: &OutboxRow,
+    opts: &mut Value,
+) -> Result<String, SyncError> {
+    let Some(mut files) = opts.as_object_mut().and_then(|o| o.remove("files")) else {
+        return Ok(row.body.clone());
+    };
+    let n = files.as_array().map_or(0, Vec::len);
+    let mut tags = Vec::new();
+    for i in 0..n {
+        let f = &mut files[i];
+        if f["bb"].as_str().is_none() {
+            let path = std::path::PathBuf::from(f["path"].as_str().unwrap_or(""));
+            let gone = |e: std::io::Error| ApiError::Invalid(format!("{}: {e}", path.display()));
+            let file = tokio::fs::File::open(&path).await.map_err(gone)?;
+            let len = file.metadata().await.map_err(gone)?.len();
+            let name = path
+                .file_name()
+                .map_or("file".into(), |s| s.to_string_lossy().into_owned());
+            let bb = client.wall_attach(&acct.channel, &name, file, len).await?;
+            f["bb"] = bb.into();
+            let mut t = opts.clone();
+            t["files"] = files.clone();
+            store.set_target(row.id, &t.to_string())?;
+        }
+        tags.push(files[i]["bb"].as_str().unwrap_or("").to_owned());
+    }
+    Ok([row.body.as_str()]
+        .into_iter()
+        .chain(tags.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Deletes a sent post's attachment copies and their folder.
+fn remove_files(target: &str) {
+    if !has_files(target) {
+        return;
+    }
+    let v: Value = serde_json::from_str(target).unwrap_or_default();
+    for f in v["files"].as_array().into_iter().flatten() {
+        let p = std::path::Path::new(f["path"].as_str().unwrap_or(""));
+        let _ = std::fs::remove_file(p);
+        if let Some(d) = p.parent() {
+            let _ = std::fs::remove_dir(d); // only once empty
+        }
+    }
 }
 
 /// Text as the user sees it, so the hub's save-time rewriting (linkified tags and

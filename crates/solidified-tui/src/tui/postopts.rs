@@ -71,6 +71,8 @@ static POST: &[Field] = &[
     f("pollFor", "Poll open for", FieldKind::Number),
     f("pollUnit", "Poll unit", FieldKind::Choice(UNITS)),
     f("pollMultiple", "Several answers", FieldKind::Bool),
+    // Local paths split by ";": uploaded when the post is sent (`files`).
+    f("files", "Files", FieldKind::Text),
 ];
 static ARTICLE_NEW: &[Field] = &[
     AUDIENCE,
@@ -517,6 +519,10 @@ pub fn line(app: &App, kind: Kind, opts: &Value) -> Option<(String, String)> {
     if opts["poll"].is_object() {
         rest.push("poll".into());
     }
+    let n = files(opts).len();
+    if n > 0 {
+        rest.push(format!("📎 {n} file{}", if n == 1 { "" } else { "s" }));
+    }
     if !s(opts, "commitMsg").is_empty() {
         rest.push(format!("“{}”", s(opts, "commitMsg")));
     }
@@ -547,9 +553,10 @@ pub fn placeholder(key: &str) -> &'static str {
     match key {
         "expiry" | "publishAt" => "YYYY-MM-DD HH:MM",
         "category" => "a, b",
-        "slug" => "from the title",
+        "slug" => "url-slug, blank uses the id",
         "pollAnswers" => "yes; no; maybe",
         "pollFor" => "1",
+        "files" => "~/photo.jpg; ~/notes.pdf",
         _ => "",
     }
 }
@@ -594,6 +601,7 @@ pub fn set_field(
             .parse::<u64>()
             .map(Value::from)
             .map_err(|_| format!("{}: a number, please.", fl.label))?,
+        _ if fl.key == "files" => file_list(t)?.join("; ").into(),
         _ if fl.key == "pollAnswers" => t
             .split(';')
             .map(str::trim)
@@ -603,6 +611,38 @@ pub fn set_field(
         _ => t.into(),
     };
     from_form(kind, &keys_of(fields), opts, &c)
+}
+
+/// The attachments' paths (absolute, checked when typed).
+pub fn files(opts: &Value) -> Vec<String> {
+    s(opts, "files")
+        .split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Typed paths (split by ";", `~/` for home) as absolute paths of files
+/// that exist, or which one doesn't.
+fn file_list(t: &str) -> Result<Vec<String>, String> {
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    t.split(';')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let path = match (p.strip_prefix("~/"), &home) {
+                (Some(rest), Some(h)) => h.join(rest),
+                _ => p.into(),
+            };
+            if !path.is_file() {
+                return Err(format!("Files: no file at {p}"));
+            }
+            std::path::absolute(&path)
+                .map(|a| a.to_string_lossy().into_owned())
+                .map_err(|e| format!("Files: {p}: {e}"))
+        })
+        .collect()
 }
 
 /// A yes/no or pick-one field flipped to its next value.

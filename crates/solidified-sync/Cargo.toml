@@ -11,7 +11,7 @@ solidified-store.workspace = true
 solidified-render.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["time"] }
+tokio = { workspace = true, features = ["time", "fs"] }
 
 [dev-dependencies]
 reqwest.workspace = true

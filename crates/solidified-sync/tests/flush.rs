@@ -459,3 +459,89 @@ async fn a_new_dm_goes_to_its_recipients_only_and_stays_among_dms() {
     assert_eq!(drafts[0].0, r#"dm:["h1","h2"]"#);
     assert!(h.store.stream(&h.acct, "direct", 10, 0).unwrap().len() == 1);
 }
+
+#[tokio::test]
+async fn attachments_upload_once_then_ride_in_the_post() {
+    use wiremock::matchers::body_string_contains;
+    let mut h = setup(Duration::from_secs(5)).await;
+    let a = addr(&h);
+    let dir = std::env::temp_dir().join(format!("sut-attach-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (fa, fb) = (dir.join("a.txt"), dir.join("b.txt"));
+    std::fs::write(&fa, "aaa").unwrap();
+    std::fs::write(&fb, "bbb").unwrap();
+    let opts = json!({"scope": "contacts", "files": [{"path": fa}, {"path": fb}]});
+    h.store
+        .enqueue(
+            &h.acct,
+            &Action::Post {
+                title: String::new(),
+                body: "see files".into(),
+                opts: opts.to_string(),
+            },
+        )
+        .unwrap();
+
+    // First flush: a.txt lands, b.txt fails; a.txt's tag is kept.
+    Mock::given(method("POST"))
+        .and(path("/wall_attach/alice"))
+        .and(body_string_contains("filename=\"a.txt\""))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"message": "[attachment]ha,0[/attachment]"})),
+        )
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/wall_attach/alice"))
+        .and(body_string_contains("filename=\"b.txt\""))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .mount(&h.server)
+        .await;
+    let r = flush_outbox(&h.client, &mut h.store, &h.acct, NOW)
+        .await
+        .unwrap();
+    // A 5xx may hide a stored file, never a stored post: the post goes
+    // "unknown", is looked for first, then sent.
+    assert_eq!((r.sent, r.unknown), (0, 1));
+    let row = &h.store.outbox_open(&h.acct).unwrap()[0];
+    assert!(row.target.contains("[attachment]ha,0"), "{}", row.target);
+
+    // Second flush: not on the hub, so only b.txt uploads, then the post
+    // carries both tags.
+    Mock::given(method("GET"))
+        .and(path("/spa/network"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [], "meta": {"offset": 0, "limit": 10, "count": 0, "root_count": 0, "has_more": false}
+        })))
+        .mount(&h.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/wall_attach/alice"))
+        .and(body_string_contains("filename=\"b.txt\""))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"message": "[attachment]hb,0[/attachment]"})),
+        )
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/spa/item"))
+        .and(body_string_contains(
+            r#""body":"see files\n[attachment]ha,0[/attachment]\n[attachment]hb,0[/attachment]""#,
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"post": server_item("p-srv", "see files", "2026-01-01 00:00:00", &a, false, 0), "comments": []}
+        })))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    let r = flush_outbox(&h.client, &mut h.store, &h.acct, NOW + UNKNOWN_DELAY + 1)
+        .await
+        .unwrap();
+    assert_eq!((r.sent, r.failed), (1, 0));
+    assert!(!fa.exists() && !fb.exists() && !dir.exists());
+}

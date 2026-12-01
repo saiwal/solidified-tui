@@ -286,6 +286,35 @@ pub fn post_menu(it: &ItemRow, in_window: bool, dislike: bool) -> Popup {
 }
 
 impl App {
+    /// Copies a post's attachments into `<data>/outbox-files/<n>/` so the
+    /// queued post still has them if the originals move; flush uploads the
+    /// copies and deletes them once the post is on the hub. As the outbox
+    /// target's `files` entries.
+    // ponytail: copies of a post discarded from the outbox stay behind;
+    // sweep outbox-files for dirs no open row names if that ever adds up.
+    fn stage_files(&self, paths: &[String]) -> Result<Vec<Value>, String> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir = self
+            .media_dir
+            .with_file_name("outbox-files")
+            .join(stamp.to_string());
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        paths
+            .iter()
+            .map(|p| {
+                let src = std::path::Path::new(p);
+                let to = dir.join(src.file_name().unwrap_or_default());
+                std::fs::copy(src, &to).map_err(|e| format!("{p}: {e}"))?;
+                Ok(serde_json::json!({"path": to.to_string_lossy()}))
+            })
+            .collect()
+    }
+
     fn push_win(&mut self, kind: WinKind, mode: WinMode) {
         self.next_win += 1;
         let id = self.next_win;
@@ -981,7 +1010,16 @@ impl App {
                     ),
                     None => {
                         let title = title.text().trim().to_owned();
-                        match super::postopts::request(&opts, super::postopts::default_mode(self)) {
+                        let r =
+                            super::postopts::request(&opts, super::postopts::default_mode(self))
+                                .and_then(|mut r| {
+                                    let f = self.stage_files(&super::postopts::files(&opts))?;
+                                    if !f.is_empty() {
+                                        r["files"] = f.into();
+                                    }
+                                    Ok(r)
+                                });
+                        match r {
                             Ok(r) => (
                                 Action::Post {
                                     title,

@@ -778,6 +778,8 @@ impl<A: AuthProvider> Client<A> {
         if let Some(x) = extra {
             let mut x = x.clone();
             if let Some(o) = x.as_object_mut() {
+                // Local file paths (the terminal's attachments) stay local.
+                o.remove("files");
                 for k in ["summary", "slug", "category"] {
                     if let Some(v) = o.remove(k) {
                         b[k] = v;
@@ -873,6 +875,50 @@ impl<A: AuthProvider> Client<A> {
             .request_with_key(Method::POST, "/spa/item", Some(&req), Some(key))
             .await?;
         item_from(field(v, "/data/post")?)
+    }
+
+    /// `POST /wall_attach/<nick>` (core's `Module/Wall_attach.php`, not
+    /// `/spa`; the web's `wallAttach`): uploads one file into the channel's
+    /// storage, visible to the channel only until a post that carries it is
+    /// saved (`fix_attached_permissions` then gives it the post's ACL).
+    /// Returns core's BBCode for it: `[zrl…][zmg…]` for a photo, else
+    /// `[attachment]hash,rev[/attachment]` (after a player tag for media).
+    /// Not idempotent: each call stores another copy.
+    pub async fn wall_attach(
+        &self,
+        nick: &str,
+        name: &str,
+        file: impl Into<reqwest::Body>,
+        len: u64,
+    ) -> Result<String, ApiError> {
+        let part = reqwest::multipart::Part::stream_with_length(file.into(), len)
+            .file_name(name.to_owned());
+        let form = reqwest::multipart::Form::new().part("userfile", part);
+        let resp = self
+            .http
+            .post(self.hub.url(&format!("/wall_attach/{nick}")))
+            .headers(self.auth.headers(false).await?)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(ApiError::from_reqwest)?;
+        self.auth.observe(resp.headers());
+        let status = resp.status();
+        let bytes = resp.bytes().await.map_err(ApiError::from_reqwest)?;
+        // Core answers a refusal (no permission, over quota, too large) with
+        // an empty 200 (`killme()`), so no message is a refusal.
+        let v = if status.is_success() && bytes.trim_ascii().is_empty() {
+            Value::Null
+        } else {
+            classify(status, None, &bytes)?
+        };
+        match v["message"].as_str() {
+            Some(m) if !m.trim().is_empty() => Ok(m.trim().to_owned()),
+            _ => Err(ApiError::Rejected {
+                status: status.as_u16(),
+                message: format!("the hub refused {name:?} (storage permission, quota or size)"),
+            }),
+        }
     }
 
     /// `POST /spa/item` with only `contact_allow`: a new direct message

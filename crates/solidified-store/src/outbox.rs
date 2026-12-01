@@ -1153,6 +1153,16 @@ impl Store {
         )
     }
 
+    /// Rewrites a row's target while it is being sent (a post records its
+    /// uploaded attachments there, so a retry doesn't upload them again).
+    pub fn set_target(&self, id: i64, target: &str) -> Result<(), Error> {
+        self.conn.execute(
+            "UPDATE outbox SET target = ?2 WHERE id = ?1",
+            params![id, target],
+        )?;
+        Ok(())
+    }
+
     pub fn set_retry(&self, id: i64, next_at: i64, error: &str) -> Result<(), Error> {
         self.set_state(id, OutboxState::RetryWait, next_at, error)
     }
