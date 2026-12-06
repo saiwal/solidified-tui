@@ -32,6 +32,9 @@ pub struct WidgetDef {
     pub multi: bool,
     /// Essential page content: can't be removed (the web re-adds it).
     pub locked: bool,
+    /// Width in 12ths in the grid slots when the user picked none (the
+    /// web's `defaultSpan`; 12: full width).
+    pub span: u8,
 }
 
 pub fn def(id: &str) -> Option<&'static WidgetDef> {
@@ -70,6 +73,7 @@ pub fn slot(layout: Option<&Value>, module: &str, slot: &str) -> Vec<Placed> {
             n: 0,
             key: def.id.to_owned(),
             config: Value::Null,
+            span: def.span,
         })
         .collect();
     out.extend(entries(layout, module, slot).0.iter().filter_map(|e| {
@@ -79,6 +83,7 @@ pub fn slot(layout: Option<&Value>, module: &str, slot: &str) -> Vec<Placed> {
             n: 0,
             key: e["key"].as_str().unwrap_or(def.id).to_owned(),
             config: e["config"].clone(),
+            span: span(e, def),
         })
     }));
     out
@@ -93,6 +98,52 @@ pub struct Placed {
     pub n: u8,
     pub key: String,
     pub config: Value,
+    /// Width in 12ths in the grid slots (header, contentTop, footer).
+    pub span: u8,
+}
+
+/// The widths the editor offers, as the web's `SPAN_OPTIONS`.
+pub const SPANS: [u8; 6] = [12, 9, 8, 6, 4, 3];
+
+/// An entry's width: its `span` when valid (1–12, as the web's
+/// `parseEntry`), else the widget's default.
+pub fn span(e: &Value, def: &WidgetDef) -> u8 {
+    e["span"]
+        .as_u64()
+        .filter(|s| (1..=12).contains(s))
+        .map_or(def.span, |s| s as u8)
+}
+
+/// The entry with the next width in `SPANS`, as the web's `setSpan` saves
+/// it: an object entry, `span` left out when it is the widget's default.
+pub fn next_span(e: &Value, def: &WidgetDef) -> Value {
+    let cur = span(e, def);
+    let i = SPANS.iter().position(|&s| s == cur).map_or(0, |i| i + 1);
+    let next = SPANS[i % SPANS.len()];
+    let mut o = serde_json::json!({
+        "id": def.id,
+        "key": e["key"].as_str().unwrap_or(def.id),
+    });
+    if !e["config"].is_null() {
+        o["config"] = e["config"].clone();
+    }
+    if next != def.span {
+        o["span"] = next.into();
+    }
+    o
+}
+
+/// "full", "3/4", "2/3", "1/2", "1/3", "1/4", or "n/12".
+pub fn span_label(s: u8) -> String {
+    match s {
+        12 => "full".into(),
+        9 => "3/4".into(),
+        8 => "2/3".into(),
+        6 => "1/2".into(),
+        4 => "1/3".into(),
+        3 => "1/4".into(),
+        n => format!("{n}/12"),
+    }
 }
 
 /// Identifies a placed widget on the current page (focus, selection).
@@ -210,10 +261,22 @@ pub enum Kind {
     Heatmap,
     Events,
     Profile,
+    /// The profile page's: everything the profile has.
+    ProfileFull,
+    /// Someone's connections (`/spa/profile/:nick/connections`).
+    ViewConns,
     Tags,
     Categories,
     Archive,
     Popular,
+    // The site info page's (`/spa/siteinfo`, `modules/siteinfo/widgets`).
+    SiteHeader,
+    SiteAbout,
+    SiteAdmin,
+    SiteClasses,
+    SiteAddons,
+    SiteThemes,
+    SiteFederation,
     // Per-placement widgets: each layout entry carries its own settings.
     Links,
     Html,
@@ -253,10 +316,19 @@ pub fn kind(id: &str) -> Kind {
         "channel.activity_heatmap" => Kind::Heatmap,
         "hq.upcoming_events" => Kind::Events,
         "channel.details" => Kind::Profile,
+        "profile.content" => Kind::ProfileFull,
+        "viewconnections.content" => Kind::ViewConns,
         "channel.tags" => Kind::Tags,
         "channel.categories" => Kind::Categories,
         "channel.archive" => Kind::Archive,
         "channel.popular" => Kind::Popular,
+        "siteinfo.header" => Kind::SiteHeader,
+        "siteinfo.about" => Kind::SiteAbout,
+        "siteinfo.admin" => Kind::SiteAdmin,
+        "siteinfo.service_classes" => Kind::SiteClasses,
+        "siteinfo.addons" => Kind::SiteAddons,
+        "siteinfo.themes" => Kind::SiteThemes,
+        "siteinfo.federation" => Kind::SiteFederation,
         "notepad.tags" => Kind::Tags,
         "notepad.categories" => Kind::Categories,
         "notepad.archive" => Kind::Archive,
@@ -318,6 +390,8 @@ pub enum Act {
     Pomodoro(String),
     /// Mark a task (its ref as JSON) done, or not.
     Task(String, bool),
+    /// Opens a terminal page.
+    Go(super::nav::Module),
 }
 
 /// How the hub names a task in writes (`calendar/api/tasks.ts` `taskRef`).
@@ -426,11 +500,19 @@ pub fn doc(kind: Kind) -> Option<&'static str> {
         Kind::Quotas => "account",
         Kind::Heatmap => "activity",
         Kind::Events => "events",
-        Kind::Profile => "profile",
+        Kind::Profile | Kind::ProfileFull => "profile",
+        Kind::ViewConns => "viewconnections",
         Kind::Tags => "tags",
         Kind::Categories => "categories",
         Kind::Archive => "archive",
         Kind::Popular => "popular",
+        Kind::SiteHeader
+        | Kind::SiteAbout
+        | Kind::SiteAdmin
+        | Kind::SiteClasses
+        | Kind::SiteAddons
+        | Kind::SiteThemes
+        | Kind::SiteFederation => "siteinfo",
         _ => return None,
     })
 }
@@ -463,8 +545,9 @@ impl Pic {
 
 /// Avatar width in cells (2 rows tall: about square).
 pub const AVATAR_W: u16 = 4;
-/// Banner height in rows.
-pub const BANNER_H: u16 = 5;
+/// Banner height in rows: about the web's 2.4:1 cover in a sidebar-wide
+/// widget (34 cells at the usual 1:2 cell shape); cropped to fill.
+pub const BANNER_H: u16 = 7;
 
 impl Row {
     /// Sets an avatar, if the hub gave a web URL for one.
@@ -1061,6 +1144,29 @@ fn civil(z: i64) -> (i64, u32, u32) {
 }
 
 /// Bytes the way the web's `humanBytes` shows them.
+/// Text width of a widget row on a wide page (TUI-DESIGN's 76-column
+/// measure, less the row's indent).
+const MEASURE: usize = 72;
+
+/// Greedy word wrap; blank text gives no lines.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for w in text.split_whitespace() {
+        if !cur.is_empty() && cur.chars().count() + 1 + w.chars().count() > width {
+            out.push(std::mem::take(&mut cur));
+        }
+        if !cur.is_empty() {
+            cur.push(' ');
+        }
+        cur.push_str(w);
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
 fn bytes(n: f64) -> String {
     let mut v = n;
     for unit in ["B", "KB", "MB", "GB"] {
@@ -1201,6 +1307,108 @@ fn doc_rows(kind: Kind, d: &Value, hub: &str, today: i64) -> Vec<Row> {
                 }
             })
             .collect(),
+        Kind::SiteHeader if !d.is_null() => {
+            let reg = match d["registration"].as_i64() {
+                Some(0) => "registration closed",
+                Some(1) => "registration needs approval",
+                _ => "registration open",
+            };
+            vec![Row {
+                strong: true,
+                ..row(
+                    str_of(d, "site_name"),
+                    match d["version"].as_str() {
+                        Some(v) => format!("Hubzilla {v} · {reg}"),
+                        None => reg.to_owned(),
+                    },
+                    Act::Info,
+                )
+            }]
+        }
+        Kind::SiteAbout | Kind::SiteAdmin => {
+            let k = if kind == Kind::SiteAbout {
+                "site_about"
+            } else {
+                "admin_about"
+            };
+            solidified_render::plain_text(&str_of(d, k))
+                .lines()
+                .flat_map(|l| wrap_words(l, MEASURE))
+                .map(|l| row(l, "", Act::Info))
+                .collect()
+        }
+        Kind::SiteClasses => list(&d["service_classes"])
+            .iter()
+            .map(|c| {
+                let lim = |k: &str, f: &dyn Fn(f64) -> String| {
+                    c[k].as_f64().map_or("unlimited".into(), f)
+                };
+                let n = |x: f64| format!("{x:.0}");
+                Row {
+                    strong: c["is_default"] == true,
+                    ..row(
+                        format!(
+                            "{}{}",
+                            str_of(c, "name"),
+                            if c["is_default"] == true {
+                                " (default)"
+                            } else {
+                                ""
+                            }
+                        ),
+                        format!(
+                            "storage {} · channels {} · posts {}{}",
+                            lim("storage_total", &bytes),
+                            lim("total_channels", &n),
+                            lim("total_items", &n),
+                            c["price"]
+                                .as_f64()
+                                .map(|p| format!(" · price {p}"))
+                                .unwrap_or_default()
+                        ),
+                        Act::Info,
+                    )
+                }
+            })
+            .collect(),
+        Kind::SiteAddons | Kind::SiteThemes => {
+            let k = if kind == Kind::SiteAddons {
+                "addons"
+            } else {
+                "themes"
+            };
+            let all: Vec<&str> = d[k]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            wrap_words(&all.join(", "), MEASURE)
+                .into_iter()
+                .map(|l| row(l, "", Act::Info))
+                .collect()
+        }
+        Kind::SiteFederation if !d.is_null() => {
+            let joined = |k: &str| {
+                list(&d[k])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let mut v = vec![row(
+                "Powered by Hubzilla",
+                str_of(d, "project_src"),
+                Act::Web(str_of(d, "project_link")),
+            )];
+            if !joined("federated").is_empty() {
+                v.push(row("Protocols", joined("federated"), Act::Info));
+            }
+            if !joined("blocked_sites").is_empty() {
+                v.push(row("Blocked sites", joined("blocked_sites"), Act::Info));
+            }
+            v
+        }
         Kind::Quotas => list(&d["quotas"])
             .iter()
             .filter_map(|q| {
@@ -1369,6 +1577,65 @@ fn doc_rows(kind: Kind, d: &Value, hub: &str, today: i64) -> Vec<Row> {
             }
             v
         }
+        Kind::ProfileFull if !d.is_null() => {
+            let mut v = doc_rows(Kind::Profile, d, hub, today);
+            for (label, key) in [
+                ("Hometown", "hometown"),
+                ("Gender", "gender"),
+                ("Birthday", "dob"),
+                ("Relationship", "marital"),
+                ("Sexual preference", "sexual"),
+                ("Political views", "politic"),
+                ("Religion", "religion"),
+                ("Interests", "interest"),
+                ("Likes", "likes"),
+                ("Dislikes", "dislikes"),
+                ("Music", "music"),
+                ("Books", "book"),
+                ("Television", "tv"),
+                ("Film and dance", "film"),
+                ("Love and romance", "romance"),
+                ("Work", "work"),
+                ("Education", "education"),
+                ("Contact", "contact"),
+                ("Other channels", "channels"),
+            ] {
+                let text = plain_text(&str_of(d, key));
+                if !text.is_empty() && text != "0000-00-00" {
+                    v.extend(
+                        wrap_words(&text, MEASURE)
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, l)| row(if i == 0 { label } else { "" }, l, Act::Info)),
+                    );
+                }
+            }
+            for c in list(&d["custom_fields"]) {
+                let text = str_of(&c, "value");
+                if !text.is_empty() {
+                    v.push(row(str_of(&c, "label"), text, Act::Info));
+                }
+            }
+            if d["hide_friends"] != true {
+                v.push(row(
+                    "Connections",
+                    d["connections"].as_i64().unwrap_or(0).to_string(),
+                    Act::Go(super::nav::Module::ViewConnections),
+                ));
+            }
+            v
+        }
+        Kind::ViewConns => list(&d["connections"])
+            .iter()
+            .map(|c| {
+                row(
+                    str_of(c, "name"),
+                    str_of(c, "address"),
+                    Act::Web(str_of(c, "url")),
+                )
+                .avatar(&str_of(c, "photo"))
+            })
+            .collect(),
         // Enter searches the cache for the term (the web filters the wall by it).
         Kind::Tags | Kind::Categories => {
             let (key, mark) = if kind == Kind::Tags {
@@ -1430,6 +1697,25 @@ pub fn saved_searches(doc: Option<&Value>) -> Vec<(String, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn width_cycles_like_the_webs_picker() {
+        let d = def("hq.drafts").expect("registered");
+        assert_eq!(d.span, 3);
+        // A plain entry becomes an object; 3 is the last width, so next is full.
+        let e = next_span(&Value::from("hq.drafts"), d);
+        assert_eq!(
+            e,
+            serde_json::json!({"id": "hq.drafts", "key": "hq.drafts", "span": 12})
+        );
+        // Settings are kept; back at the default the span is left out.
+        let k = serde_json::json!({"id": "hq.drafts", "key": "k", "config": {"n": 1}, "span": 4});
+        assert_eq!(
+            next_span(&k, d),
+            serde_json::json!({"id": "hq.drafts", "key": "k", "config": {"n": 1}})
+        );
+        assert_eq!(span(&serde_json::json!({"span": 13}), d), 3);
+    }
     use serde_json::json;
 
     fn ids(v: Vec<Placed>) -> Vec<&'static str> {
@@ -1617,6 +1903,12 @@ mod tests {
             ("2026", "  2026-11")
         );
         assert_eq!(kind("channel.feed_newspaper"), Kind::Content);
+    }
+
+    #[test]
+    fn wrap_words_breaks_at_spaces() {
+        assert_eq!(wrap_words("aa bb cc", 5), ["aa bb", "cc"]);
+        assert!(wrap_words("  ", 5).is_empty());
     }
 
     #[test]

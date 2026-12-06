@@ -21,7 +21,7 @@ pub use drafts::{DRAFT_TYPES, DraftPush, DraftRow, scope_of, slot_of};
 pub use files::{FileState, RootStatus};
 pub use items::{ItemRow, Sort};
 pub use notifications::{NotificationRow, notify_key, outbox_failed_key};
-pub use outbox::{Action, OutboxKind, OutboxRow, OutboxState, Verb};
+pub use outbox::{Action, OutboxKind, OutboxRow, OutboxState, Verb, dm_recipients};
 pub use rusqlite::Error;
 
 /// Schema migrations, applied in order; `PRAGMA user_version` = number applied.
@@ -237,6 +237,8 @@ const MIGRATIONS: &[&str] = &[
     // 10: pulled drafts were dated by the pull, not the hub's last edit.
     "UPDATE drafts SET updated_at = datetime(server_updated / 1000, 'unixepoch')
      WHERE server_updated > 0 AND dirty = 0;",
+    // 11: files to upload with an item (any kind), `[{path, bb?}]` JSON.
+    "ALTER TABLE outbox ADD COLUMN files TEXT NOT NULL DEFAULT '';",
 ];
 
 /// One `(hub, channel)` identity (ARCHITECTURE §3).

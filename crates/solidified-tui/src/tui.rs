@@ -3,17 +3,22 @@
 
 mod bookmarks;
 mod calendar;
+mod chatrooms;
 mod collection;
+mod connections;
 mod directory;
 mod draw;
 mod editor;
+mod help;
 mod jellyfin;
 mod keymap;
 mod manage;
 mod matrix;
+mod moderate;
 mod nav;
 mod netfilter;
 mod notepad;
+mod pages;
 mod palette;
 mod photos;
 mod post;
@@ -149,8 +154,8 @@ enum Mode {
     Files {
         scroll: u16,
     },
-    /// HQ: a page made only of widgets (no view of its own).
-    Hq,
+    /// A page made only of widgets, no view of its own (HQ, Site info).
+    Widgets(Module),
     /// Connections: filters, approve, connect (`n` opens `input`).
     /// Our channel's chat rooms.
     Chat {
@@ -187,6 +192,10 @@ enum Mode {
     Bookmarks(bookmarks::Bm),
     /// The channels page: selected row.
     Manage(usize),
+    /// The moderation queue (selected row).
+    Moderate(usize),
+    /// The hub's user docs.
+    Help(help::Help),
     Jellyfin(jellyfin::Jf),
     /// A settings or admin section.
     Sheet(sheet::Sheet),
@@ -539,8 +548,13 @@ impl App {
                 let top = entries[0].0.uuid.clone();
                 if let Some(t) = self.store.item(&a, &top)? {
                     let comments = self.store.thread(&a, &t.mid)?;
+                    // Keep the selected entry selected when comments arrive above it.
+                    let was = entries[(*sel).min(entries.len() - 1)].0.uuid.clone();
                     *entries = thread_entries(t, comments);
-                    *sel = (*sel).min(entries.len() - 1);
+                    *sel = entries
+                        .iter()
+                        .position(|e| e.0.uuid == was)
+                        .unwrap_or((*sel).min(entries.len() - 1));
                 }
             }
         }
@@ -677,7 +691,8 @@ impl App {
                 coll: collection::Coll::Webpages,
                 sel,
                 ..
-            } => std::iter::once("webpages".to_owned())
+            } => ["webpages".to_owned(), "widget_templates".to_owned()]
+                .into_iter()
                 .chain(collection::webpage_doc(self, *sel))
                 .collect(),
             Mode::Collection { coll, .. } => vec![coll.plural().into()],
@@ -686,6 +701,9 @@ impl App {
             Mode::Photos(p) => vec![p.doc()],
             Mode::Bookmarks(_) => vec!["bookmarks".into()],
             Mode::Manage(_) => vec!["manage".into()],
+            Mode::Connections { .. } => vec!["permcats".into()],
+            Mode::Moderate(_) => vec!["moderate".into()],
+            Mode::Help(h) => h.docs(self),
             Mode::Jellyfin(_) => vec!["jf_np".into()],
             Mode::Sheet(s) => s.doc().into_iter().collect(),
             Mode::Feed if self.stream == "pubstream" => vec!["pubstream".into()],
@@ -897,10 +915,15 @@ impl App {
     }
 
     fn enqueue(&mut self, action: Action) -> Result<()> {
+        self.enqueue_files(action, "")
+    }
+
+    /// Queues an action with files to upload with it (`OutboxRow::files`).
+    fn enqueue_files(&mut self, action: Action, files: &str) -> Result<()> {
         let Some(a) = self.acct().cloned() else {
             return Ok(());
         };
-        self.store.enqueue(&a, &action)?;
+        self.store.enqueue_files(&a, &action, files)?;
         self.reload()?;
         self.kick();
         if matches!(self.daemon, Daemon::NotRunning) {
@@ -962,7 +985,7 @@ impl App {
         }
         order.extend(w(&p.left_bottom));
         order.extend(w(&p.top));
-        if !matches!(self.mode, Mode::Hq) {
+        if !matches!(self.mode, Mode::Widgets(_)) {
             order.push(Focus::Main);
         }
         order.extend(w(&p.footer));
@@ -1100,6 +1123,10 @@ impl App {
                 self.focus = Focus::Main;
                 self.open_thread(it)?;
             }
+            Act::Go(m) => {
+                self.focus = Focus::Main;
+                self.open_module(m)?;
+            }
             Act::Compose => {
                 self.focus = Focus::Main;
                 self.new_post()?;
@@ -1120,7 +1147,7 @@ impl App {
     /// The view the main column shows (overlays count as the view under them).
     fn module(&self) -> Module {
         match &self.mode {
-            Mode::Hq => Module::Hq,
+            Mode::Widgets(m) => *m,
             Mode::Calendar(_) => Module::Calendar,
             Mode::Notepad { .. } => Module::Notepad,
             Mode::Collection {
@@ -1137,6 +1164,8 @@ impl App {
             Mode::Photos(_) => Module::Photos,
             Mode::Bookmarks(_) => Module::Bookmarks,
             Mode::Manage(_) => Module::Manage,
+            Mode::Moderate(_) => Module::Moderate,
+            Mode::Help(_) => Module::Help,
             Mode::Jellyfin(_) => Module::Jellyfin,
             Mode::Sheet(s) => s.module,
             Mode::Matrix(_) => Module::Direct,
@@ -1203,8 +1232,8 @@ impl App {
             Module::Chat => self.open_chat()?,
             Module::Connections => self.open_connections(ConnFilter::All, None)?,
             Module::Files => self.mode = Mode::Files { scroll: 0 },
-            Module::Hq => {
-                self.mode = Mode::Hq;
+            Module::Hq | Module::Siteinfo | Module::Profile | Module::ViewConnections => {
+                self.mode = Mode::Widgets(m);
                 // No view of its own: the first widget takes the keyboard.
                 if let Some(f) = self.focus_order().get(1) {
                     self.focus = *f;
@@ -1230,6 +1259,21 @@ impl App {
             Module::Photos => {
                 if !matches!(self.mode, Mode::Photos(_)) {
                     self.mode = Mode::Photos(photos::Photos::new());
+                }
+            }
+            Module::Help => {
+                if !matches!(self.mode, Mode::Help(_)) {
+                    self.mode = Mode::Help(help::Help::default());
+                }
+            }
+            Module::Addressbook => {
+                if !matches!(&self.mode, Mode::Sheet(s) if s.module == m) {
+                    self.mode = Mode::Sheet(sheet::Sheet::new(m, "books"));
+                }
+            }
+            Module::Moderate => {
+                if !matches!(self.mode, Mode::Moderate(_)) {
+                    self.mode = Mode::Moderate(0);
                 }
             }
             Module::Manage => {
@@ -1715,7 +1759,7 @@ impl App {
         let sel = st.selected().and_then(|i| rows.get(i));
         let (act, label) = (sel.map(|r| r.act.clone()), sel.map(|r| r.label.clone()));
         match a {
-            "back" if matches!(self.mode, Mode::Hq) => self.focus = Focus::Nav,
+            "back" if matches!(self.mode, Mode::Widgets(_)) => self.focus = Focus::Nav,
             "back" => self.focus = Focus::Main,
             "open" => {
                 if let Some(act) = act {
@@ -1816,6 +1860,15 @@ impl App {
                     self.mode = Mode::Feed;
                     self.chat_watch(false, None);
                 }
+                "item.new" | "item.edit" | "item.delete" => {
+                    let sel = list.selected().and_then(|i| rooms.get(i)).cloned();
+                    if let Some(p) = self
+                        .acct()
+                        .and_then(|acc| chatrooms::room_act(&acc.channel, a, sel.as_ref()))
+                    {
+                        self.sheet_run(p)?;
+                    }
+                }
                 "open" => {
                     if let Some(r) = list.selected().and_then(|i| rooms.get(i)).cloned() {
                         self.open_room(r)?;
@@ -1832,6 +1885,7 @@ impl App {
                 "back" => self.open_chat()?,
                 "chat.older" => *scroll += 10,
                 "chat.newer" => *scroll = scroll.saturating_sub(10),
+                "chat.newline" => input.insert_char('\n'),
                 "chat.send" => {
                     if !input.is_blank() {
                         let action = Action::Chat {
@@ -1881,6 +1935,11 @@ impl App {
                         self.open_connections(next, None)?;
                     }
                     "conn.connect" => *input = Some(editor::Editor::single_line("")),
+                    "conn.menu" => {
+                        if let Some(c) = &sel {
+                            self.popup = Some(connections::menu_for(c));
+                        }
+                    }
                     "conn.approve" => match sel {
                         Some(c) if c.pending => {
                             let f = *filter;
@@ -1928,7 +1987,7 @@ impl App {
                 }
                 _ => return Ok(false),
             },
-            Mode::Hq => return Ok(false),
+            Mode::Widgets(_) => return Ok(false),
             Mode::Calendar(_) => return self.calendar_act(a),
             Mode::Notepad { .. } => return self.notepad_act(a),
             Mode::Collection { .. } => return self.collection_act(a),
@@ -1937,6 +1996,8 @@ impl App {
             Mode::Photos(_) => return self.photos_act(a),
             Mode::Bookmarks(_) => return self.bookmarks_act(a),
             Mode::Manage(_) => return self.manage_act(a),
+            Mode::Moderate(_) => return self.moderate_act(a),
+            Mode::Help(_) => return self.help_act(a),
             Mode::Jellyfin(_) => return self.jellyfin_act(a),
             Mode::Sheet(_) => return self.sheet_act(a),
             Mode::Matrix(_) => return self.matrix_act(a),

@@ -494,8 +494,10 @@ async fn serve(
             } else {
                 match flush_outbox(&s.client, &mut store, &s.acct, now).await {
                     // Our chat message went out: show it with the hub's copy now.
-                    Ok(f) if f.chat_sent => {
+                    Ok(f) if f.chat_sent || f.chat_rooms_changed => {
                         next_chat = Instant::now();
+                        // The rooms list again, if a room was made or changed.
+                        chat_refresh |= f.chat_rooms_changed && chat.is_some();
                         Ok((f, 0))
                     }
                     // A connect/approve went out: refresh the list now, not in 6 h.
@@ -681,6 +683,8 @@ async fn deliver(
                 OutboxKind::NpAudience => "now-playing visibility",
                 OutboxKind::Setting => "setting",
                 OutboxKind::ManageDefault => "default channel",
+                OutboxKind::Moderate => "moderation decision",
+                OutboxKind::HubWrite | OutboxKind::HubCreate => "change",
                 OutboxKind::MxSend => "Matrix message",
                 OutboxKind::DraftSave => "draft",
                 OutboxKind::DraftDelete => "draft deletion",

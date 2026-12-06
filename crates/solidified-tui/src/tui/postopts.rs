@@ -56,6 +56,9 @@ const CATEGORY: Field = f("category", "Categories", FieldKind::Text);
 const EXPIRY: Field = f("expiry", "Expires", FieldKind::Text);
 const PUBLISH: Field = f("publishAt", "Publish at", FieldKind::Text);
 const NOCOMMENT: Field = f("noComment", "No comments", FieldKind::Bool);
+// Local paths split by ";": staged into the outbox row's `files` and
+// uploaded when it's sent (`flush::attach_files`).
+const FILES: Field = f("files", "Files", FieldKind::Text);
 
 static POST: &[Field] = &[
     AUDIENCE,
@@ -71,8 +74,7 @@ static POST: &[Field] = &[
     f("pollFor", "Poll open for", FieldKind::Number),
     f("pollUnit", "Poll unit", FieldKind::Choice(UNITS)),
     f("pollMultiple", "Several answers", FieldKind::Bool),
-    // Local paths split by ";": uploaded when the post is sent (`files`).
-    f("files", "Files", FieldKind::Text),
+    FILES,
 ];
 static ARTICLE_NEW: &[Field] = &[
     AUDIENCE,
@@ -81,9 +83,12 @@ static ARTICLE_NEW: &[Field] = &[
     CATEGORY,
     f("series", "Series", FieldKind::Text),
     f("seriesOrder", "Part #", FieldKind::Number),
+    // `Handlers/Articles.php` requires one; empty: the hub's language.
+    f("lang", "Language", FieldKind::Text),
     EXPIRY,
     PUBLISH,
     NOCOMMENT,
+    FILES,
 ];
 static CARD_NEW: &[Field] = &[
     AUDIENCE,
@@ -92,8 +97,33 @@ static CARD_NEW: &[Field] = &[
     CATEGORY,
     f("deck", "Deck", FieldKind::Text),
     f("deckOrder", "Position", FieldKind::Number),
+    // The web's card templates (`lib/cardTemplates.ts`), built at send:
+    // the body is the quote, the definition or the link's note.
+    f("template", "Template", FieldKind::Choice(TEMPLATES)),
+    f(
+        "templateDetail",
+        "Quote by / term / link URL",
+        FieldKind::Text,
+    ),
+    FILES,
 ];
-static WEBPAGE_NEW: &[Field] = &[AUDIENCE, SUMMARY, f("slug", "Address", FieldKind::Text)];
+const TEMPLATES: &[(&str, &str)] = &[
+    ("freeform", "Freeform"),
+    ("quote", "Quote"),
+    ("definition", "Definition"),
+    ("link", "Link"),
+];
+static WEBPAGE_NEW: &[Field] = &[
+    AUDIENCE,
+    SUMMARY,
+    f("slug", "Address", FieldKind::Text),
+    // A widget template's name (`Handlers/WidgetTemplates.php`), sent as its id.
+    f("layout", "Layout", FieldKind::Text),
+    FILES,
+];
+static PLAIN: &[Field] = &[FILES];
+/// `DMComposer.tsx`: delayed delivery, Bcc as one more DM per person.
+static DM: &[Field] = &[PUBLISH, f("bcc", "Bcc", FieldKind::Text), FILES];
 static ITEM_EDIT: &[Field] = &[SUMMARY, CATEGORY];
 static WEBPAGE_EDIT: &[Field] = &[SUMMARY];
 static NOTE: &[Field] = &[f("category", "Notebooks", FieldKind::Text)];
@@ -109,8 +139,10 @@ pub enum Kind {
     },
     Note,
     Wiki,
-    /// Replies and DMs: no options yet.
+    /// Replies: attachments only.
     Plain,
+    /// A new direct message.
+    Dm,
 }
 
 impl Kind {
@@ -127,6 +159,8 @@ impl Kind {
             Kind::Note
         } else if super::wiki::of_slot(slot).is_some() {
             Kind::Wiki
+        } else if super::recipients::of_slot(slot).is_some() {
+            Kind::Dm
         } else {
             Kind::Plain
         }
@@ -159,7 +193,8 @@ impl Kind {
             Kind::Coll { edit: true, .. } => ITEM_EDIT,
             Kind::Note => NOTE,
             Kind::Wiki => WIKI,
-            Kind::Plain => &[],
+            Kind::Plain => PLAIN,
+            Kind::Dm => DM,
         }
     }
 
@@ -319,6 +354,76 @@ pub fn request(opts: &Value, default: &str) -> Result<Value, String> {
     Ok(Value::Object(r))
 }
 
+/// A card's body from its template (`composeTemplate` in the web's
+/// `lib/cardTemplates.ts`): `body` is the quote, the definition or the
+/// link's note; `title` labels a link.
+pub fn card_body(opts: &Value, title: &str, body: &str) -> Result<String, String> {
+    let detail = s(opts, "templateDetail");
+    let body = body.trim();
+    Ok(match s(opts, "template") {
+        "quote" if detail.is_empty() => format!("[quote]{body}[/quote]"),
+        "quote" => format!("[quote={detail}]{body}[/quote]"),
+        "definition" if detail.is_empty() => {
+            return Err("A definition needs its term (the template field).".into());
+        }
+        "definition" => format!("[b]{detail}[/b]\n{body}"),
+        "link" if detail.is_empty() => return Err("A link card needs its URL.".into()),
+        "link" => {
+            let label = if title.trim().is_empty() {
+                detail
+            } else {
+                title.trim()
+            };
+            let note = if body.is_empty() {
+                String::new()
+            } else {
+                format!("\n{body}")
+            };
+            format!("[url={detail}]{label}[/url]{note}")
+        }
+        _ => body.to_owned(),
+    })
+}
+
+/// A DM's delivery time, for `/spa/item` (`created` + `delayed`, as posts).
+pub fn dm_extras(opts: &Value) -> Result<Option<Value>, String> {
+    if s(opts, "publishAt").is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(
+        json!({"created": web_time(s(opts, "publishAt"))?, "delayed": 1}),
+    ))
+}
+
+/// The Bcc field's people (names or addresses split by ";"), as the DM
+/// recipients doc names them (`{name, xid, link}`); `Err` names one it
+/// doesn't know.
+pub fn bcc(opts: &Value, known: &Value) -> Result<Vec<String>, String> {
+    s(opts, "bcc")
+        .split(';')
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let lw = w.to_lowercase();
+            known
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|r| {
+                    r["name"].as_str().is_some_and(|n| n.to_lowercase() == lw)
+                        || r["xid"].as_str() == Some(w)
+                        || r["link"]
+                            .as_str()
+                            .is_some_and(|l| l.to_lowercase().contains(&lw))
+                })
+                .and_then(|r| r["xid"].as_str().map(str::to_owned))
+                .ok_or_else(|| {
+                    format!("Bcc: {w} can't get DMs from you (not in the recipients list).")
+                })
+        })
+        .collect()
+}
+
 /// The audience as words, people and groups named from the `acl` doc.
 pub fn audience(app: &App, opts: &Value) -> String {
     let m = mode(opts, default_mode(app));
@@ -406,6 +511,12 @@ pub fn coll_create(c: Coll, create: &str, opts: &Value, default: &str) -> Result
     o.extend(coll_acl(c, opts, default)?);
     if !s(opts, "summary").is_empty() {
         o.insert("summary".into(), s(opts, "summary").into());
+    }
+    if c == Coll::Articles && !s(opts, "lang").is_empty() {
+        o.insert("lang".into(), s(opts, "lang").into());
+    }
+    if let Some(id) = opts["layout_template"].as_str() {
+        o.insert("layout_template".into(), id.into());
     }
     if !s(opts, "slug").is_empty() {
         let k = if c == Coll::Webpages {
@@ -566,6 +677,10 @@ pub fn placeholder(key: &str) -> &'static str {
         "pollAnswers" => "yes; no; maybe",
         "pollFor" => "1",
         "files" => "~/photo.jpg; ~/notes.pdf",
+        "lang" => "en; blank: the hub's language",
+        "layout" => "a widget template's name; blank: none",
+        "bcc" => "Ann; bob@hub.example",
+        "templateDetail" => "who said it / the term / https://…",
         _ => "",
     }
 }
@@ -1058,6 +1173,50 @@ pub fn draw(f: &mut Frame, app: &mut App, body: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_templates_build_the_body() {
+        let o = |t: &str, d: &str| json!({"template": t, "templateDetail": d});
+        assert_eq!(
+            card_body(&o("quote", "Ann"), "", "Be kind").unwrap(),
+            "[quote=Ann]Be kind[/quote]"
+        );
+        assert_eq!(
+            card_body(&o("quote", ""), "", "x").unwrap(),
+            "[quote]x[/quote]"
+        );
+        assert_eq!(
+            card_body(&o("definition", "TUI"), "", "a terminal UI").unwrap(),
+            "[b]TUI[/b]\na terminal UI"
+        );
+        assert!(card_body(&o("definition", ""), "", "x").is_err());
+        assert_eq!(
+            card_body(&o("link", "https://e.x"), "Site", "worth a read").unwrap(),
+            "[url=https://e.x]Site[/url]\nworth a read"
+        );
+        assert_eq!(
+            card_body(&o("link", "https://e.x"), "", "").unwrap(),
+            "[url=https://e.x]https://e.x[/url]"
+        );
+        assert_eq!(card_body(&json!({}), "", " plain ").unwrap(), "plain");
+    }
+
+    #[test]
+    fn bcc_names_resolve_to_recipients() {
+        let known = json!([
+            {"name": "Utsukta Friend", "xid": "hf", "link": "utsuktafriend@hub"},
+            {"name": "Third", "xid": "ht", "link": "utsuktathird@hub"}
+        ]);
+        let o = json!({"bcc": "utsukta friend; utsuktathird@hub"});
+        assert_eq!(bcc(&o, &known).unwrap(), ["hf", "ht"]);
+        assert!(bcc(&json!({"bcc": "nobody"}), &known).is_err());
+        assert!(bcc(&json!({}), &known).unwrap().is_empty());
+        assert_eq!(
+            dm_extras(&json!({"publishAt": "2027-01-02 09:30"})).unwrap(),
+            Some(json!({"created": "2027-01-02T09:30", "delayed": 1}))
+        );
+        assert_eq!(dm_extras(&json!({})).unwrap(), None);
+    }
 
     #[test]
     fn request_follows_the_web_composer() {

@@ -34,6 +34,7 @@ pub enum FieldKind {
     Audience,
 }
 
+#[derive(Debug)]
 pub struct Field {
     pub key: &'static str,
     pub label: &'static str,
@@ -208,6 +209,98 @@ pub enum Target {
     Task,
     /// The stream filters' refinements (`tui/netfilter.rs`).
     NetRefine,
+    /// A hub object edited through the outbox (`tui/pages.rs`).
+    Hub(Box<FormSpec>),
+}
+
+/// A form over a hub object: its fields, and where saving sends them.
+#[derive(Debug, Clone)]
+pub struct FormSpec {
+    pub title: String,
+    pub fields: &'static [Field],
+    /// The values it starts with (a hub doc; only `fields` keys are sent).
+    pub config: Value,
+    pub save: Save,
+}
+
+#[derive(Debug, Clone)]
+pub enum Save {
+    /// `POST /spa/settings/<section>` (outbox kind `setting`).
+    Setting(&'static str),
+    /// A plain SPA write (outbox kind `hub_write` / `hub_create`); `extra`
+    /// is merged into the body (an action name, an id…).
+    Hub {
+        create: bool,
+        path: String,
+        label: String,
+        forget: String,
+        extra: Value,
+        /// Reshapes the body before sending (an address card's lines).
+        map: Option<fn(&Value) -> Value>,
+        /// Only the changed fields: the route keeps what it isn't sent.
+        partial: bool,
+    },
+}
+
+impl FormSpec {
+    /// The body to send: the fields' values (bools as the hub reads them:
+    /// `true`/`false` → `intval` 1/0), plus `extra`.
+    pub fn body(&self, config: &Value) -> Value {
+        let mut out = Map::new();
+        let before = form_values(self.fields, &self.config);
+        let partial = matches!(self.save, Save::Hub { partial: true, .. });
+        for f in self.fields {
+            if partial && config.get(f.key) == before.get(f.key) {
+                continue;
+            }
+            let v = config.get(f.key).cloned().unwrap_or(match f.kind {
+                FieldKind::Bool => Value::Bool(false),
+                _ => Value::String(String::new()),
+            });
+            out.insert(f.key.to_owned(), v);
+        }
+        let mut out = Value::Object(out);
+        if let Save::Hub { extra, map, .. } = &self.save {
+            if let Some(m) = map {
+                out = m(&out);
+            }
+            if let (Some(o), Some(e)) = (out.as_object_mut(), extra.as_object()) {
+                o.extend(e.clone());
+            }
+        }
+        out
+    }
+}
+
+/// A hub doc's values as a form shows them: 0/1 as booleans, numbers as
+/// numbers, lists as one entry per line.
+pub fn form_values(fields: &[Field], doc: &Value) -> Value {
+    let mut out = Map::new();
+    for f in fields {
+        let v = &doc[f.key];
+        let v = match (f.kind, v) {
+            (FieldKind::Bool, Value::Number(n)) => Value::Bool(n.as_i64() == Some(1)),
+            (FieldKind::Bool, Value::String(s)) => Value::Bool(s == "1"),
+            (FieldKind::Number, Value::String(s)) => {
+                s.parse::<u64>().map_or(Value::Null, Value::from)
+            }
+            (FieldKind::Number, Value::Number(n)) if n.as_u64().is_none() => {
+                Value::from(n.as_f64().unwrap_or(0.0).max(0.0) as u64)
+            }
+            (FieldKind::Multi | FieldKind::Text, Value::Array(a)) => Value::String(
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            (FieldKind::Multi | FieldKind::Text, Value::Number(n)) => Value::String(n.to_string()),
+            _ => v.clone(),
+        };
+        if !v.is_null() {
+            out.insert(f.key.to_owned(), v);
+        }
+    }
+    Value::Object(out)
 }
 
 /// A small form: typed fields over a JSON object (`config`).
@@ -304,8 +397,15 @@ impl Form {
         }
     }
 
+    /// A form over a hub object.
+    pub fn hub(spec: FormSpec) -> Self {
+        let config = form_values(spec.fields, &spec.config);
+        Form::new(Target::Hub(Box::new(spec)), config)
+    }
+
     pub fn fields(&self) -> Vec<&'static Field> {
         match &self.target {
+            Target::Hub(s) => s.fields.iter().collect(),
             Target::Widget { entry, .. } => schema(widgets::entry_id(entry).unwrap_or(""))
                 .iter()
                 .collect(),
@@ -325,6 +425,7 @@ impl Form {
             Target::Event(Some(_)) => "Edit event".into(),
             Target::Task => "New task".into(),
             Target::NetRefine => "Refine the stream".into(),
+            Target::Hub(s) => s.title.clone(),
         }
     }
 }
@@ -579,6 +680,34 @@ impl App {
             KeyCode::Char('s') => {
                 return match &form.target {
                     Target::Widget { .. } => self.save_settings(form).map(|()| false),
+                    Target::Hub(spec) => {
+                        let body = spec.body(&form.config);
+                        let action = match &spec.save {
+                            Save::Setting(section) => solidified_store::Action::Setting {
+                                target: format!("{section}/form"),
+                                body: body.to_string(),
+                            },
+                            Save::Hub {
+                                create,
+                                path,
+                                label,
+                                forget,
+                                ..
+                            } => solidified_store::Action::Hub {
+                                create: *create,
+                                method: "POST".into(),
+                                path: path.clone(),
+                                body: body.to_string(),
+                                label: label.clone(),
+                                forget: forget.clone(),
+                            },
+                        };
+                        self.enqueue(action)?;
+                        self.notice = Some("Saved (sent when online).".into());
+                        self.reload()?;
+                        self.kick();
+                        Ok(false)
+                    }
                     Target::NetRefine => match self.save_refine(&form.config) {
                         Ok(()) => {
                             let f = self.net.clone();

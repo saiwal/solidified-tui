@@ -158,6 +158,16 @@ Two more found in step 4: rows carry **no type** (`ntype` isn't returned), so a 
 
 ---
 
+## G14. Duplicate suppression refuses Bcc copies of a DM, and forever when scheduled — P3
+
+**Today:** with the channel feature "Suppress duplicates" on, core's `Module/Item.php` (`core/Zotlabs/Module/Item.php:999`) cancels any new item whose body equals one stored with `created > now - 2 minutes`; `Handlers/Item.php` reports it as a 400 "Post cancelled … (duplicate suppression)". The web's Bcc (`DMComposer.tsx`) and the terminal's both send one DM per Bcc recipient with the same text, so every Bcc copy is refused while the window lasts. A scheduled DM stores its future `created`, so the check matches until two minutes after the scheduled time: a scheduled Bcc copy can't be sent at all (verified on ddev 2026-12-05).
+
+**Proposal:** in createPost, skip the duplicate check (or compare `received` instead of `created`) for DMs, whose recipients already tell copies apart; or take a Bcc list in one request and fan out server-side.
+
+**Client meanwhile:** Bcc copies are queued after the visible DM and marked; an unscheduled copy refused as a duplicate waits 150 s and is retried (3 tries), a scheduled one fails at once with an explanation (`flush.rs`, `DUPLICATE_WINDOW`).
+
+---
+
 ## Not gaps, but worth knowing
 
 - `Login::post()` compares `account_flags !== 0` (`Login.php:336`); this works only if the DB driver returns ints. If logins fail with "Account is not active" on another DB setup, that comparison is the cause.

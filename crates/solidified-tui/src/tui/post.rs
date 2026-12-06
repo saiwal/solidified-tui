@@ -74,6 +74,90 @@ pub fn reactions(raw_json: &str) -> Reactions {
     serde_json::from_str(raw_json).unwrap_or_default()
 }
 
+/// The item's attachments (`attach` in the hub's item JSON,
+/// `FormatsItems.php` normalizeAttach; the web's `AttachmentList.tsx`):
+/// one line each under the body, numbered with the body's links so the link
+/// keys open them.
+pub fn add_attachments(
+    out: &mut Rendered,
+    raw_json: &str,
+    styles: &solidified_render::Styles,
+    width: u16,
+) {
+    #[derive(serde::Deserialize)]
+    struct A {
+        #[serde(default)]
+        href: String,
+        #[serde(default)]
+        title: String,
+        #[serde(default, rename = "type")]
+        mime: String,
+        #[serde(default)]
+        length: serde_json::Value,
+    }
+    #[derive(serde::Deserialize)]
+    struct Item {
+        #[serde(default)]
+        attach: Vec<A>,
+    }
+    let Ok(item) = serde_json::from_str::<Item>(raw_json) else {
+        return;
+    };
+    let list: Vec<A> = item
+        .attach
+        .into_iter()
+        .filter(|a| a.href.starts_with("https://") || a.href.starts_with("http://"))
+        .collect();
+    if list.is_empty() {
+        return;
+    }
+    out.lines.push(Line::default());
+    for a in list {
+        let n = match out.links.iter().position(|l| *l == a.href) {
+            Some(i) => i + 1,
+            None => {
+                out.links.push(a.href.clone());
+                out.links.len()
+            }
+        };
+        let icon = if a.mime.starts_with("image/") {
+            styles.icons.image
+        } else {
+            styles.icons.attach
+        };
+        let name = if a.title.is_empty() {
+            a.href.rsplit('/').next().unwrap_or("").to_owned()
+        } else {
+            a.title
+        };
+        let size = match &a.length {
+            serde_json::Value::String(s) => s.parse::<u64>().ok(),
+            v => v.as_u64(),
+        }
+        .filter(|n| *n > 0)
+        .map(|n| match n {
+            n if n < 1024 => format!(" · {n} B"),
+            n if n < 1024 * 1024 => format!(" · {:.1} KB", n as f64 / 1024.0),
+            n => format!(" · {:.1} MB", n as f64 / (1024.0 * 1024.0)),
+        })
+        .unwrap_or_default();
+        let marker = format!(" [{n}]");
+        let room = (width as usize).saturating_sub(icon.chars().count() + 1 + marker.len());
+        let mut text = format!("{name}{size}");
+        if text.chars().count() > room {
+            text = text
+                .chars()
+                .take(room.saturating_sub(1))
+                .collect::<String>()
+                + "…";
+        }
+        out.lines.push(Line::from(vec![
+            Span::styled(format!("{icon} {text}"), styles.media),
+            Span::styled(marker, styles.dim),
+        ]));
+    }
+}
+
 /// The author's picture URL (`author.photo.src` in the hub's item JSON).
 pub fn photo_of(raw_json: &str) -> Option<String> {
     crate::media::author_photo(raw_json)
@@ -172,7 +256,7 @@ impl App {
                 self.cache.clear();
             }
             let t = &self.theme;
-            let out = render(
+            let mut out = render(
                 &r.body,
                 &r.mimetype,
                 &Options {
@@ -182,6 +266,7 @@ impl App {
                     colors: self.color != solidified_render::ColorMode::None,
                 },
             );
+            add_attachments(&mut out, &r.raw_json, &t.body, width);
             self.cache.insert(key.clone(), out);
         }
         self.cache[&key].clone()
@@ -447,6 +532,29 @@ pub fn raise(mut line: Line<'static>, width: u16, t: &Theme) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attachments_follow_the_body_links() {
+        let t = Theme::terminal(solidified_render::ColorMode::None);
+        let mut out = Rendered {
+            links: vec!["https://h/page".into()],
+            ..Rendered::default()
+        };
+        let raw = r#"{"attach": [
+            {"href": "https://h/attach/abc", "length": "2048", "type": "application/pdf", "title": "plan.pdf", "revision": "0"},
+            {"href": "https://h/page", "length": 0, "type": "text/html", "title": ""},
+            {"href": "/relative", "type": "x", "title": "skipped"}
+        ]}"#;
+        add_attachments(&mut out, raw, &t.body, 76);
+        let text: Vec<String> = out.lines.iter().map(|l| l.to_string()).collect();
+        assert_eq!(text[0], "");
+        assert!(text[1].contains("plan.pdf · 2.0 KB [2]"), "{text:?}");
+        assert!(text[2].ends_with("page [1]"), "{text:?}");
+        assert_eq!(out.links.len(), 2);
+        let mut none = Rendered::default();
+        add_attachments(&mut none, r#"{"attach": []}"#, &t.body, 76);
+        assert!(none.lines.is_empty());
+    }
 
     #[test]
     fn short_relative_times() {

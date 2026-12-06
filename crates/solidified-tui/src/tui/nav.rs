@@ -30,6 +30,18 @@ pub enum Module {
     Bookmarks,
     /// The account's channels (`/manage`; hidden from the nav, like the web's).
     Manage,
+    /// About this hub (`/siteinfo`; hidden from the nav, like the web's).
+    Siteinfo,
+    /// Unsolicited comments and reactions held for the owner (`/moderate`).
+    Moderate,
+    /// Our own profile (`/profile`; hidden from the nav, like the web's).
+    Profile,
+    /// The people a channel is connected to (`/viewconnections/:nick`).
+    ViewConnections,
+    /// The hub's user docs (`/help`).
+    Help,
+    /// CardDAV contacts (`/cdav/addressbook`).
+    Addressbook,
     Jellyfin,
     /// Sections only (`tui/sheet.rs`), like Admin.
     Settings,
@@ -59,6 +71,12 @@ impl Module {
             Module::Photos => "Photos",
             Module::Bookmarks => "Bookmarks",
             Module::Manage => "Channels",
+            Module::Siteinfo => "Site info",
+            Module::Moderate => "Moderate",
+            Module::Profile => "Profile",
+            Module::ViewConnections => "Connections list",
+            Module::Help => "Help",
+            Module::Addressbook => "Address book",
             Module::Jellyfin => "Jellyfin",
             Module::Settings => "Settings",
             Module::Admin => "Admin",
@@ -90,6 +108,12 @@ impl Module {
             Module::Photos => "photos",
             Module::Bookmarks => "bookmarks",
             Module::Manage => "manage",
+            Module::Siteinfo => "siteinfo",
+            Module::Moderate => "moderate",
+            Module::Profile => "profile",
+            Module::ViewConnections => "viewconnections",
+            Module::Help => "help",
+            Module::Addressbook => "addressbook",
             Module::Jellyfin => "jellyfin",
             Module::Settings => "settings",
             Module::Admin => "admin",
@@ -119,6 +143,14 @@ impl Module {
             "photos" => Module::Photos,
             "bookmarks" => Module::Bookmarks,
             "manage" => Module::Manage,
+            "siteinfo" => Module::Siteinfo,
+            "moderate" => Module::Moderate,
+            "profile" => Module::Profile,
+            "viewconnections" => Module::ViewConnections,
+            "help" => Module::Help,
+            "cdav" if path.trim_start_matches('/').starts_with("cdav/addressbook") => {
+                Module::Addressbook
+            }
             "jellyfin" => Module::Jellyfin,
             "settings" => Module::Settings,
             "admin" => Module::Admin,
@@ -312,7 +344,8 @@ const TITLES: [&str; 4] = ["Social", "Productivity", "Entertainment", "System"];
 /// TUI views always listed, even when the hub nav has no app for them
 /// (Messenger, Notifications and Notepad are SPA-only modules on the web too:
 /// `useNav.ts` lists those with `hidden: false` for the owner).
-const ALWAYS: [(Module, &str); 8] = [
+const ALWAYS: [(Module, &str); 9] = [
+    (Module::Moderate, "/moderate"),
     (Module::Settings, "/settings"),
     (Module::Network, "/network"),
     (Module::Notepad, "/notepad"),
@@ -406,7 +439,12 @@ pub fn build(doc: Option<&Value>, hub: &str, overrides: &[String]) -> Vec<Group>
     let admin = doc
         .is_some_and(|d| d["viewer"]["is_admin"] == true)
         .then_some((Module::Admin, "/admin"));
-    for (m, path) in ALWAYS.into_iter().chain(on).chain(admin) {
+    // Module pages the web lists when their app is installed
+    // (`modules/addressbook/index.ts`: the CardDAV app).
+    let apps = [(Module::Addressbook, "/cdav/addressbook")]
+        .into_iter()
+        .filter(|(_, p)| installed.iter().any(|u| u.contains(p)));
+    for (m, path) in ALWAYS.into_iter().chain(on).chain(admin).chain(apps) {
         let listed = |e: &Entry| e.target == Target::Module(m);
         if !favorites.iter().any(listed) && !groups.iter().flatten().any(listed) {
             groups[category(path)].push(entry(m.label(), path, ""));
@@ -461,8 +499,8 @@ mod tests {
         assert_eq!(nav[1].entries[0].target, Target::Module(Module::Channel));
         let files = nav[2].entries.iter().find(|e| e.label == "Files").unwrap();
         assert_eq!(files.target, Target::Module(Module::Files));
-        assert_eq!(labels(&nav[3]), ["Help", "Outbox", "Settings"]);
-        assert_eq!(nav[3].entries[1].target, Target::Module(Module::Outbox));
+        assert_eq!(labels(&nav[3]), ["Help", "Moderate", "Outbox", "Settings"]);
+        assert_eq!(nav[3].entries[2].target, Target::Module(Module::Outbox));
     }
 
     #[test]

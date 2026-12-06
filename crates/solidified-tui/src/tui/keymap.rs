@@ -72,6 +72,7 @@ pub enum Ctx {
     Directory,
     Photos,
     Manage,
+    Moderate,
     Jellyfin,
     Player,
     Matrix,
@@ -84,7 +85,7 @@ pub enum Ctx {
     Global,
 }
 
-const CTXS: [(Ctx, &str, &str); 26] = [
+const CTXS: [(Ctx, &str, &str); 27] = [
     (Ctx::Composer, "composer", "Composer"),
     (Ctx::Line, "line", "Text line"),
     (Ctx::Chat, "chat", "Chat line"),
@@ -101,6 +102,7 @@ const CTXS: [(Ctx, &str, &str); 26] = [
     (Ctx::Directory, "directory", "Directory"),
     (Ctx::Photos, "photos", "Photos"),
     (Ctx::Manage, "manage", "Channels"),
+    (Ctx::Moderate, "moderate", "Moderation"),
     (Ctx::Jellyfin, "jellyfin", "Jellyfin"),
     (Ctx::Player, "player", "Player"),
     (Ctx::Matrix, "matrix", "Matrix messages"),
@@ -132,7 +134,7 @@ impl Ctx {
     }
 }
 
-const PAGES: [(&str, Module); 21] = [
+const PAGES: [(&str, Module); 26] = [
     ("go.network", Module::Network),
     ("go.messenger", Module::Direct),
     ("go.notifications", Module::Notifications),
@@ -153,6 +155,11 @@ const PAGES: [(&str, Module); 21] = [
     ("go.photos", Module::Photos),
     ("go.bookmarks", Module::Bookmarks),
     ("go.manage", Module::Manage),
+    ("go.siteinfo", Module::Siteinfo),
+    ("go.moderate", Module::Moderate),
+    ("go.profile", Module::Profile),
+    ("go.help", Module::Help),
+    ("go.addressbook", Module::Addressbook),
     ("go.jellyfin", Module::Jellyfin),
 ];
 
@@ -237,6 +244,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("notif.web", "open on web"),
     ("conn.approve", "approve"),
     ("conn.connect", "connect to…"),
+    ("conn.menu", "actions"),
     ("files.confirm", "confirm held deletes"),
     ("cal.next", "next month"),
     ("cal.prev", "previous month"),
@@ -244,6 +252,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("cal.task", "new task"),
     ("coll.open", "comments / web"),
     ("manage.default", "make default"),
+    ("mod.approve", "approve"),
     ("photo.title", "title"),
     ("photo.desc", "description"),
     ("jf.mix", "instant mix"),
@@ -264,6 +273,7 @@ pub const ACTIONS: &[(&str, &str)] = &[
     ("compose.options", "show/hide fields"),
     ("line.submit", "ok"),
     ("chat.send", "send"),
+    ("chat.newline", "new line"),
     ("chat.older", "scroll up"),
     ("chat.newer", "scroll down"),
     ("chat.retry", "retry failed"),
@@ -333,11 +343,13 @@ const DEFAULTS: &[(Ctx, &str, &str)] = &[
     (Ctx::Feed, "+", "feed.save_search"),
     (Ctx::Outbox, "r", "outbox.retry"),
     (Ctx::Manage, "*", "manage.default"),
+    (Ctx::Moderate, "a", "mod.approve"),
     (Ctx::Outbox, "d", "outbox.discard"),
     (Ctx::Notifications, "a", "notif.all_read"),
     (Ctx::Notifications, "o", "notif.web"),
     (Ctx::Connections, "a", "conn.approve"),
     (Ctx::Connections, "n", "conn.connect"),
+    (Ctx::Connections, ".", "conn.menu"),
     (Ctx::Files, "D", "files.confirm"),
     (Ctx::Calendar, "l ] right", "cal.next"),
     (Ctx::Calendar, "h [ left", "cal.prev"),
@@ -378,6 +390,7 @@ const DEFAULTS: &[(Ctx, &str, &str)] = &[
     (Ctx::Line, "enter", "line.submit"),
     (Ctx::Line, "esc", "back"),
     (Ctx::Chat, "enter", "chat.send"),
+    (Ctx::Chat, "alt+enter", "chat.newline"),
     (Ctx::Chat, "esc", "back"),
     (Ctx::Chat, "pageup", "chat.older"),
     (Ctx::Chat, "pagedown", "chat.newer"),
@@ -416,6 +429,11 @@ const LEADER: &[(&str, &str)] = &[
     ("gP", "go.photos"),
     ("gB", "go.bookmarks"),
     ("gA", "go.manage"),
+    ("gI", "go.siteinfo"),
+    ("gO", "go.moderate"),
+    ("gu", "go.profile"),
+    ("gH", "go.help"),
+    ("gr", "go.addressbook"),
     ("gj", "go.jellyfin"),
     ("j", "+Jellyfin"),
     ("jp", "player.toggle"),
@@ -1005,7 +1023,16 @@ impl App {
                 .iter()
                 .any(|e| e.target == Target::Module(m));
             // Channels is reached by key or palette only, as on the web.
-            if !listed && !matches!(m, Module::Files | Module::Manage) {
+            if !listed
+                && !matches!(
+                    m,
+                    Module::Files
+                        | Module::Manage
+                        | Module::Siteinfo
+                        | Module::Profile
+                        | Module::Help
+                )
+            {
                 self.notice = Some(format!(
                     "{} isn't in your nav (not installed or switched off on the hub).",
                     m.label()
@@ -1144,12 +1171,12 @@ impl App {
                     }
                     Mode::Outbox { .. } => vec![Outbox, List, Page],
                     Mode::Notifications { .. } => vec![Notifications, List, Page],
-                    Mode::Chat { .. } => vec![List, Page],
+                    Mode::Chat { .. } => vec![Items, List, Page],
                     Mode::ChatRoom { .. } => vec![Chat],
                     Mode::Connections { input: Some(_), .. } => vec![Line],
                     Mode::Connections { .. } => vec![Connections, Tabs, List, Page],
                     Mode::Files { .. } => vec![Files, List, Page],
-                    Mode::Hq => vec![Page],
+                    Mode::Widgets(_) => vec![Page],
                     Mode::Calendar(_) => vec![Calendar, Items, List, Page],
                     Mode::Notepad { .. } => vec![Items, List, Page],
                     Mode::Collection { .. } => vec![Collection, Items, Reader, List, Page],
@@ -1162,9 +1189,11 @@ impl App {
                     Mode::Bookmarks(b) if b.input.is_some() => vec![Line],
                     Mode::Bookmarks(_) => vec![Items, List, Page],
                     Mode::Manage(_) => vec![Manage, Items, List, Page],
+                    Mode::Moderate(_) => vec![Moderate, Items, List, Page],
+                    Mode::Help(_) => vec![Reader, List, Page],
                     Mode::Jellyfin(j) if j.typing() => vec![Line],
                     Mode::Jellyfin(_) => vec![Jellyfin, Player, Tabs, List, Page],
-                    Mode::Sheet(_) => vec![List, Page],
+                    Mode::Sheet(_) => vec![Items, List, Page],
                     Mode::Matrix(m) if m.typing() => vec![Chat],
                     Mode::Matrix(m) if m.room().is_some() => vec![Matrix, List, Page],
                     Mode::Matrix(_) => vec![Tabs, List, Page],

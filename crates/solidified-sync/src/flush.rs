@@ -24,6 +24,8 @@ pub struct FlushReport {
     pub auth_failed: bool,
     /// A connect/approve went out: the connection list is stale.
     pub connections_changed: bool,
+    /// A chat room was made, renamed or deleted (`hub_write` under `/spa/chat/`).
+    pub chat_rooms_changed: bool,
     /// A chat message went out: the room has news.
     pub chat_sent: bool,
 }
@@ -49,9 +51,14 @@ pub async fn flush_outbox<A: AuthProvider>(
             match send(client, store, acct, &row).await {
                 Ok(()) => {
                     report.sent += 1;
-                    report.connections_changed |=
-                        matches!(row.kind, OutboxKind::Connect | OutboxKind::Approve);
+                    report.connections_changed |= matches!(row.kind, OutboxKind::Connect | OutboxKind::Approve)
+                            // `tui/connections.rs`: block, role, remove…
+                            || (matches!(row.kind, OutboxKind::HubWrite | OutboxKind::HubCreate)
+                                && row.target.contains(" /spa/connections/"));
                     report.chat_sent |= row.kind == OutboxKind::Chat;
+                    report.chat_rooms_changed |=
+                        matches!(row.kind, OutboxKind::HubWrite | OutboxKind::HubCreate)
+                            && row.target.contains(" /spa/chat/");
                     progressed = true;
                 }
                 Err(SyncError::Api(e)) => {
@@ -99,16 +106,54 @@ async fn send<A: AuthProvider>(
                             .map_err(|e| ApiError::Invalid(format!("post options: {e}")))?,
                     };
                     let body = upload_files(client, store, acct, row, &mut opts).await?;
+                    let body = attach_files(client, store, acct, row, &body).await?;
                     client.create_post(&row.title, &body, &opts, key).await?
                 }
                 None => {
-                    let to: Vec<String> = serde_json::from_str(&row.target)
-                        .map_err(|e| ApiError::Invalid(format!("dm recipients: {e}")))?;
-                    client.create_dm(&to, &row.title, &row.body, key).await?
+                    let (to, extra) = dm_target(&row.target);
+                    if to.is_empty() {
+                        return Err(ApiError::Invalid("a DM without recipients".into()).into());
+                    }
+                    let body = attach_files(client, store, acct, row, &row.body).await?;
+                    match client
+                        .create_dm(&to, &row.title, &body, extra.as_ref(), key)
+                        .await
+                    {
+                        // A Bcc copy has the visible copy's text, which core's
+                        // "suppress duplicates" refuses for 2 minutes
+                        // (`Handlers/Item.php`): send it once that's over.
+                        Err(ApiError::Rejected {
+                            status: 400,
+                            message,
+                        }) if message.contains("duplicate")
+                            && extra.as_ref().is_some_and(|e| e["bcc"] == true) =>
+                        {
+                            // Core compares `created` with now, so a scheduled
+                            // copy counts as just posted until its time:
+                            // waiting can't help (SERVER-GAPS G14).
+                            let scheduled =
+                                extra.as_ref().is_some_and(|e| e["created"].is_string());
+                            return Err(if scheduled || row.attempts >= 3 {
+                                ApiError::Invalid(
+                                    "the hub refused this Bcc copy as a duplicate of the visible one \
+                                     (Settings → Features: \"Suppress duplicates\"; a scheduled copy \
+                                     can't wait it out). Retry after turning that off, or discard it."
+                                        .into(),
+                                )
+                            } else {
+                                ApiError::RateLimited {
+                                    retry_after: Some(DUPLICATE_WINDOW),
+                                }
+                            }
+                            .into());
+                        }
+                        r => r?,
+                    }
                 }
             };
             store.finish_post(acct, row.id, &item_row(&server))?;
             remove_files(&row.target);
+            remove_files(&row.files);
         }
         OutboxKind::Comment => {
             let found = match row.state {
@@ -122,11 +167,13 @@ async fn send<A: AuthProvider>(
             let (uuid, mid) = match found {
                 Some(c) => (c.uuid, c.mid),
                 None => {
-                    let c = client.comment(&row.target, &row.body, key).await?;
+                    let body = attach_files(client, store, acct, row, &row.body).await?;
+                    let c = client.comment(&row.target, &body, key).await?;
                     (c.uuid, c.mid)
                 }
             };
             store.finish_comment(acct, row.id, &uuid, &mid)?;
+            remove_files(&row.files);
         }
         OutboxKind::React => {
             // The endpoint toggles, so read first and only send on a difference.
@@ -329,8 +376,9 @@ async fn send<A: AuthProvider>(
             notes_sent(store, acct, row.id)?;
         }
         OutboxKind::CollCreate => {
-            let page: serde_json::Value = serde_json::from_str(&row.body)
+            let mut page: serde_json::Value = serde_json::from_str(&row.body)
                 .map_err(|e| ApiError::Invalid(format!("queued page: {e}")))?;
+            let text = fingerprint(page["body"].as_str().unwrap_or(""));
             // After a lost response, look for one with the same title and text.
             let landed = match row.state {
                 OutboxState::Unknown => client
@@ -346,19 +394,23 @@ async fn send<A: AuthProvider>(
                                         .as_str()
                                         .is_some_and(|s| !s.is_empty() && p["pagelink"] == s)
                                 } else {
-                                    fingerprint(p["body"].as_str().unwrap_or(""))
-                                        == fingerprint(page["body"].as_str().unwrap_or(""))
+                                    let theirs = fingerprint(p["body"].as_str().unwrap_or(""));
+                                    theirs == text
+                                        || (!row.files.is_empty() && theirs.starts_with(&text))
                                 }
                         })
                     }),
                 _ => false,
             };
             if !landed {
+                let body = page["body"].as_str().unwrap_or("").to_owned();
+                page["body"] = attach_files(client, store, acct, row, &body).await?.into();
                 client
                     .collection_create(&row.target, &acct.channel, &page)
                     .await?;
             }
             collection_sent(store, acct, row.id, &row.target)?;
+            remove_files(&row.files);
         }
         OutboxKind::CollEdit => {
             let p: serde_json::Value = serde_json::from_str(&row.body).unwrap_or_default();
@@ -456,6 +508,31 @@ async fn send<A: AuthProvider>(
             client.manage_set_default(parse_id(&row.body)?).await?;
             store.finish_simple(row.id)?;
             store.forget_docs(acct, "w:manage")?;
+        }
+        OutboxKind::HubWrite | OutboxKind::HubCreate => {
+            // A create whose answer was lost may have landed: never resend it
+            // blindly; the user checks and retries or discards it.
+            if row.kind == OutboxKind::HubCreate && row.state == OutboxState::Unknown {
+                return Err(ApiError::Invalid(
+                    "no answer when it was sent: check on the hub, then retry or discard".into(),
+                )
+                .into());
+            }
+            let (method, path) = row.target.split_once(' ').unwrap_or(("POST", &row.target));
+            let body = serde_json::from_str(&row.body).unwrap_or_else(|_| json!({}));
+            client.hub_write(method, path, &body).await?;
+            store.finish_simple(row.id)?;
+            let forget = row.title.split_once('\n').map_or("", |x| x.1);
+            for name in forget.split(',').filter(|n| !n.is_empty()) {
+                store.forget_docs(acct, &format!("w:{name}"))?;
+            }
+        }
+        OutboxKind::Moderate => {
+            client
+                .moderate(parse_id(&row.target)?, row.body == "approve")
+                .await?;
+            store.finish_simple(row.id)?;
+            store.forget_docs(acct, "w:moderate")?;
         }
         OutboxKind::SavedSearchAdd | OutboxKind::SavedSearchDelete => {
             if row.kind == OutboxKind::SavedSearchAdd {
@@ -693,7 +770,8 @@ fn is_ours(item: &Item, acct: &Account, row: &OutboxRow) -> bool {
         && item.created.as_str() >= row.lookup_since.as_str()
         && item.title.trim() == row.title.trim()
         // Attached photos add their file names after the text.
-        && (theirs == ours || (has_files(&row.target) && theirs.starts_with(&ours)))
+        && (theirs == ours
+            || ((has_files(&row.target) || !row.files.is_empty()) && theirs.starts_with(&ours)))
 }
 
 fn has_files(target: &str) -> bool {
@@ -719,14 +797,7 @@ async fn upload_files<A: AuthProvider>(
     for i in 0..n {
         let f = &mut files[i];
         if f["bb"].as_str().is_none() {
-            let path = std::path::PathBuf::from(f["path"].as_str().unwrap_or(""));
-            let gone = |e: std::io::Error| ApiError::Invalid(format!("{}: {e}", path.display()));
-            let file = tokio::fs::File::open(&path).await.map_err(gone)?;
-            let len = file.metadata().await.map_err(gone)?.len();
-            let name = path
-                .file_name()
-                .map_or("file".into(), |s| s.to_string_lossy().into_owned());
-            let bb = client.wall_attach(&acct.channel, &name, file, len).await?;
+            let bb = upload_one(client, acct, f).await?;
             f["bb"] = bb.into();
             let mut t = opts.clone();
             t["files"] = files.clone();
@@ -741,14 +812,79 @@ async fn upload_files<A: AuthProvider>(
         .join("\n"))
 }
 
-/// Deletes a sent post's attachment copies and their folder.
-fn remove_files(target: &str) {
-    if !has_files(target) {
-        return;
+/// Seconds core's duplicate suppression refuses the same text (2 minutes),
+/// plus a margin.
+const DUPLICATE_WINDOW: u64 = 150;
+
+/// A queued DM's target split: the recipients (xchan hashes) and the
+/// options object that may follow them (`{"created", "delayed"}` for a
+/// scheduled one).
+fn dm_target(target: &str) -> (Vec<String>, Option<Value>) {
+    let v: Vec<Value> = serde_json::from_str(target).unwrap_or_default();
+    let to = v
+        .iter()
+        .filter_map(|x| x.as_str().map(str::to_owned))
+        .collect();
+    (to, v.into_iter().find(Value::is_object))
+}
+
+/// Uploads a row's files (`OutboxRow::files`) that aren't up yet,
+/// recording each one's BBCode in the row as it lands (a retry skips it),
+/// and returns `body` with their BBCode appended, as the web's composers do.
+async fn attach_files<A: AuthProvider>(
+    client: &Client<A>,
+    store: &Store,
+    acct: &Account,
+    row: &OutboxRow,
+    body: &str,
+) -> Result<String, SyncError> {
+    if row.files.is_empty() {
+        return Ok(body.to_owned());
     }
-    let v: Value = serde_json::from_str(target).unwrap_or_default();
-    for f in v["files"].as_array().into_iter().flatten() {
-        let p = std::path::Path::new(f["path"].as_str().unwrap_or(""));
+    let mut files: Value = serde_json::from_str(&row.files)
+        .map_err(|e| ApiError::Invalid(format!("queued files: {e}")))?;
+    let n = files.as_array().map_or(0, Vec::len);
+    let mut tags = Vec::new();
+    for i in 0..n {
+        if files[i]["bb"].as_str().is_none() {
+            let bb = upload_one(client, acct, &files[i]).await?;
+            files[i]["bb"] = bb.into();
+            store.set_files(row.id, &files.to_string())?;
+        }
+        tags.push(files[i]["bb"].as_str().unwrap_or("").to_owned());
+    }
+    Ok(std::iter::once(body)
+        .chain(tags.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// Uploads one staged file (`{path}`) through core's `/wall_attach`.
+async fn upload_one<A: AuthProvider>(
+    client: &Client<A>,
+    acct: &Account,
+    f: &Value,
+) -> Result<String, SyncError> {
+    let path = std::path::PathBuf::from(f["path"].as_str().unwrap_or(""));
+    let gone = |e: std::io::Error| ApiError::Invalid(format!("{}: {e}", path.display()));
+    let file = tokio::fs::File::open(&path).await.map_err(gone)?;
+    let len = file.metadata().await.map_err(gone)?.len();
+    let name = path
+        .file_name()
+        .map_or("file".into(), |s| s.to_string_lossy().into_owned());
+    Ok(client.wall_attach(&acct.channel, &name, file, len).await?)
+}
+
+/// Deletes a sent item's staged file copies and their folder: `files` is a
+/// post target `{"files": […]}` (rows queued before migration 11) or a
+/// row's `files` list.
+fn remove_files(files: &str) {
+    let v: Value = serde_json::from_str(files).unwrap_or_default();
+    let list = if v.is_array() { &v } else { &v["files"] };
+    for f in list.as_array().into_iter().flatten() {
+        let Some(p) = f["path"].as_str().map(std::path::Path::new) else {
+            continue; // a DM's recipients, not files
+        };
         let _ = std::fs::remove_file(p);
         if let Some(d) = p.parent() {
             let _ = std::fs::remove_dir(d); // only once empty

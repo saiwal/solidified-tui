@@ -156,6 +156,11 @@ impl<A: AuthProvider> Client<A> {
 
     /// `GET <path>` → its `data` as-is, for read-only documents the caller
     /// shows without a typed model (widget data). `path` starts with `/spa/`.
+    /// The whole answer, `{data, meta}`, for lists whose `meta` matters.
+    pub async fn get_envelope(&self, path: &str) -> Result<Value, ApiError> {
+        self.request(Method::GET, path, None).await
+    }
+
     pub async fn get_data(&self, path: &str) -> Result<Value, ApiError> {
         let v = self.request(Method::GET, path, None).await?;
         field(v, "/data")
@@ -808,6 +813,44 @@ impl<A: AuthProvider> Client<A> {
     }
 
     /// `POST /spa/drafts/delete {mid}` (a hard delete). Already gone counts as done.
+    /// A write to one of the SPA API's own routes (`/spa/...`), for the pages
+    /// whose writes need nothing more than method, path and JSON body (the
+    /// outbox kinds `hub_write` / `hub_create`). Only POST and DELETE: the
+    /// router maps the verb to the handler method (`Router.php`).
+    pub async fn hub_write(
+        &self,
+        method: &str,
+        path: &str,
+        body: &Value,
+    ) -> Result<Value, ApiError> {
+        let method = match method {
+            "POST" => Method::POST,
+            "DELETE" => Method::DELETE,
+            m => return Err(ApiError::Invalid(format!("unsupported method {m}"))),
+        };
+        if !path.starts_with("/spa/") || path.contains("..") {
+            return Err(ApiError::Invalid(format!("not an SPA route: {path}")));
+        }
+        self.request(method, path, Some(body)).await
+    }
+
+    /// `POST /spa/moderate/:id/(approve|drop)` (`Handlers/Moderate.php`): a
+    /// 404 means it was already handled (approved or dropped), so it's done.
+    pub async fn moderate(&self, iid: i64, approve: bool) -> Result<(), ApiError> {
+        let what = if approve { "approve" } else { "drop" };
+        match self
+            .request(
+                Method::POST,
+                &format!("/spa/moderate/{iid}/{what}"),
+                Some(&json!({})),
+            )
+            .await
+        {
+            Ok(_) | Err(ApiError::Rejected { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     pub async fn draft_delete(&self, mid: &str) -> Result<(), ApiError> {
         let b = json!({ "mid": mid });
         match self
@@ -939,11 +982,20 @@ impl<A: AuthProvider> Client<A> {
         to: &[String],
         title: &str,
         body: &str,
+        extra: Option<&Value>,
         key: &str,
     ) -> Result<Item, ApiError> {
-        let req = json!({"title": title, "body": body, "mimetype": "text/bbcode",
+        let mut req = json!({"title": title, "body": body, "mimetype": "text/bbcode",
             "scope": "custom", "contact_allow": to, "group_allow": [],
             "contact_deny": [], "group_deny": []});
+        // A scheduled one: `created` + `delayed` (`DMComposer.tsx`).
+        if let (Some(o), Some(e)) = (req.as_object_mut(), extra.and_then(Value::as_object)) {
+            for k in ["created", "delayed"] {
+                if let Some(v) = e.get(k) {
+                    o.insert(k.into(), v.clone());
+                }
+            }
+        }
         let v = self
             .request_with_key(Method::POST, "/spa/item", Some(&req), Some(key))
             .await?;

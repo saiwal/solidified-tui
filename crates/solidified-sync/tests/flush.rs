@@ -545,3 +545,135 @@ async fn attachments_upload_once_then_ride_in_the_post() {
     assert_eq!((r.sent, r.failed), (1, 0));
     assert!(!fa.exists() && !fb.exists() && !dir.exists());
 }
+
+#[tokio::test]
+async fn a_reply_carries_its_attachments_from_the_files_column() {
+    use wiremock::matchers::body_string_contains;
+    let mut h = setup(Duration::from_secs(5)).await;
+    let dir = std::env::temp_dir().join(format!("sut-reply-attach-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let f = dir.join("c.txt");
+    std::fs::write(&f, "ccc").unwrap();
+    Mock::given(method("POST"))
+        .and(path("/wall_attach/alice"))
+        .and(body_string_contains("filename=\"c.txt\""))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"message": "[attachment]hc,0[/attachment]"})),
+        )
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/spa/item/p-srv/comment"))
+        .and(body_string_contains(
+            r#"nice\n[attachment]hc,0[/attachment]"#,
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "success": true, "iid": 2, "mid": "https://hub/item/c-srv", "uuid": "c-srv"
+        })))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+
+    let files = json!([{ "path": f }]).to_string();
+    h.store
+        .enqueue_files(
+            &h.acct,
+            &Action::Comment {
+                parent: "p-srv".into(),
+                body: "nice".into(),
+            },
+            &files,
+        )
+        .unwrap();
+    assert_eq!(h.store.outbox_open(&h.acct).unwrap()[0].files, files);
+    let r = flush_outbox(&h.client, &mut h.store, &h.acct, NOW)
+        .await
+        .unwrap();
+    assert_eq!((r.sent, r.failed, r.unknown), (1, 0, 0));
+    assert!(!f.exists() && !dir.exists());
+}
+
+#[tokio::test]
+async fn a_scheduled_dm_sends_its_time_and_only_people_as_recipients() {
+    let mut h = setup(Duration::from_secs(5)).await;
+    let a = addr(&h);
+    Mock::given(method("POST"))
+        .and(path("/spa/item"))
+        .and(wiremock::matchers::body_partial_json(json!({
+            "scope": "custom", "contact_allow": ["h1"], "created": "2027-01-02T09:30", "delayed": 1
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": {"post": server_item("dm-later", "later", "2027-01-02 09:30:00", &a, false, 0)}
+        })))
+        .expect(1)
+        .mount(&h.server)
+        .await;
+    let dm = Action::Dm {
+        to: r#"["h1",{"created":"2027-01-02T09:30","delayed":1}]"#.into(),
+        title: String::new(),
+        body: "later".into(),
+    };
+    h.store.enqueue(&h.acct, &dm).unwrap();
+    let r = flush_outbox(&h.client, &mut h.store, &h.acct, NOW)
+        .await
+        .unwrap();
+    assert_eq!((r.sent, r.failed), (1, 0));
+
+    // Discarded, its text goes back to the composer of those recipients.
+    let id = h.store.enqueue(&h.acct, &dm).unwrap();
+    h.store.discard(&h.acct, id).unwrap();
+    assert_eq!(h.store.drafts(&h.acct).unwrap()[0].0, r#"dm:["h1"]"#);
+}
+
+#[tokio::test]
+async fn a_bcc_copy_waits_out_duplicate_suppression_a_post_does_not() {
+    let mut h = setup(Duration::from_secs(5)).await;
+    Mock::given(method("POST"))
+        .and(path("/spa/item"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {"status": 400, "message": "Post cancelled: you posted the same text less than 2 minutes ago (duplicate suppression), or an addon blocked it."}
+        })))
+        .mount(&h.server)
+        .await;
+    h.store
+        .enqueue(
+            &h.acct,
+            &Action::Dm {
+                to: r#"["h3",{"bcc":true}]"#.into(),
+                title: String::new(),
+                body: "same".into(),
+            },
+        )
+        .unwrap();
+    h.store.enqueue(&h.acct, &post("same")).unwrap();
+    let r = flush_outbox(&h.client, &mut h.store, &h.acct, NOW)
+        .await
+        .unwrap();
+    assert_eq!((r.sent, r.failed, r.retrying), (0, 1, 1));
+    assert_eq!(states(&h), [OutboxState::RetryWait, OutboxState::Failed]);
+
+    // Scheduled, the hub's check never lapses before its time: fail, say why.
+    h.store
+        .enqueue(
+            &h.acct,
+            &Action::Dm {
+                to: r#"["h4",{"bcc":true,"created":"2027-01-02T09:30","delayed":1}]"#.into(),
+                title: String::new(),
+                body: "same".into(),
+            },
+        )
+        .unwrap();
+    flush_outbox(&h.client, &mut h.store, &h.acct, NOW)
+        .await
+        .unwrap();
+    let rows = h.store.outbox_open(&h.acct).unwrap();
+    let last = rows.last().unwrap();
+    assert_eq!(last.state, OutboxState::Failed);
+    assert!(
+        last.last_error.contains("Suppress duplicates"),
+        "{}",
+        last.last_error
+    );
+}

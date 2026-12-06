@@ -211,6 +211,11 @@ pub enum MenuAct {
     ConfirmDeleteWikiPage(String, String),
     /// Stream filters to apply (`tui/netfilter.rs`).
     Net(Box<super::netfilter::NetFilter>),
+    /// A confirmed write (`tui/pages.rs`).
+    Hub(Box<Action>),
+    /// A connection's role picker, and its removal question (id, name).
+    ConnRoles(i64, String),
+    ConnRemove(i64, String),
 }
 
 /// The ⋯ menu of a post or comment (the web's "more actions" plus the action bar).
@@ -285,36 +290,35 @@ pub fn post_menu(it: &ItemRow, in_window: bool, dislike: bool) -> Popup {
     }
 }
 
-impl App {
-    /// Copies a post's attachments into `<data>/outbox-files/<n>/` so the
-    /// queued post still has them if the originals move; flush uploads the
-    /// copies and deletes them once the post is on the hub. As the outbox
-    /// target's `files` entries.
-    // ponytail: copies of a post discarded from the outbox stay behind;
-    // sweep outbox-files for dirs no open row names if that ever adds up.
-    fn stage_files(&self, paths: &[String]) -> Result<Vec<Value>, String> {
-        if paths.is_empty() {
-            return Ok(Vec::new());
-        }
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let dir = self
-            .media_dir
-            .with_file_name("outbox-files")
-            .join(stamp.to_string());
-        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-        paths
-            .iter()
-            .map(|p| {
-                let src = std::path::Path::new(p);
-                let to = dir.join(src.file_name().unwrap_or_default());
-                std::fs::copy(src, &to).map_err(|e| format!("{p}: {e}"))?;
-                Ok(serde_json::json!({"path": to.to_string_lossy()}))
-            })
-            .collect()
+/// Copies an item's attachments into `<data>/outbox-files/<n>/` (beside
+/// `media_dir`) so the queued item still has them if the originals move;
+/// flush uploads the copies and deletes them once the item is on the hub.
+/// As the outbox row's `files` entries.
+// ponytail: copies of an item discarded from the outbox stay behind;
+// sweep outbox-files for dirs no open row names if that ever adds up.
+fn stage_files(media_dir: &std::path::Path, paths: &[String]) -> Result<Vec<Value>, String> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
     }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let dir = media_dir
+        .with_file_name("outbox-files")
+        .join(stamp.to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    paths
+        .iter()
+        .map(|p| {
+            let src = std::path::Path::new(p);
+            let to = dir.join(src.file_name().unwrap_or_default());
+            std::fs::copy(src, &to).map_err(|e| format!("{p}: {e}"))?;
+            Ok(serde_json::json!({"path": to.to_string_lossy()}))
+        })
+        .collect()
+}
 
+impl App {
     fn push_win(&mut self, kind: WinKind, mode: WinMode) {
         self.next_win += 1;
         let id = self.next_win;
@@ -365,15 +369,21 @@ impl App {
         let Some(a) = self.acct().cloned() else {
             return Ok(());
         };
-        // A comment (from search): open its thread, if the top is cached.
+        // A comment (from search): open its thread, if the top is cached,
+        // with the comment selected.
+        let hit = top.uuid.clone();
         let top = if top.parent_mid.is_empty() || top.parent_mid == top.mid {
             top
         } else {
             self.store.item_by_mid(&a, &top.parent_mid)?.unwrap_or(top)
         };
+        let at = |entries: &[(ItemRow, usize)]| entries.iter().position(|e| e.0.uuid == hit);
         if let Some(i) = self.windows.iter().position(
             |w| matches!(&w.kind, WinKind::Thread { entries, .. } if entries[0].0.uuid == top.uuid),
         ) {
+            if let WinKind::Thread { entries, sel, .. } = &mut self.windows[i].kind {
+                *sel = at(entries).unwrap_or(*sel);
+            }
             self.raise(i);
             return Ok(());
         }
@@ -384,10 +394,11 @@ impl App {
         };
         let refresh = !top.uuid.starts_with("local:");
         let uuid = top.uuid.clone();
+        let entries = thread_entries(top, comments);
         self.push_win(
             WinKind::Thread {
-                entries: thread_entries(top, comments),
-                sel: 0,
+                sel: at(&entries).unwrap_or(0),
+                entries,
                 scroll: 0,
                 fitted: None,
             },
@@ -444,7 +455,10 @@ impl App {
         // Options for the composers that have them (`postopts`): the draft's,
         // else what an edit starts from (stored quietly: not a draft yet).
         let kind = super::postopts::Kind::of(&target);
-        let opts = if kind == super::postopts::Kind::Plain {
+        let opts = if matches!(
+            kind,
+            super::postopts::Kind::Plain | super::postopts::Kind::Dm
+        ) {
             Value::Null
         } else {
             match serde_json::from_str::<Value>(&self.store.draft_extra(&a, &slot)?) {
@@ -926,7 +940,18 @@ impl App {
                 }
                 let text = body.text();
                 let opts = opts.clone();
+                // Attachments (the Files field) go with any composer that has one.
+                let files = match stage_files(&self.media_dir, &super::postopts::files(&opts)) {
+                    Ok(f) if f.is_empty() => String::new(),
+                    Ok(f) => Value::Array(f).to_string(),
+                    Err(e) => {
+                        self.notice = Some(e);
+                        return Ok(true);
+                    }
+                };
                 let ostr = |k: &str| opts[k].as_str().map(|s| s.trim().to_owned());
+                // Sent after the main action: a DM's Bcc copies.
+                let mut later: Vec<(Action, String)> = Vec::new();
                 let (action, draft) = match target.clone() {
                     Some((slot, _)) if super::notepad::of_slot(&slot).is_some() => {
                         let uuid = super::notepad::of_slot(&slot)
@@ -960,6 +985,28 @@ impl App {
                         let (c, uuid) = super::collection::of_slot(&slot).expect("guarded");
                         let t = title.text().trim().to_owned();
                         let page = if uuid.is_empty() {
+                            let text = match c {
+                                super::collection::Coll::Cards => {
+                                    match super::postopts::card_body(&opts, &t, &text) {
+                                        Ok(b) => b,
+                                        Err(e) => {
+                                            self.notice = Some(e);
+                                            return Ok(true);
+                                        }
+                                    }
+                                }
+                                _ => text.clone(),
+                            };
+                            let mut opts = opts.clone();
+                            if let Some(name) = ostr("layout").filter(|n| !n.is_empty()) {
+                                match super::collection::layout_id(self, &name) {
+                                    Ok(id) => opts["layout_template"] = id.into(),
+                                    Err(e) => {
+                                        self.notice = Some(e);
+                                        return Ok(true);
+                                    }
+                                }
+                            }
                             let base = super::collection::create_body(self, c, &t, &text);
                             let d = super::postopts::default_mode(self);
                             match super::postopts::coll_create(c, &base, &opts, d) {
@@ -991,16 +1038,71 @@ impl App {
                             slot,
                         )
                     }
-                    Some((slot, _)) if super::recipients::of_slot(&slot).is_some() => (
-                        Action::Dm {
-                            to: super::recipients::of_slot(&slot)
-                                .expect("guarded")
-                                .to_owned(),
-                            title: title.text().trim().to_owned(),
-                            body: text,
-                        },
-                        slot,
-                    ),
+                    Some((slot, _)) if super::recipients::of_slot(&slot).is_some() => {
+                        let title = title.text().trim().to_owned();
+                        let to = super::recipients::of_slot(&slot).expect("guarded");
+                        let known = self
+                            .acct()
+                            .and_then(|a| self.doc_json(a, "w:dm_recipients"))
+                            .unwrap_or_default();
+                        let (extras, bcc) = match super::postopts::dm_extras(&opts)
+                            .and_then(|x| Ok((x, super::postopts::bcc(&opts, &known)?)))
+                        {
+                            Ok(v) => v,
+                            Err(e) => {
+                                self.notice = Some(e);
+                                return Ok(true);
+                            }
+                        };
+                        let to: Vec<Value> = serde_json::from_str(to).unwrap_or_default();
+                        // Recipients, then the options object (`created`…),
+                        // which flush strips off (`flush::dm_target`).
+                        let target = |people: Vec<Value>| -> String {
+                            let mut v = people;
+                            v.extend(extras.clone());
+                            Value::Array(v).to_string()
+                        };
+                        // Bcc: one more DM each after the visible one, as the
+                        // web (`DMComposer.tsx`), never to someone already in
+                        // To. Marked `bcc`: flush waits out core's duplicate
+                        // suppression for them. Each copy gets its own staged
+                        // files: a sent copy deletes its own.
+                        let mut bcc_opts = extras.clone().unwrap_or_else(|| serde_json::json!({}));
+                        bcc_opts["bcc"] = true.into();
+                        for x in bcc.iter().filter(|x| !to.iter().any(|t| t == x.as_str())) {
+                            let files = match stage_files(
+                                &self.media_dir,
+                                &super::postopts::files(&opts),
+                            ) {
+                                Ok(f) if f.is_empty() => String::new(),
+                                Ok(f) => Value::Array(f).to_string(),
+                                Err(e) => {
+                                    self.notice = Some(e);
+                                    return Ok(true);
+                                }
+                            };
+                            later.push((
+                                Action::Dm {
+                                    to: Value::Array(vec![
+                                        Value::String(x.clone()),
+                                        bcc_opts.clone(),
+                                    ])
+                                    .to_string(),
+                                    title: title.clone(),
+                                    body: text.clone(),
+                                },
+                                files,
+                            ));
+                        }
+                        (
+                            Action::Dm {
+                                to: target(to),
+                                title,
+                                body: text,
+                            },
+                            slot,
+                        )
+                    }
                     Some((parent, _)) => (
                         Action::Comment {
                             parent: parent.clone(),
@@ -1011,14 +1113,7 @@ impl App {
                     None => {
                         let title = title.text().trim().to_owned();
                         let r =
-                            super::postopts::request(&opts, super::postopts::default_mode(self))
-                                .and_then(|mut r| {
-                                    let f = self.stage_files(&super::postopts::files(&opts))?;
-                                    if !f.is_empty() {
-                                        r["files"] = f.into();
-                                    }
-                                    Ok(r)
-                                });
+                            super::postopts::request(&opts, super::postopts::default_mode(self));
                         match r {
                             Ok(r) => (
                                 Action::Post {
@@ -1042,7 +1137,10 @@ impl App {
                 }
                 self.notice = None;
                 self.close_win(i);
-                self.enqueue(action)?;
+                self.enqueue_files(action, &files)?;
+                for (a, f) in later {
+                    self.enqueue_files(a, &f)?;
+                }
             }
             "back" => {
                 // Never lose typed text: body and title go to drafts.
@@ -1208,6 +1306,13 @@ impl App {
                     return Ok(false);
                 }
             }
+            // The web offers widths in its grid slots only (`Slot.tsx` isFullWidth).
+            (KeyCode::Char('w'), Some(i)) if slot != "right" => {
+                if let Some(d) = widgets::entry_id(&cur[i]).and_then(widgets::def) {
+                    cur[i] = widgets::next_span(&cur[i], d);
+                    self.edit_slot(slot, Some(cur))?;
+                }
+            }
             (KeyCode::Char('a') | KeyCode::Enter, _) => {
                 let mut st = ListState::default();
                 st.select(Some(0));
@@ -1299,6 +1404,17 @@ impl App {
                 self.enqueue(Action::BookmarkDelete { target })?
             }
             MenuAct::DeleteSavedSearch(id) => self.enqueue(Action::SavedSearchDelete { id })?,
+            MenuAct::Hub(a) => {
+                self.enqueue(*a)?;
+                self.reload()?;
+                self.kick();
+            }
+            MenuAct::ConnRoles(id, name) => {
+                self.popup = Some(super::connections::roles_menu(self, id, &name));
+            }
+            MenuAct::ConnRemove(id, name) => {
+                self.popup = Some(super::connections::remove_confirm(id, &name));
+            }
             MenuAct::ConnectTo(address) => {
                 self.notice = Some(format!("Connection request to {address} queued."));
                 self.enqueue(Action::Connect { address })?

@@ -30,15 +30,25 @@ pub struct Sheet {
     pub module: Module,
     pub key: &'static str,
     pub sel: usize,
+    /// A sub-page (one address book, group, profile…; `tui/pages.rs`).
+    pub sub: Option<String>,
 }
 
 impl Sheet {
+    pub fn new(module: Module, key: &'static str) -> Sheet {
+        Sheet {
+            module,
+            key,
+            sel: 0,
+            sub: None,
+        }
+    }
+
     /// The hub doc it shows (`solidified_sync::widget_doc_path` names).
     pub fn doc(&self) -> Option<String> {
         match (self.module, self.key) {
             (Module::Settings, "notifications" | "features") => Some(format!("set_{}", self.key)),
-            (Module::Admin, k) => Some(format!("adm_{k}")),
-            _ => None,
+            _ => super::pages::doc(self),
         }
     }
 }
@@ -53,12 +63,12 @@ fn has_view(m: Module, key: &str) -> bool {
         ) | (
             Module::Settings,
             "terminal" | "display" | "notifications" | "features" | "integrations"
-        ) | (Module::Admin, "summary" | "inspect-queue" | "queueworker")
-    )
+        )
+    ) || super::pages::has_view(m, key)
 }
 
 #[derive(Debug, Clone)]
-enum Act {
+pub enum Act {
     None,
     /// Runs a key action (Terminal: theme, view, sort).
     Run(&'static str),
@@ -69,10 +79,18 @@ enum Act {
         body: Value,
         local: Local,
     },
+    /// Opens a form over the page.
+    Form(Box<super::settings::FormSpec>),
+    /// Queues a write; with a question, asks it first (y/n).
+    Write(Box<Action>, Option<String>),
+    /// Opens a hub page in the browser.
+    Web(String),
+    /// Opens a sub-page of this section.
+    Sub(String),
 }
 
 #[derive(Debug, Clone)]
-enum Local {
+pub enum Local {
     None,
     /// `spa_prefs[key] = value` (what `App::reload` reads modes and
     /// modules from).
@@ -81,19 +99,32 @@ enum Local {
     Feature(String, bool),
 }
 
-struct Row {
-    label: String,
-    value: String,
-    note: String,
-    act: Act,
+pub struct Row {
+    pub label: String,
+    pub value: String,
+    pub note: String,
+    pub act: Act,
+    /// What `d` does on this row.
+    pub del: Option<Act>,
+    /// A heading row (bold, nothing to run).
+    pub head: bool,
 }
 
-fn row(label: impl Into<String>, value: impl Into<String>) -> Row {
+pub fn row(label: impl Into<String>, value: impl Into<String>) -> Row {
     Row {
         label: label.into(),
         value: value.into(),
         note: String::new(),
         act: Act::None,
+        del: None,
+        head: false,
+    }
+}
+
+pub fn head(label: impl Into<String>) -> Row {
+    Row {
+        head: true,
+        ..row(label, "")
     }
 }
 
@@ -171,11 +202,7 @@ impl App {
             .filter(|k| secs.iter().any(|s| s.key == *k))
             .or_else(|| secs.iter().find(|s| has_view(m, s.key)).map(|s| s.key))
             .unwrap_or("");
-        self.mode = Mode::Sheet(Sheet {
-            module: m,
-            key,
-            sel: 0,
-        });
+        self.mode = Mode::Sheet(Sheet::new(m, key));
         Ok(())
     }
 
@@ -202,11 +229,7 @@ impl App {
             }
             key => {
                 self.focus = Focus::Main;
-                self.mode = Mode::Sheet(Sheet {
-                    module: m,
-                    key,
-                    sel: 0,
-                });
+                self.mode = Mode::Sheet(Sheet::new(m, key));
             }
         }
         self.sec_last.insert(self.module(), s.key);
@@ -245,18 +268,32 @@ impl App {
         let s = s.clone();
         let rows = self.sheet_rows(&s).unwrap_or_default();
         let last = rows.len().saturating_sub(1);
+        let cur = rows.get(s.sel.min(last));
         match a {
-            "open" => match rows.get(s.sel.min(last)).map(|r| r.act.clone()) {
-                Some(Act::Run(id)) => {
-                    self.dispatch(id)?;
+            "open" => {
+                if let Some(act) = cur.map(|r| r.act.clone()) {
+                    self.sheet_run(act)?;
                 }
-                Some(Act::Set {
-                    target,
-                    body,
-                    local,
-                }) => self.set_setting(target, body, local)?,
-                _ => {}
+            }
+            "item.delete" => match cur.and_then(|r| r.del.clone()) {
+                Some(act) => self.sheet_run(act)?,
+                None => return Ok(false),
             },
+            "item.new" => match super::pages::new_act(self, &s) {
+                Some(act) => self.sheet_run(act)?,
+                None => return Ok(false),
+            },
+            "back" if s.sub.is_some() => {
+                if let Mode::Sheet(m) = &mut self.mode {
+                    // An add list (`<id>+`) goes back to its page.
+                    m.sub = m
+                        .sub
+                        .as_deref()
+                        .and_then(|x| x.strip_suffix('+'))
+                        .map(str::to_owned);
+                    m.sel = 0;
+                }
+            }
             _ => {
                 let Mode::Sheet(m) = &mut self.mode else {
                     return Ok(false);
@@ -265,6 +302,63 @@ impl App {
             }
         }
         Ok(true)
+    }
+
+    /// Runs a row's action.
+    pub(super) fn sheet_run(&mut self, act: Act) -> Result<()> {
+        match act {
+            Act::None => {}
+            Act::Run(id) => {
+                self.dispatch(id)?;
+            }
+            Act::Set {
+                target,
+                body,
+                local,
+            } => self.set_setting(target, body, local)?,
+            Act::Form(spec) => {
+                self.popup = Some(super::windows::Popup::Settings(Box::new(
+                    super::settings::Form::hub(*spec),
+                )))
+            }
+            Act::Write(action, None) => {
+                self.enqueue(*action)?;
+                self.reload()?;
+                self.kick();
+            }
+            Act::Write(action, Some(q)) => {
+                let mut list = ListState::default();
+                list.select(Some(0));
+                self.popup = Some(super::windows::Popup::Menu {
+                    title: q,
+                    items: vec![
+                        ('y', "Yes".into(), super::windows::MenuAct::Hub(action)),
+                        ('n', "No".into(), super::windows::MenuAct::Nothing),
+                    ],
+                    list,
+                });
+            }
+            Act::Web(url) => {
+                let url = match self.acct() {
+                    Some(a) if url.starts_with('/') => format!("{}{url}", a.hub),
+                    _ => url,
+                };
+                self.notice = Some(match super::open_url(&url) {
+                    Ok(()) => "Opened it on the web.".into(),
+                    Err(e) => format!("Couldn't open {url}: {e}"),
+                });
+            }
+            Act::Sub(sub) => {
+                if let Mode::Sheet(m) = &mut self.mode {
+                    m.sub = Some(sub);
+                    m.sel = 0;
+                }
+                if let Some(a) = self.acct().cloned() {
+                    self.want_docs(&a);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn set_setting(&mut self, target: String, body: Value, local: Local) -> Result<()> {
@@ -302,13 +396,13 @@ impl App {
         Ok(())
     }
 
-    fn doc_json(&self, a: &solidified_store::Account, key: &str) -> Option<Value> {
+    pub(super) fn doc_json(&self, a: &solidified_store::Account, key: &str) -> Option<Value> {
         let (v, _) = self.store.doc(a, key).ok().flatten()?;
         serde_json::from_str(&v).ok()
     }
 
     /// A sheet's rows (`None`: its doc isn't fetched yet).
-    fn sheet_rows(&self, s: &Sheet) -> Option<Vec<Row>> {
+    pub(super) fn sheet_rows(&self, s: &Sheet) -> Option<Vec<Row>> {
         let a = self.acct()?;
         let doc = match s.doc() {
             Some(d) => Some(self.doc_json(a, &format!("w:{d}"))?),
@@ -507,7 +601,7 @@ impl App {
                 }
                 v
             }
-            _ => Vec::new(),
+            _ => super::pages::rows(self, s, &doc, &queued),
         })
     }
 }
@@ -586,8 +680,10 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
         .sections()
         .iter()
         .find(|x| x.key == s.key)
-        .map_or(s.module.label(), |x| x.label);
-    let b = block(app, title, app.focus == Focus::Main).style(t.base);
+        .map_or(s.module.label(), |x| x.label)
+        .to_owned();
+    let title = super::pages::title(app, &s).unwrap_or(title);
+    let b = block(app, &title, app.focus == Focus::Main).style(t.base);
     let inner = b.inner(area);
     f.render_widget(b, area);
     let Some(rows) = app.sheet_rows(&s) else {
@@ -602,6 +698,7 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let lw = rows
         .iter()
+        .filter(|r| !r.head)
         .map(|r| r.label.chars().count())
         .max()
         .unwrap_or(0)
@@ -609,6 +706,15 @@ pub fn draw(f: &mut Frame, app: &mut App, area: Rect) {
     let grid = rows
         .iter()
         .map(|r| {
+            if r.head {
+                return GridRow::new(vec![
+                    Line::default(),
+                    Line::from(Span::styled(
+                        r.label.clone(),
+                        t.body.heading.add_modifier(Modifier::BOLD),
+                    )),
+                ]);
+            }
             let pad = lw.saturating_sub(r.label.chars().count()) + 2;
             let value_style = match r.act {
                 Act::None => t.base,

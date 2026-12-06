@@ -298,6 +298,9 @@ fn widget_height(w: &Placed, rows: &[Row], cap: u16) -> u16 {
         _ => {}
     }
     let lines: usize = rows.iter().map(row_height).sum();
+    // A cover doesn't count against the cap: the card's text still shows.
+    let cover = rows.iter().any(|r| matches!(r.pic, Some(Pic::Banner(_))));
+    let cap = cap.saturating_add(if cover { BANNER_H } else { 0 });
     ((lines.max(1) + 2) as u16).min(cap)
 }
 
@@ -308,6 +311,74 @@ fn row_height(r: &Row) -> usize {
         Some(Pic::Banner(_)) => BANNER_H as usize,
         Some(Pic::Avatar(_)) => text.max(2),
         None => text,
+    }
+}
+
+/// Narrowest a widget gets beside others in a grid slot; a narrower
+/// width steps up, as the web's container queries step 4 columns down to
+/// 3, 2, 1 without changing what is saved.
+const GRID_MIN: u16 = 24;
+
+/// Packs a grid slot's widgets into rows of twelfths (the web's
+/// `.slot-grid`): each widget with its span, at least what keeps it
+/// `GRID_MIN` wide. Returns (index, span) per row.
+fn grid(spans: &[u8], width: u16) -> Vec<Vec<(usize, u8)>> {
+    let cols = (width / GRID_MIN).clamp(1, 12) as u8;
+    let least = 12u8.div_ceil(cols);
+    let mut out: Vec<Vec<(usize, u8)>> = Vec::new();
+    let mut used = 12;
+    for (i, &s) in spans.iter().enumerate() {
+        let s = s.clamp(least, 12);
+        if used + s > 12 {
+            out.push(Vec::new());
+            used = 0;
+        }
+        used += s;
+        out.last_mut().expect("pushed").push((i, s));
+    }
+    out
+}
+
+/// Height of a grid slot: each row as tall as its tallest widget.
+fn grid_height(app: &App, list: &[Placed], width: u16, cap: u16) -> u16 {
+    let h: Vec<u16> = list
+        .iter()
+        .map(|w| widget_height(w, &widgets::rows(app, w), cap))
+        .collect();
+    let spans: Vec<u8> = list.iter().map(|w| w.span).collect();
+    grid(&spans, width)
+        .iter()
+        .map(|r| r.iter().map(|&(i, _)| h[i]).max().unwrap_or(0))
+        .sum()
+}
+
+/// Lays a grid slot (header, contentTop, footer) out in rows by width.
+fn draw_grid(f: &mut Frame, app: &mut App, area: Rect, list: &[Placed], cap: u16) {
+    if list.is_empty() || area.height == 0 {
+        return;
+    }
+    let prepared: Vec<(&Placed, Vec<Row>)> =
+        list.iter().map(|w| (w, widgets::rows(app, w))).collect();
+    let spans: Vec<u8> = list.iter().map(|w| w.span).collect();
+    let rows = grid(&spans, area.width);
+    let heights = Layout::vertical(rows.iter().map(|r| {
+        Constraint::Max(
+            r.iter()
+                .map(|&(i, _)| widget_height(prepared[i].0, &prepared[i].1, cap))
+                .max()
+                .unwrap_or(0),
+        )
+    }))
+    .flex(Flex::Start)
+    .split(area);
+    for (r, band) in rows.iter().zip(heights.iter()) {
+        let cells = Layout::horizontal(r.iter().map(|&(_, s)| Constraint::Ratio(s.into(), 12)))
+            .flex(Flex::Start)
+            .split(*band);
+        for (&(i, _), cell) in r.iter().zip(cells.iter()) {
+            let (w, rows) = &prepared[i];
+            draw_widget(f, app, *cell, w, rows);
+        }
     }
 }
 
@@ -478,7 +549,7 @@ fn draw_widget(f: &mut Frame, app: &mut App, area: Rect, w: &Placed, rows: &[Row
             None => None,
         };
         if let (Some(pic), Some(size)) = (&r.pic, size) {
-            draw_thumb(
+            thumb(
                 f,
                 app,
                 pic.url(),
@@ -492,6 +563,7 @@ fn draw_widget(f: &mut Frame, app: &mut App, area: Rect, w: &Placed, rows: &[Row
                     size.width,
                     size.height,
                 ),
+                matches!(pic, Pic::Banner(_)),
             );
         }
         y += h;
@@ -503,7 +575,21 @@ fn draw_widget(f: &mut Frame, app: &mut App, area: Rect, w: &Placed, rows: &[Row
 const THUMBS_MAX: usize = 64;
 
 pub(super) fn draw_thumb(f: &mut Frame, app: &mut App, url: &str, area: Rect) {
-    let key = (url.to_owned(), area.width, area.height);
+    thumb(f, app, url, area, false);
+}
+
+/// `fill`: crop to the box's shape and fill it (the web's `object-cover`),
+/// instead of fitting the whole picture inside it.
+fn thumb(f: &mut Frame, app: &mut App, url: &str, area: Rect, fill: bool) {
+    let key = (
+        if fill {
+            format!("cover:{url}")
+        } else {
+            url.to_owned()
+        },
+        area.width,
+        area.height,
+    );
     if !app.thumbs.contains_key(&key) {
         if app.thumbs.len() >= THUMBS_MAX {
             app.thumbs.clear();
@@ -512,7 +598,7 @@ pub(super) fn draw_thumb(f: &mut Frame, app: &mut App, url: &str, area: Rect) {
         let img = app
             .picker
             .as_ref()
-            .and_then(|p| load_image(p, &path, area.as_size()))
+            .and_then(|p| load_image(p, &path, area.as_size(), fill))
             .map_or(Img::Unavailable, Img::Ready);
         app.thumbs.insert(key.clone(), img);
     }
@@ -621,7 +707,7 @@ pub(super) fn key_hint(app: &App) -> String {
             };
         }
         Some(Popup::Layout { .. }) => {
-            return " a add  e settings  d remove  J/K move down/up  r reset slot to defaults  Esc done (saved as you go, shared with the web)".into();
+            return " a add  e settings  w width  d remove  J/K move down/up  r reset slot to defaults  Esc done (saved as you go, shared with the web)".into();
         }
         None => {}
     }
@@ -797,8 +883,8 @@ fn main_actions(app: &App) -> Vec<&'static str> {
         Mode::Outbox { .. } => vec!["outbox.retry", "outbox.discard", "back"],
         Mode::Notifications { .. } => vec!["open", "notif.web", "notif.all_read", "back"],
         Mode::Files { .. } => vec!["files.confirm", "list.down", "back"],
-        Mode::Hq => vec!["focus.next"],
-        Mode::Sheet(_) => vec!["list.down", "open", "back"],
+        Mode::Widgets(_) => vec!["focus.next"],
+        Mode::Sheet(s) => super::pages::hints(s),
         Mode::Calendar(_) => vec![
             "list.down",
             "open",
@@ -825,6 +911,8 @@ fn main_actions(app: &App) -> Vec<&'static str> {
             "back",
         ],
         Mode::Manage(_) => vec!["list.down", "open", "manage.default", "item.new", "back"],
+        Mode::Moderate(_) => vec!["list.down", "mod.approve", "item.delete", "open", "back"],
+        Mode::Help(_) => vec!["list.down", "scroll.down", "back"],
         Mode::Jellyfin(j) if j.typing() => vec!["line.submit", "back"],
         Mode::Matrix(m) => m.hint_actions(),
         Mode::Jellyfin(_) => vec![
@@ -870,14 +958,15 @@ fn main_actions(app: &App) -> Vec<&'static str> {
             "item.delete",
             "back",
         ],
-        Mode::Chat { .. } => vec!["open", "list.down", "back"],
-        Mode::ChatRoom { .. } => vec!["chat.send", "chat.older", "back"],
+        Mode::Chat { .. } => vec!["open", "item.new", "item.edit", "item.delete", "back"],
+        Mode::ChatRoom { .. } => vec!["chat.send", "chat.newline", "chat.older", "back"],
         Mode::Connections { input: Some(_), .. } => vec!["line.submit", "back"],
         Mode::Connections { .. } => {
             vec![
                 "open",
                 "conn.approve",
                 "conn.connect",
+                "conn.menu",
                 "tab.next",
                 "list.down",
                 "back",
@@ -994,14 +1083,9 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
     );
 
     // Main column: widgets above, the view, widgets below (HQ: widgets only).
-    let height = |app: &App, v: &[Placed], cap: u16| -> u16 {
-        v.iter()
-            .map(|w| widget_height(w, &widgets::rows(app, w), cap))
-            .sum()
-    };
-    if matches!(app.mode, Mode::Hq) {
+    if matches!(app.mode, Mode::Widgets(_)) {
         let all: Vec<_> = page.top.iter().chain(&page.footer).cloned().collect();
-        draw_widgets(f, app, cols.main, &all, u16::MAX);
+        draw_grid(f, app, cols.main, &all, u16::MAX);
     } else {
         // The card feed is one centred column (its widgets with it), like
         // the web's content column; other pages use the full width.
@@ -1016,13 +1100,13 @@ pub(super) fn draw(f: &mut Frame, app: &mut App) {
             cols.main
         };
         let [top, main, bottom] = Layout::vertical([
-            Constraint::Max(height(app, &page.top, 10)),
+            Constraint::Max(grid_height(app, &page.top, area.width, 10)),
             Constraint::Fill(1),
-            Constraint::Max(height(app, &page.footer, 10)),
+            Constraint::Max(grid_height(app, &page.footer, area.width, 10)),
         ])
         .areas(area);
-        draw_widgets(f, app, top, &page.top, 10);
-        draw_widgets(f, app, bottom, &page.footer, 10);
+        draw_grid(f, app, top, &page.top, 10);
+        draw_grid(f, app, bottom, &page.footer, 10);
         if matches!(app.mode, Mode::Feed) {
             draw_feed(f, app, main);
         }
@@ -1825,7 +1909,7 @@ fn image_rows(app: &mut App, url: &str, width: u16) -> Option<((String, u16), us
         let img = app
             .picker
             .as_ref()
-            .and_then(|p| load_image(p, &path, Size::new(width, IMAGE_ROWS)))
+            .and_then(|p| load_image(p, &path, Size::new(width, IMAGE_ROWS), false))
             .map_or(Img::Unavailable, Img::Ready);
         app.images.insert(key.clone(), img);
     }
@@ -1841,6 +1925,7 @@ fn load_image(
     picker: &ratatui_image::picker::Picker,
     path: &std::path::Path,
     size: Size,
+    fill: bool,
 ) -> Option<ratatui_image::protocol::Protocol> {
     let mut reader = image::ImageReader::open(path)
         .ok()?
@@ -1851,12 +1936,35 @@ fn load_image(
     limits.max_image_height = Some(4096);
     limits.max_alloc = Some(32 << 20);
     reader.limits(limits);
-    let img = reader.decode().ok()?;
+    let mut img = reader.decode().ok()?;
+    if fill {
+        // Centre crop to the box's pixel shape, so the fit fills it.
+        let fs = picker.font_size();
+        let (bw, bh) = (
+            u32::from(size.width) * u32::from(fs.width),
+            u32::from(size.height) * u32::from(fs.height),
+        );
+        let (w, h) = (img.width(), img.height());
+        if bw > 0 && bh > 0 && w > 0 && h > 0 {
+            let (cw, ch) = if u64::from(w) * u64::from(bh) > u64::from(h) * u64::from(bw) {
+                ((u64::from(h) * u64::from(bw) / u64::from(bh)) as u32, h)
+            } else {
+                (w, (u64::from(w) * u64::from(bh) / u64::from(bw)) as u32)
+            };
+            img = img.crop_imm((w - cw) / 2, (h - ch) / 2, cw.max(1), ch.max(1));
+        }
+    }
     // Recently viewed: keep it through the cache's LRU pruning.
     if let Ok(f) = std::fs::File::options().write(true).open(path) {
         let _ = f.set_modified(std::time::SystemTime::now());
     }
-    picker.new_protocol(img, size, Resize::Fit(None)).ok()
+    // A filled cover may be smaller than its box: scale it up to fill.
+    let resize = if fill {
+        Resize::Scale(Some(image::imageops::FilterType::Triangle))
+    } else {
+        Resize::Fit(None)
+    };
+    picker.new_protocol(img, size, resize).ok()
 }
 
 /// The composer: optional title row, the body editor (word-wrapped, real
@@ -2454,6 +2562,14 @@ fn draw_connections(f: &mut Frame, app: &mut App, body: Rect) {
             if c.unreachable {
                 head.push(Span::styled("  unreachable", t.danger));
             }
+            for b in super::connections::badges(c) {
+                head.push(Span::styled(" · ", t.rule));
+                head.push(Span::styled(b, t.warning));
+            }
+            if !c.role.is_empty() && c.role != "default" {
+                head.push(Span::styled(" · ", t.rule));
+                head.push(Span::styled(c.role.clone(), t.muted));
+            }
             let detail = format!(
                 "{} · {} · since {}",
                 c.address,
@@ -2627,6 +2743,10 @@ fn outbox_what(r: &solidified_store::OutboxRow) -> String {
         OutboxKind::NpAudience => format!("show now playing to: {}", r.body),
         OutboxKind::Setting => format!("setting {}: {}", r.target, r.body),
         OutboxKind::ManageDefault => format!("make channel {} the default", r.body),
+        OutboxKind::Moderate => format!("{} a moderated item", r.body),
+        OutboxKind::HubWrite | OutboxKind::HubCreate => {
+            r.title.split('\n').next().unwrap_or(&r.target).to_owned()
+        }
         OutboxKind::MxSend => format!("Matrix message: {}", r.body),
     }
 }
@@ -2747,7 +2867,7 @@ fn draw_notifications(f: &mut Frame, app: &mut App, area: Rect) {
 fn draw_overlay(f: &mut Frame, app: &mut App, main: Rect) {
     let t = app.theme.clone();
     match &app.mode {
-        Mode::Feed | Mode::Hq => {}
+        Mode::Feed | Mode::Widgets(_) => {}
         Mode::Calendar(_) => super::calendar::draw(f, app, main),
         Mode::Notepad { .. } => super::notepad::draw(f, app, main),
         Mode::Collection { .. } => super::collection::draw(f, app, main),
@@ -2756,6 +2876,8 @@ fn draw_overlay(f: &mut Frame, app: &mut App, main: Rect) {
         Mode::Photos(_) => super::photos::draw(f, app, main),
         Mode::Bookmarks(_) => super::bookmarks::draw(f, app, main),
         Mode::Manage(_) => super::manage::draw(f, app, main),
+        Mode::Moderate(_) => super::moderate::draw(f, app, main),
+        Mode::Help(_) => super::help::draw(f, app, main),
         Mode::Jellyfin(_) => super::jellyfin::draw(f, app, main),
         Mode::Sheet(_) => super::sheet::draw(f, app, main),
         Mode::Matrix(_) => super::matrix::draw(f, app, main),
@@ -2938,9 +3060,17 @@ fn draw_popup(f: &mut Frame, app: &mut App, body: Rect) {
                         Some(i) => {
                             let e = &cur[i];
                             let id = widgets::entry_id(e).unwrap_or("?");
-                            let label = widgets::def(id).map_or(id, |w| w.label);
+                            let def = widgets::def(id);
+                            let label = def.map_or(id, |w| w.label);
+                            let width = match def {
+                                Some(d) if slot != "right" => {
+                                    format!("{}  ", widgets::span_label(widgets::span(e, d)))
+                                }
+                                _ => String::new(),
+                            };
                             ListItem::new(Line::from(vec![
                                 Span::styled(format!("   {label}  "), t.base),
+                                Span::styled(width, t.muted),
                                 Span::styled(widgets::note(e, m), t.muted),
                             ]))
                         }
@@ -3022,6 +3152,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn grid_packs_twelfths_and_widens_when_narrow() {
+        // Wide: four quarters on a row, then a full-width one.
+        assert_eq!(
+            grid(&[3, 3, 3, 3, 12], 120),
+            [vec![(0, 3), (1, 3), (2, 3), (3, 3)], vec![(4, 12)]]
+        );
+        // 80 cells hold three: quarters become thirds; a 9 leaves no room.
+        assert_eq!(
+            grid(&[3, 3, 3, 9, 3], 80),
+            [vec![(0, 4), (1, 4), (2, 4)], vec![(3, 9)], vec![(4, 4)]]
+        );
+        // Too narrow for two: everything full width.
+        assert_eq!(grid(&[6, 6], 40), [vec![(0, 12)], vec![(1, 12)]]);
+    }
+
+    #[test]
     fn columns_follow_the_web_breakpoints() {
         let at = |w: u16, nav: bool, side: bool| columns(Rect::new(0, 0, w, 40), nav, side);
         let c = at(200, false, false);
@@ -3063,20 +3209,38 @@ mod tests {
 
         let ok = dir.join("ok.img");
         png(&ok, 400, 200);
-        let p = load_image(&picker, &ok, Size::new(30, IMAGE_ROWS)).expect("normal image loads");
+        let p =
+            load_image(&picker, &ok, Size::new(30, IMAGE_ROWS), false).expect("normal image loads");
         assert!(p.size().width <= 30 && p.size().height <= IMAGE_ROWS);
+
+        // A cover fills its box whatever its shape (fitted it would be a
+        // narrow strip: 800×100 in 34×7 cells is 34 wide but 2 rows).
+        let cover = dir.join("cover.img");
+        png(&cover, 800, 100);
+        let fitted = load_image(&picker, &cover, Size::new(34, 7), false).unwrap();
+        assert!(fitted.size().height < 7);
+        let filled = load_image(&picker, &cover, Size::new(34, 7), true).unwrap();
+        assert_eq!(filled.size(), Size::new(34, 7));
 
         let wide = dir.join("wide.img");
         png(&wide, 5000, 4);
         assert!(
-            load_image(&picker, &wide, Size::new(30, IMAGE_ROWS)).is_none(),
+            load_image(&picker, &wide, Size::new(30, IMAGE_ROWS), false).is_none(),
             "over the 4096px limit"
         );
 
         let junk = dir.join("junk.img");
         std::fs::write(&junk, b"<html>not an image</html>").unwrap();
-        assert!(load_image(&picker, &junk, Size::new(30, IMAGE_ROWS)).is_none());
-        assert!(load_image(&picker, &dir.join("missing.img"), Size::new(30, IMAGE_ROWS)).is_none());
+        assert!(load_image(&picker, &junk, Size::new(30, IMAGE_ROWS), false).is_none());
+        assert!(
+            load_image(
+                &picker,
+                &dir.join("missing.img"),
+                Size::new(30, IMAGE_ROWS),
+                false
+            )
+            .is_none()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

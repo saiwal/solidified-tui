@@ -14,6 +14,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "articles.content",
@@ -25,6 +26,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "articles.drafts",
@@ -36,6 +38,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "articles.related",
@@ -47,6 +50,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "articles.popular",
@@ -58,6 +62,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "articles.categories",
@@ -69,6 +74,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "articles.tags",
@@ -80,6 +86,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "articles.archive",
@@ -91,6 +98,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "articles.teaser",
@@ -102,6 +110,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "articles.series",
@@ -113,6 +122,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "blocks.rss",
@@ -124,6 +134,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "blocks.html",
@@ -135,6 +146,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "blocks.clock",
@@ -146,6 +158,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "blocks.pomodoro",
@@ -157,6 +170,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "blocks.weather",
@@ -168,6 +182,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "blocks.quote",
@@ -179,6 +194,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "blocks.embed",
@@ -190,6 +206,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "blocks.menu_bar",
@@ -201,6 +218,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "blocks.menu_tree",
@@ -212,6 +230,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "blocks.links",
@@ -223,6 +242,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "bookmarks.header",
@@ -234,6 +254,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "bookmarks.content",
@@ -245,6 +266,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "cal.header",
@@ -256,6 +278,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "cal.content",
@@ -267,6 +290,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "cal.tasks",
@@ -278,6 +302,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cal.calendar",
@@ -289,6 +314,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cal.event_card",
@@ -300,6 +326,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cards.header",
@@ -311,6 +338,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "cards.content",
@@ -322,6 +350,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "cards.drafts",
@@ -333,6 +362,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cards.related",
@@ -344,6 +374,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cards.popular",
@@ -355,6 +386,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cards.categories",
@@ -366,6 +398,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cards.tags",
@@ -377,6 +410,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cards.showcase",
@@ -388,6 +422,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cards.deck",
@@ -399,6 +434,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cart.header",
@@ -410,6 +446,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "cart.content",
@@ -421,6 +458,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "cart.cart",
@@ -432,6 +470,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cart.my_subscriptions",
@@ -443,6 +482,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cart.subscribers",
@@ -454,6 +494,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cart.item_card",
@@ -465,6 +506,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.details",
@@ -476,6 +518,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.feed",
@@ -487,6 +530,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.feed_chronological",
@@ -498,6 +542,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.feed_masonry",
@@ -509,6 +554,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.feed_list",
@@ -520,6 +566,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.feed_newspaper",
@@ -531,6 +578,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.feed_timeline",
@@ -542,6 +590,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.feed_scrapbook",
@@ -553,6 +602,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.connections",
@@ -564,6 +614,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.popular",
@@ -575,6 +626,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.categories",
@@ -586,6 +638,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.tags",
@@ -597,6 +650,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.archive",
@@ -608,6 +662,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.activity_heatmap",
@@ -619,6 +674,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "channel.places",
@@ -630,6 +686,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "chat.rooms_list",
@@ -641,6 +698,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 3,
     },
     WidgetDef {
         id: "chat.rooms_list_right",
@@ -652,6 +710,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "chat.bookmarkedRooms",
@@ -663,6 +722,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "chat.room_card",
@@ -674,6 +734,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cloud.header",
@@ -685,6 +746,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "cloud.content",
@@ -696,6 +758,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "cloud.bookmarks",
@@ -707,6 +770,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "cloud.categories",
@@ -718,6 +782,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "graph.filters",
@@ -729,6 +794,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "graph.backlinks",
@@ -740,6 +806,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "help.chooser",
@@ -751,6 +818,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "help.content",
@@ -762,6 +830,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "help.nav",
@@ -773,6 +842,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "help.tours",
@@ -784,6 +854,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "hq.birthdays",
@@ -795,6 +866,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "hq.delivery_health",
@@ -806,6 +878,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "hq.quick_compose",
@@ -817,6 +890,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "hq.quick_compose_right",
@@ -828,6 +902,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "hq.composer",
@@ -839,6 +914,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "hq.composer_header",
@@ -850,6 +926,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "hq.messages",
@@ -861,6 +938,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 3,
     },
     WidgetDef {
         id: "hq.channel_activities",
@@ -872,6 +950,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 3,
     },
     WidgetDef {
         id: "hq.drafts",
@@ -883,6 +962,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 3,
     },
     WidgetDef {
         id: "hq.scheduled",
@@ -894,6 +974,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "hq.saved_search_posts",
@@ -905,6 +986,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 3,
     },
     WidgetDef {
         id: "hq.filter_posts",
@@ -916,6 +998,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 3,
     },
     WidgetDef {
         id: "hq.upcoming_events",
@@ -927,6 +1010,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 3,
     },
     WidgetDef {
         id: "hq.usage_quotas",
@@ -938,6 +1022,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 3,
     },
     WidgetDef {
         id: "hq.usage_quotas_right",
@@ -949,6 +1034,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "hq.perf_stats",
@@ -960,6 +1046,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "inbox.filters",
@@ -971,6 +1058,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "jellyfin.header",
@@ -982,6 +1070,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "jellyfin.content",
@@ -993,6 +1082,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "jellyfin.nowplaying",
@@ -1004,6 +1094,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: true,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "jellyfin-profile.nowplaying",
@@ -1015,6 +1106,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "manage.header",
@@ -1026,6 +1118,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "manage.content",
@@ -1037,6 +1130,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "network.content",
@@ -1048,6 +1142,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "network.filters",
@@ -1059,6 +1154,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "network.savedSearch",
@@ -1070,6 +1166,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "notepad.header",
@@ -1081,6 +1178,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "notepad.content",
@@ -1092,6 +1190,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "notepad.quick",
@@ -1103,6 +1202,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "notepad.archive",
@@ -1114,6 +1214,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "notepad.categories",
@@ -1125,6 +1226,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "notepad.drafts",
@@ -1136,6 +1238,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "notepad.tags",
@@ -1147,6 +1250,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "shared.notifications",
@@ -1158,6 +1262,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: true,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "photos.header",
@@ -1169,6 +1274,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "photos.content",
@@ -1180,6 +1286,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "photos.albums",
@@ -1191,6 +1298,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "photos.album_strip",
@@ -1202,6 +1310,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "photos.slideshow",
@@ -1213,6 +1322,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: true,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "post.related",
@@ -1224,6 +1334,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "profile.content",
@@ -1235,6 +1346,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "pubstream.content",
@@ -1246,6 +1358,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "siteinfo.header",
@@ -1257,6 +1370,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "siteinfo.about",
@@ -1268,6 +1382,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "siteinfo.admin",
@@ -1279,6 +1394,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "siteinfo.service_classes",
@@ -1290,6 +1406,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "siteinfo.addons",
@@ -1301,6 +1418,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "siteinfo.themes",
@@ -1312,6 +1430,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "siteinfo.federation",
@@ -1323,6 +1442,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "viewconnections.content",
@@ -1334,6 +1454,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "webpages.header",
@@ -1345,6 +1466,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "webpages.content",
@@ -1356,6 +1478,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "webpages.drafts",
@@ -1367,6 +1490,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "wiki.header",
@@ -1378,6 +1502,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "wiki.content",
@@ -1389,6 +1514,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: true,
+        span: 12,
     },
     WidgetDef {
         id: "wiki.list",
@@ -1400,6 +1526,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
     WidgetDef {
         id: "wiki.drafts",
@@ -1411,6 +1538,7 @@ pub const WIDGETS: &[WidgetDef] = &[
         global: false,
         multi: false,
         locked: false,
+        span: 12,
     },
 ];
 

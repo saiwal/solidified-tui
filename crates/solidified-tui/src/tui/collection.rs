@@ -287,6 +287,32 @@ fn as_item(p: &Page) -> ItemRow {
 /// (`ArticleComposer.tsx`, `CardComposer.tsx`): the audience the web
 /// preselects (`useDefaultAclMode`: public only when the hub says so, else
 /// connections), and for articles the hub's language (required).
+/// A widget template's id by its name (hub doc `widget_templates`,
+/// `Handlers/WidgetTemplates.php`: `{templates: {<id>: {name, slots}}}`),
+/// for a new webpage's layout.
+pub fn layout_id(app: &App, name: &str) -> Result<String, String> {
+    let d = app
+        .acct()
+        .and_then(|a| app.doc_json(a, "w:widget_templates"))
+        .ok_or("The layouts aren't fetched yet: try again in a moment.")?;
+    let all = d["templates"].as_object().cloned().unwrap_or_default();
+    all.iter()
+        .find(|(_, t)| {
+            t["name"]
+                .as_str()
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case(name.trim()))
+        })
+        .map(|(id, _)| id.clone())
+        .ok_or_else(|| {
+            let names: Vec<&str> = all.values().filter_map(|t| t["name"].as_str()).collect();
+            if names.is_empty() {
+                "You have no layouts yet (they're made on the web).".to_owned()
+            } else {
+                format!("No layout named {name}; yours: {}.", names.join(", "))
+            }
+        })
+}
+
 pub fn create_body(app: &App, c: Coll, title: &str, body: &str) -> String {
     let nav: Value = app
         .acct()

@@ -106,8 +106,10 @@ def main():
             glob = bool(re.search(r"\bglobal:\s*true", o))
             multi = bool(re.search(r"\bmultiInstance:\s*true", o))
             locked = bool(re.search(r"\blocked:\s*true", o))
+            sp = re.search(r"\bdefaultSpan:\s*(\d+)", o)
+            span = int(sp.group(1)) if sp else 12
             rows.append(
-                (wid.group(1), name, slots, default_slots, defaults, contexts, glob, multi, locked)
+                (wid.group(1), name, slots, default_slots, defaults, contexts, glob, multi, locked, span)
             )
 
     def arr(xs):
@@ -121,14 +123,14 @@ def main():
         "",
         "pub const WIDGETS: &[WidgetDef] = &[",
     ]
-    for wid, name, slots, default_slots, defaults, contexts, glob, multi, locked in rows:
+    for wid, name, slots, default_slots, defaults, contexts, glob, multi, locked, span in rows:
         ctx = "None" if contexts is None else f"Some({arr(contexts)})"
         label_lit = name.replace("\\", "\\\\").replace('"', '\\"')
         out.append(
             f'    WidgetDef {{ id: "{wid}", label: "{label_lit}", slots: {arr(slots)}, '
             f"default_slots: {arr(default_slots)}, "
             f"defaults: {arr(defaults)}, contexts: {ctx}, global: {str(glob).lower()}, multi: {str(multi).lower()}, "
-            f"locked: {str(locked).lower()} }},"
+            f"locked: {str(locked).lower()}, span: {span} }},"
         )
     out.append("];")
     # The quote widget's list (`blocks/widgets/QuoteWidget.tsx`), same order:

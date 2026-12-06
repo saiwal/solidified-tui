@@ -393,6 +393,10 @@ pub async fn pull_nav<A: AuthProvider>(
         "pinned_paths",
         "featured",
         "installed_apps",
+        // `is_admin` lists the Admin page.
+        "viewer",
+        // The default article language (`Handlers/Nav.php`).
+        "language",
     ]
     .into_iter()
     .filter_map(|k| d.get(k).map(|v| (k.to_owned(), v.clone())))
@@ -432,6 +436,13 @@ pub async fn pull_nav<A: AuthProvider>(
 
 /// Read-only hub documents the TUI's widgets show, by name (the TUI asks for
 /// names, never paths). Cached in `hub_docs` as `w:<name>`.
+/// A route segment: lower case, digits, `-` and `_`.
+fn slug(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+}
+
 pub fn widget_doc_path(name: &str, nick: &str) -> Option<String> {
     Some(match name {
         "birthdays" => "/spa/connections/birthdays".into(),
@@ -440,11 +451,48 @@ pub fn widget_doc_path(name: &str, nick: &str) -> Option<String> {
         "delivery" => "/spa/delivery".into(),
         "tasks" => "/spa/tasks".into(),
         "account" => "/spa/settings/account".into(),
+        "siteinfo" => "/spa/siteinfo".into(),
+        "widget_templates" => "/spa/widget-templates".into(),
+        "moderate" => "/spa/moderate".into(),
         // The settings and admin pages' sections (`Handlers/Settings.php`,
         // `Handlers/Admin.php` get).
-        "set_notifications" | "set_features" => format!("/spa/settings/{}", &name[4..]),
-        "adm_summary" | "adm_inspect-queue" | "adm_queueworker" => {
-            format!("/spa/admin/{}", &name[4..])
+        n if n.starts_with("set_") && slug(&n[4..]) => format!("/spa/settings/{}", &n[4..]),
+        n if n.starts_with("adm_") && slug(&n[4..]) => format!("/spa/admin/{}", &n[4..]),
+        // Settings, directory and admin section pages (`tui/pages.rs`).
+        "profiles" => "/spa/profiles".into(),
+        "blocked" => "/spa/blocklist".into(),
+        "blocked_settings" => "/spa/blocklist/settings".into(),
+        "permcats" => "/spa/connections/permcats".into(),
+        "groups" => "/spa/privacy-groups".into(),
+        "tokens" => "/spa/tokens".into(),
+        "sources" => "/spa/sources".into(),
+        "pubsites" => "/spa/pubsites".into(),
+        "invite" => "/spa/invite".into(),
+        "addressbooks" => "/spa/addressbook".into(),
+        "viewconnections" => format!("/spa/profile/{nick}/connections"),
+        "help_nav" => "/spa/help/nav?section=user&lang=en".into(),
+        n if ["profiles:", "groups:", "groupadd:", "addressbook:", "help:"]
+            .iter()
+            .any(|p| n.starts_with(p)) =>
+        {
+            let (kind, arg) = n.split_once(':')?;
+            let id: u64 = arg.parse().unwrap_or(0);
+            match kind {
+                "profiles" if id > 0 => format!("/spa/profiles/{id}"),
+                "groups" if id > 0 => format!("/spa/privacy-groups/{id}"),
+                "groupadd" if id > 0 => format!("/spa/privacy-groups/{id}/members"),
+                "addressbook" if id > 0 => format!("/spa/addressbook/{id}"),
+                // Help topics are paths of slugs (`Handlers/Help.php` keeps
+                // only `[A-Za-z0-9_-/]` too).
+                "help"
+                    if arg
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-/".contains(&b)) =>
+                {
+                    format!("/spa/help/topic?section=user&lang=en&format=raw&topic={arg}")
+                }
+                _ => return None,
+            }
         }
         // core's datetime_convert takes relative times (`Handlers/Cal.php`).
         "events" => format!("/spa/cal/{nick}?start=now&end=%2B30%20days"),
@@ -679,6 +727,8 @@ pub async fn pull_widget_doc<A: AuthProvider>(
         client.dm_recipients().await?
     } else if name == "acl" {
         client.acl_entries().await?
+    } else if matches!(name, "tokens" | "profiles" | "permcats") {
+        client.get_envelope(&path).await?
     } else {
         client.get_data(&path).await?
     };
@@ -907,6 +957,25 @@ mod tests {
             "/spa/wiki/me/Notes/My(20)page"
         );
         assert_eq!(widget_doc_path("wiki:a/b", "me"), None);
+        assert_eq!(
+            widget_doc_path("set_profile", "me").unwrap(),
+            "/spa/settings/profile"
+        );
+        assert_eq!(widget_doc_path("set_../x", "me"), None);
+        assert_eq!(
+            widget_doc_path("adm_db-updates", "me").unwrap(),
+            "/spa/admin/db-updates"
+        );
+        assert_eq!(
+            widget_doc_path("groups:7", "me").unwrap(),
+            "/spa/privacy-groups/7"
+        );
+        assert_eq!(widget_doc_path("groups:x", "me"), None);
+        assert_eq!(
+            widget_doc_path("help:1-basics/network", "me").unwrap(),
+            "/spa/help/topic?section=user&lang=en&format=raw&topic=1-basics/network"
+        );
+        assert_eq!(widget_doc_path("help:a&b", "me"), None);
         assert_eq!(
             widget_doc_path("dir:Ann B&c", "me").unwrap(),
             "/spa/directory?search=Ann%20B%26c"

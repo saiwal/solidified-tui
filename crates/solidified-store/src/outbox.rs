@@ -196,6 +196,23 @@ pub enum Action {
     ManageDefault {
         channel_id: i64,
     },
+    /// A plain write to an SPA route: `create` when resending it could make
+    /// a second copy (a new group, guest, card…). `label` names it in the
+    /// outbox view; `forget` lists the hub docs (without `w:`, as prefixes)
+    /// it changes, dropped after it lands so they're fetched anew.
+    Hub {
+        create: bool,
+        method: String,
+        path: String,
+        body: String,
+        label: String,
+        forget: String,
+    },
+    /// Approve or drop an item in the moderation queue (`iid`).
+    Moderate {
+        iid: i64,
+        approve: bool,
+    },
 }
 
 /// Reactions besides like. Their state lives in the item's JSON (no columns):
@@ -300,6 +317,10 @@ pub enum OutboxKind {
     NpAudience,
     Setting,
     ManageDefault,
+    Moderate,
+    /// `target` = `<METHOD> <path>`, `title` = `<label>\n<forget,…>`.
+    HubWrite,
+    HubCreate,
     MxSend,
     /// Push a draft to the hub (`target` = its draft row).
     DraftSave,
@@ -345,6 +366,9 @@ impl OutboxKind {
             OutboxKind::NpAudience => "np_audience",
             OutboxKind::Setting => "setting",
             OutboxKind::ManageDefault => "manage_default",
+            OutboxKind::Moderate => "moderate",
+            OutboxKind::HubWrite => "hub_write",
+            OutboxKind::HubCreate => "hub_create",
             OutboxKind::MxSend => "mx_send",
             OutboxKind::DraftSave => "draft_save",
             OutboxKind::DraftDelete => "draft_delete",
@@ -387,6 +411,9 @@ impl OutboxKind {
             "np_audience" => OutboxKind::NpAudience,
             "setting" => OutboxKind::Setting,
             "manage_default" => OutboxKind::ManageDefault,
+            "moderate" => OutboxKind::Moderate,
+            "hub_write" => OutboxKind::HubWrite,
+            "hub_create" => OutboxKind::HubCreate,
             "mx_send" => OutboxKind::MxSend,
             "draft_save" => OutboxKind::DraftSave,
             "draft_delete" => OutboxKind::DraftDelete,
@@ -416,6 +443,7 @@ impl OutboxKind {
                 | OutboxKind::CollCreate
                 | OutboxKind::WikiCreate
                 | OutboxKind::DraftSave
+                | OutboxKind::HubCreate
         )
     }
 }
@@ -475,11 +503,14 @@ pub struct OutboxRow {
     /// `created_at` minus 10 minutes: lower bound when looking for this action on
     /// the server after a lost response, tolerant of clock skew (SYNC-DESIGN A3).
     pub lookup_since: String,
+    /// Local files to upload and append to the body when sent: `[{path,
+    /// bb?}]` JSON (`bb`: the hub's BBCode once uploaded), or empty.
+    pub files: String,
 }
 
 const COLUMNS: &str =
     "id, idempotency_key, kind, target, title, body, desired, local_uuid, created_at,
-    attempts, state, last_error, datetime(created_at, '-10 minutes')";
+    attempts, state, last_error, datetime(created_at, '-10 minutes'), files";
 
 fn from_row(r: &Row) -> rusqlite::Result<OutboxRow> {
     Ok(OutboxRow {
@@ -496,6 +527,7 @@ fn from_row(r: &Row) -> rusqlite::Result<OutboxRow> {
         state: OutboxState::parse(&r.get::<_, String>(10)?),
         last_error: r.get(11)?,
         lookup_since: r.get(12)?,
+        files: r.get(13)?,
     })
 }
 
@@ -508,6 +540,16 @@ pub(crate) fn new_key() -> String {
         .unwrap_or_default();
     let rand = RandomState::new().hash_one(ms);
     format!("{ms:012x}-{rand:016x}")
+}
+
+/// A queued DM's recipients as their JSON array: its target minus the
+/// options object that may end it (`["a","b",{"created":…}]`; recipients are
+/// xchan hashes, never braces; parsed in `solidified-sync`'s `dm_target`).
+pub fn dm_recipients(target: &str) -> String {
+    match target.find(",{") {
+        Some(i) => format!("{}]", &target[..i]),
+        None => target.to_owned(),
+    }
 }
 
 /// Where a queued post shows: a DM (recipients in `to`, a JSON array) only
@@ -528,6 +570,17 @@ fn now_utc(tx: &Connection) -> Result<String, Error> {
 impl Store {
     /// Queues an action and applies its optimistic change, atomically. Returns the outbox id.
     pub fn enqueue(&mut self, acct: &Account, action: &Action) -> Result<i64, Error> {
+        self.enqueue_files(acct, action, "")
+    }
+
+    /// [`Store::enqueue`] with files to upload when it's sent (`OutboxRow::files`),
+    /// in the same transaction, so no flush sees the row without them.
+    pub fn enqueue_files(
+        &mut self,
+        acct: &Account,
+        action: &Action,
+        files: &str,
+    ) -> Result<i64, Error> {
         let tx = self.conn.transaction()?;
         let id = match action {
             Action::Post { .. } | Action::Dm { .. } => {
@@ -1073,6 +1126,37 @@ impl Store {
                 &channel_id.to_string(),
                 None,
             )?,
+            Action::Hub {
+                create,
+                method,
+                path,
+                body,
+                label,
+                forget,
+            } => insert(
+                &tx,
+                acct,
+                &new_key(),
+                if *create {
+                    OutboxKind::HubCreate
+                } else {
+                    OutboxKind::HubWrite
+                },
+                &format!("{method} {path}"),
+                &format!("{label}\n{forget}"),
+                body,
+                None,
+                None,
+                "",
+            )?,
+            Action::Moderate { iid, approve } => replace_or_insert(
+                &tx,
+                acct,
+                OutboxKind::Moderate,
+                &iid.to_string(),
+                if *approve { "approve" } else { "drop" },
+                None,
+            )?,
             Action::WikiCreate { name } => insert(
                 &tx,
                 acct,
@@ -1118,6 +1202,12 @@ impl Store {
                       AND kind IN ('draft_save', 'draft_delete') AND state != 'sent')
                  WHERE id = ?1 AND depends_on IS NULL",
                 params![id, acct.hub, acct.channel],
+            )?;
+        }
+        if !files.is_empty() {
+            tx.execute(
+                "UPDATE outbox SET files = ?2 WHERE id = ?1",
+                params![id, files],
             )?;
         }
         tx.commit()?;
@@ -1171,6 +1261,15 @@ impl Store {
 
     /// Rewrites a row's target while it is being sent (a post records its
     /// uploaded attachments there, so a retry doesn't upload them again).
+    /// Records upload progress (`OutboxRow::files`).
+    pub fn set_files(&self, id: i64, files: &str) -> Result<(), Error> {
+        self.conn.execute(
+            "UPDATE outbox SET files = ?2 WHERE id = ?1",
+            params![id, files],
+        )?;
+        Ok(())
+    }
+
     pub fn set_target(&self, id: i64, target: &str) -> Result<(), Error> {
         self.conn.execute(
             "UPDATE outbox SET target = ?2 WHERE id = ?1",
@@ -1568,7 +1667,7 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
             // A DM's composer slot is `dm:` + its recipients (`tui/recipients.rs`).
             let draft_target = match row.kind {
                 OutboxKind::Post if !row.target.starts_with('[') => String::new(),
-                OutboxKind::Post => format!("dm:{}", row.target),
+                OutboxKind::Post => format!("dm:{}", dm_recipients(&row.target)),
                 _ => row.target.clone(),
             };
             let text = if row.title.is_empty() {
@@ -1644,6 +1743,9 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
         | OutboxKind::NpAudience
         | OutboxKind::Setting
         | OutboxKind::ManageDefault
+        | OutboxKind::Moderate
+        | OutboxKind::HubWrite
+        | OutboxKind::HubCreate
         | OutboxKind::MxSend
         | OutboxKind::DraftSave
         | OutboxKind::DraftDelete => {}
