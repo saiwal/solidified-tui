@@ -65,14 +65,14 @@ impl App {
         let last = list.len().saturating_sub(1);
         let cur = list.get(sel.min(last));
         match a {
-            "mod.approve" | "item.delete" => {
+            "moderate.approve" | "item.delete" => {
                 if let Some(iid) = cur.and_then(|i| i["iid"].as_i64()) {
-                    let approve = a == "mod.approve";
+                    let approve = a == "moderate.approve";
                     self.enqueue(Action::Moderate { iid, approve })?;
                     self.notice = Some(if approve { "Approved." } else { "Dropped." }.into());
                 }
             }
-            "open" => {
+            "list.open" => {
                 let url = cur.map(|i| s(&i["target"], "permalink").to_owned());
                 if let Some(url) = url.filter(|u| !u.is_empty()) {
                     self.notice = Some(match super::open_url(&url) {

@@ -282,6 +282,7 @@ pub async fn run(
                             ("back", Some(m)) => { let _ = m.send(json!(["seek", -10, "relative"])).await; }
                             ("vol+", Some(m)) => { let _ = m.send(json!(["add", "volume", 5])).await; }
                             ("vol-", Some(m)) => { let _ = m.send(json!(["add", "volume", -5])).await; }
+                            ("mute", Some(m)) => { let _ = m.send(json!(["cycle", "mute"])).await; }
                             // From MPRIS: `seek <relative secs>` / `seekto <absolute secs>`.
                             (c, Some(m)) if c.starts_with("seek") => {
                                 if let Some((how, secs)) = c.split_once(' ')

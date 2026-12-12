@@ -183,12 +183,13 @@ Mirrors the web's `PostCard` (`hubzilla-spa/src/shared/stream/components/PostCar
   letter first. Their selection is the same `▌` + `raised` as everywhere. A destructive choice asks first and its safe answer is the
   default selection.
 - The which-key popup (after the leader) is docked full width at the bottom,
-  titled with the keys so far (`␣ g  Go`), entries in columns sorted by key:
+  titled with the keys so far (`␣ g  Go to`, or `g  Go to` when typed plainly), entries in columns sorted by key:
   key in accent, groups `+Label` in the title style (the `+` keeps them apart
   with `NO_COLOR`). Keys are actions resolved through contexts
-  (`tui/keymap.rs`): a new key is an action id in `ACTIONS` plus a default in
-  `DEFAULTS` (bare letters belong to a view's context, global ones are chords
-  or leader sequences), handled in the view's `*_act`. Hint lines name action
+  (`tui/keymap.rs`): a new key is a binding in the SPA's shared
+  `keymap.json` (a terminal-only one with `platforms: ["tui"]`), then
+  `scripts/gen-keys.py`, handled in the view's `*_act`; only the leader's
+  own tail (`LEADER`) and terminal-internal actions (`OWN`) live in Rust. Hint lines name action
   ids (`draw::hint_actions`), never literal keys, so rebinding shows there too.
 - Messages after an action ("Approving Amy.", "Draft saved.", errors that
   aren't outbox failures) are toasts (the web's `ToastContainer`): set

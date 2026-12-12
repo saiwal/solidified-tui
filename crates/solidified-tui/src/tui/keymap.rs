@@ -10,8 +10,16 @@
 //! their own context and chords (Ctrl/Alt/F-keys) resolve, and the editing
 //! chords (`EDITING`) always stay with the field.
 //!
-//! The leader (Space by default) starts a which-key sequence for the long
-//! tail (`␣ g m` go to Messenger); a plain leader is ignored while typing.
+//! The defaults are the web's: `keys_gen.rs` is generated from the SPA's
+//! `keymap.json` (`scripts/gen-keys.py`), action ids included — never
+//! rename one. The keys a user changed in the web's Settings → Keyboard
+//! (pconfig `spa/keymap`, synced) are laid over them; `keybinds.toml` over
+//! both.
+//!
+//! Two-key sequences (`g n` go to Network, `g g` top) are typed as they are
+//! on the web, and also work after the leader (Space by default), which adds
+//! the terminal's own long tail (`␣ j p` play/pause); a plain leader is
+//! ignored while typing.
 //!
 //! `keybinds.toml` beside `config.toml`, merged over the defaults and
 //! re-read when it changes:
@@ -43,6 +51,7 @@ use ratatui::widgets::ListState;
 use ratatui::widgets::{Clear, Paragraph};
 use solidified_render::builtin_names;
 
+use super::keys_gen::{DEFAULTS, GROUPS, LABELS, SEQS};
 use super::nav::{Module, Target};
 use super::windows::{Popup, WinMode};
 use super::{App, Focus};
@@ -163,301 +172,81 @@ const PAGES: [(&str, Module); 26] = [
     ("go.jellyfin", Module::Jellyfin),
 ];
 
-/// Every action but the `go.<page>` ones: id, label (lower case: hints use it).
-pub const ACTIONS: &[(&str, &str)] = &[
-    // Anywhere.
-    ("quit", "quit"),
-    ("help", "keys"),
-    ("palette", "command palette"),
-    ("sync", "sync"),
-    ("reload", "reload"),
-    ("compose", "new post"),
-    ("theme.next", "next theme"),
-    ("view.toggle", "cards / list"),
-    ("sort.next", "next sort"),
-    ("layout.edit", "edit layout"),
-    ("account.next", "next account"),
-    ("window.restore", "restore window"),
-    ("focus.next", "next panel"),
-    ("focus.prev", "previous panel"),
-    ("focus.left", "panel to the left"),
-    ("focus.right", "panel to the right"),
-    ("history.back", "previous page"),
-    ("history.forward", "next page"),
-    ("nav.1", "nav entry 1"),
-    ("nav.2", "nav entry 2"),
-    ("nav.3", "nav entry 3"),
-    ("nav.4", "nav entry 4"),
-    ("nav.5", "nav entry 5"),
-    ("nav.6", "nav entry 6"),
-    ("nav.7", "nav entry 7"),
-    ("nav.8", "nav entry 8"),
-    ("nav.9", "nav entry 9"),
-    ("go.matrix", "Matrix"),
-    ("player.toggle", "pause / resume"),
-    ("player.next", "next track"),
-    ("player.prev", "previous track"),
-    ("player.fwd", "seek forward"),
-    ("player.back", "seek back"),
-    ("player.vol+", "volume up"),
-    ("player.vol-", "volume down"),
-    ("player.stop", "stop"),
-    ("player.fav", "favourite"),
-    // Shared by views.
-    ("back", "back"),
-    ("open", "open"),
-    ("list.down", "down"),
-    ("list.up", "up"),
-    ("list.top", "top"),
-    ("list.bottom", "bottom"),
-    ("list.page_down", "page down"),
-    ("list.page_up", "page up"),
-    ("scroll.down", "scroll down"),
-    ("scroll.up", "scroll up"),
-    ("item.new", "new"),
-    ("item.edit", "edit"),
-    ("item.delete", "delete"),
-    ("search", "search"),
-    ("tab.next", "next tab"),
-    ("tab.prev", "previous tab"),
-    ("post.reply", "reply"),
-    ("post.like", "like"),
-    ("post.dislike", "dislike"),
-    ("post.repeat", "repeat"),
-    ("post.menu", "actions"),
-    ("post.links", "links"),
-    ("post.reveal", "reveal"),
-    ("post.link1", "open link 1"),
-    ("post.link2", "open link 2"),
-    ("post.link3", "open link 3"),
-    ("post.link4", "open link 4"),
-    ("post.link5", "open link 5"),
-    ("post.link6", "open link 6"),
-    ("post.link7", "open link 7"),
-    ("post.link8", "open link 8"),
-    ("post.link9", "open link 9"),
-    // One view each.
-    ("feed.save_search", "save search"),
-    ("outbox.retry", "retry"),
-    ("outbox.discard", "discard"),
-    ("notif.all_read", "mark all read"),
-    ("notif.web", "open on web"),
-    ("conn.approve", "approve"),
-    ("conn.connect", "connect to…"),
-    ("conn.menu", "actions"),
-    ("files.confirm", "confirm held deletes"),
-    ("cal.next", "next month"),
-    ("cal.prev", "previous month"),
-    ("cal.today", "today"),
-    ("cal.task", "new task"),
-    ("coll.open", "comments / web"),
-    ("manage.default", "make default"),
-    ("mod.approve", "approve"),
-    ("photo.title", "title"),
-    ("photo.desc", "description"),
-    ("jf.mix", "instant mix"),
-    ("jf.lyrics", "lyrics"),
-    ("jf.share", "share"),
-    ("jf.audience", "profile audience"),
-    ("mx.reply", "reply"),
-    ("mx.edit", "edit"),
-    ("mx.react", "react"),
-    ("mx.view", "view image"),
-    ("mx.type", "type"),
-    ("win.mode", "modal / dock / page"),
-    ("win.minimise", "minimise"),
-    ("compose.send", "send"),
-    ("compose.preview", "preview"),
-    ("compose.title", "title / body"),
-    ("compose.audience", "audience"),
-    ("compose.options", "show/hide fields"),
-    ("line.submit", "ok"),
-    ("chat.send", "send"),
-    ("chat.newline", "new line"),
-    ("chat.older", "scroll up"),
-    ("chat.newer", "scroll down"),
-    ("chat.retry", "retry failed"),
-    ("chat.drop", "drop failed"),
-    ("widget.settings", "settings"),
-    ("widget.reset", "reset"),
+/// Terminal-only actions the shared map doesn't name: (id, label).
+const OWN: &[(&str, &str)] = &[("reload", "reload")];
+
+/// `nav.tab` (1-9 in the shared map) is one action per digit here.
+const NAV: [&str; 9] = [
+    "nav.1", "nav.2", "nav.3", "nav.4", "nav.5", "nav.6", "nav.7", "nav.8", "nav.9",
 ];
 
-/// (context, space-separated keys, action).
-const DEFAULTS: &[(Ctx, &str, &str)] = &[
-    (Ctx::Global, "ctrl+q", "quit"),
-    (Ctx::Global, "f1", "help"),
-    (Ctx::Global, "ctrl+k", "palette"),
-    (Ctx::Global, "f5", "sync"),
-    (Ctx::Global, "tab alt+j", "focus.next"),
-    (Ctx::Global, "backtab alt+k", "focus.prev"),
-    (Ctx::Global, "alt+h", "focus.left"),
-    (Ctx::Global, "alt+l", "focus.right"),
-    (Ctx::Global, "alt+left", "history.back"),
-    (Ctx::Global, "alt+right", "history.forward"),
-    (Ctx::Global, "ctrl+up", "window.restore"),
-    (Ctx::Global, "alt+1", "nav.1"),
-    (Ctx::Global, "alt+2", "nav.2"),
-    (Ctx::Global, "alt+3", "nav.3"),
-    (Ctx::Global, "alt+4", "nav.4"),
-    (Ctx::Global, "alt+5", "nav.5"),
-    (Ctx::Global, "alt+6", "nav.6"),
-    (Ctx::Global, "alt+7", "nav.7"),
-    (Ctx::Global, "alt+8", "nav.8"),
-    (Ctx::Global, "alt+9", "nav.9"),
-    (Ctx::Page, "esc q", "back"),
-    (Ctx::Page, "s", "sync"),
-    (Ctx::Page, "c", "compose"),
-    (Ctx::Page, "?", "help"),
-    (Ctx::List, "j down", "list.down"),
-    (Ctx::List, "k up", "list.up"),
-    (Ctx::List, "g home", "list.top"),
-    (Ctx::List, "G end", "list.bottom"),
-    (Ctx::List, "pagedown", "list.page_down"),
-    (Ctx::List, "pageup", "list.page_up"),
-    (Ctx::List, "enter", "open"),
-    (Ctx::Nav, "enter l right", "open"),
-    (Ctx::Reader, "J", "scroll.down"),
-    (Ctx::Reader, "K", "scroll.up"),
-    (Ctx::Items, "n", "item.new"),
-    (Ctx::Items, "e", "item.edit"),
-    (Ctx::Items, "d", "item.delete"),
-    (Ctx::Tabs, "right", "tab.next"),
-    (Ctx::Tabs, "left", "tab.prev"),
-    (Ctx::Post, "r", "post.reply"),
-    (Ctx::Post, "l", "post.like"),
-    (Ctx::Post, "d", "post.dislike"),
-    (Ctx::Post, "b", "post.repeat"),
-    (Ctx::Post, ".", "post.menu"),
-    (Ctx::Post, "L", "post.links"),
-    (Ctx::Post, "v", "post.reveal"),
-    (Ctx::Post, "1", "post.link1"),
-    (Ctx::Post, "2", "post.link2"),
-    (Ctx::Post, "3", "post.link3"),
-    (Ctx::Post, "4", "post.link4"),
-    (Ctx::Post, "5", "post.link5"),
-    (Ctx::Post, "6", "post.link6"),
-    (Ctx::Post, "7", "post.link7"),
-    (Ctx::Post, "8", "post.link8"),
-    (Ctx::Post, "9", "post.link9"),
-    (Ctx::Feed, "/", "search"),
-    (Ctx::Feed, "+", "feed.save_search"),
-    (Ctx::Outbox, "r", "outbox.retry"),
-    (Ctx::Manage, "*", "manage.default"),
-    (Ctx::Moderate, "a", "mod.approve"),
-    (Ctx::Outbox, "d", "outbox.discard"),
-    (Ctx::Notifications, "a", "notif.all_read"),
-    (Ctx::Notifications, "o", "notif.web"),
-    (Ctx::Connections, "a", "conn.approve"),
-    (Ctx::Connections, "n", "conn.connect"),
-    (Ctx::Connections, ".", "conn.menu"),
-    (Ctx::Files, "D", "files.confirm"),
-    (Ctx::Calendar, "l ] right", "cal.next"),
-    (Ctx::Calendar, "h [ left", "cal.prev"),
-    (Ctx::Calendar, "t", "cal.today"),
-    (Ctx::Calendar, "T", "cal.task"),
-    (Ctx::Collection, "o", "coll.open"),
-    (Ctx::Directory, "/", "search"),
-    (Ctx::Photos, "t", "photo.title"),
-    (Ctx::Photos, "D", "photo.desc"),
-    (Ctx::Jellyfin, "/", "search"),
-    (Ctx::Jellyfin, "i", "jf.mix"),
-    (Ctx::Jellyfin, "l", "jf.lyrics"),
-    (Ctx::Jellyfin, "P", "jf.share"),
-    (Ctx::Jellyfin, "A", "jf.audience"),
-    (Ctx::Jellyfin, "backspace", "back"),
-    (Ctx::Player, "p", "player.toggle"),
-    (Ctx::Player, ">", "player.next"),
-    (Ctx::Player, "<", "player.prev"),
-    (Ctx::Player, "]", "player.fwd"),
-    (Ctx::Player, "[", "player.back"),
-    (Ctx::Player, "+ =", "player.vol+"),
-    (Ctx::Player, "-", "player.vol-"),
-    (Ctx::Player, "x", "player.stop"),
-    (Ctx::Player, "*", "player.fav"),
-    (Ctx::Matrix, "r", "mx.reply"),
-    (Ctx::Matrix, "e", "mx.edit"),
-    (Ctx::Matrix, "+", "mx.react"),
-    (Ctx::Matrix, "v", "mx.view"),
-    (Ctx::Matrix, "i", "mx.type"),
-    (Ctx::Window, "ctrl+t m", "win.mode"),
-    (Ctx::Window, "ctrl+down _", "win.minimise"),
-    (Ctx::Composer, "ctrl+s", "compose.send"),
-    (Ctx::Composer, "ctrl+p", "compose.preview"),
-    (Ctx::Composer, "ctrl+l", "compose.audience"),
-    (Ctx::Composer, "ctrl+o", "compose.options"),
-    (Ctx::Composer, "tab backtab", "compose.title"),
-    (Ctx::Composer, "esc", "back"),
-    (Ctx::Line, "enter", "line.submit"),
-    (Ctx::Line, "esc", "back"),
-    (Ctx::Chat, "enter", "chat.send"),
-    (Ctx::Chat, "alt+enter", "chat.newline"),
-    (Ctx::Chat, "esc", "back"),
-    (Ctx::Chat, "pageup", "chat.older"),
-    (Ctx::Chat, "pagedown", "chat.newer"),
-    (Ctx::Chat, "ctrl+r", "chat.retry"),
-    (Ctx::Chat, "ctrl+x", "chat.drop"),
-    (Ctx::Chat, "tab", "focus.next"),
-    (Ctx::Chat, "backtab", "focus.prev"),
-    (Ctx::Widget, "e", "widget.settings"),
-    (Ctx::Widget, "d", "item.delete"),
-    (Ctx::Widget, "a", "notif.all_read"),
-    (Ctx::Widget, "n", "item.new"),
-    (Ctx::Widget, "x", "widget.reset"),
-];
-
-/// After the leader: sequence (characters) → action or "+Group".
+/// After the leader, on top of every `SEQS` sequence ("␣ g n" = "g n"):
+/// sequence (characters) → action or "+Group".
 const LEADER: &[(&str, &str)] = &[
-    ("g", "+Go"),
-    ("gn", "go.network"),
-    ("gm", "go.messenger"),
-    ("gM", "go.matrix"),
-    ("gi", "go.notifications"),
-    ("gc", "go.chat"),
-    ("gC", "go.calendar"),
-    ("gw", "go.channel"),
-    ("gp", "go.connections"),
-    ("gd", "go.directory"),
-    ("gs", "go.pubstream"),
-    ("gf", "go.files"),
-    ("go", "go.outbox"),
-    ("gh", "go.hq"),
-    ("gt", "go.notepad"),
-    ("ga", "go.articles"),
-    ("gk", "go.cards"),
-    ("gb", "go.webpages"),
-    ("gW", "go.wiki"),
-    ("gP", "go.photos"),
-    ("gB", "go.bookmarks"),
-    ("gA", "go.manage"),
-    ("gI", "go.siteinfo"),
-    ("gO", "go.moderate"),
-    ("gu", "go.profile"),
-    ("gH", "go.help"),
-    ("gr", "go.addressbook"),
-    ("gj", "go.jellyfin"),
-    ("j", "+Jellyfin"),
+    ("j", "+Player"),
     ("jp", "player.toggle"),
     ("jn", "player.next"),
-    ("jN", "player.prev"),
-    ("jl", "player.fwd"),
+    ("jN", "player.previous"),
+    ("jl", "player.forward"),
     ("jh", "player.back"),
-    ("j+", "player.vol+"),
-    ("j-", "player.vol-"),
+    ("j+", "player.volume_up"),
+    ("j-", "player.volume_down"),
+    ("jm", "player.mute"),
     ("js", "player.stop"),
     ("jf", "player.fav"),
-    ("u", "+UI"),
-    ("ut", "theme.next"),
-    ("uv", "view.toggle"),
-    ("us", "sort.next"),
-    ("ue", "layout.edit"),
-    ("ua", "account.next"),
-    ("c", "compose"),
+    ("c", "post.new"),
     ("s", "sync"),
     ("r", "reload"),
-    ("k", "palette"),
+    ("k", "palette.toggle"),
     ("w", "window.restore"),
-    ("?", "help"),
+    ("?", "keys.sheet"),
     ("q", "quit"),
+];
+
+/// The terminal's ids before it took the shared map's: `keybinds.toml`
+/// written for them keeps working.
+const RENAMED: &[(&str, &str)] = &[
+    ("help", "keys.sheet"),
+    ("palette", "palette.toggle"),
+    ("compose", "post.new"),
+    ("open", "list.open"),
+    ("search", "page.search"),
+    ("list.down", "list.next"),
+    ("list.up", "list.prev"),
+    ("tab.next", "page.tab_next"),
+    ("tab.prev", "page.tab_prev"),
+    ("scroll.down", "reader.down"),
+    ("scroll.up", "reader.up"),
+    ("item.new", "page.primary"),
+    ("notif.all_read", "notifications.read_all"),
+    ("notif.web", "notifications.web"),
+    ("conn.approve", "connections.approve"),
+    ("conn.connect", "page.primary"),
+    ("conn.menu", "item.menu"),
+    ("cal.next", "calendar.next"),
+    ("cal.prev", "calendar.previous"),
+    ("cal.today", "calendar.today"),
+    ("cal.task", "calendar.task"),
+    ("coll.open", "collection.open"),
+    ("mod.approve", "moderate.approve"),
+    ("jf.mix", "jellyfin.mix"),
+    ("jf.lyrics", "jellyfin.lyrics"),
+    ("jf.share", "jellyfin.share"),
+    ("jf.audience", "jellyfin.audience"),
+    ("mx.reply", "messenger.reply"),
+    ("mx.edit", "messenger.edit"),
+    ("mx.react", "messenger.react"),
+    ("mx.view", "messenger.view"),
+    ("mx.type", "messenger.input"),
+    ("compose.send", "composer.send"),
+    ("compose.preview", "composer.preview"),
+    ("compose.title", "composer.title"),
+    ("compose.audience", "composer.audience"),
+    ("compose.options", "composer.options"),
+    ("player.fwd", "player.forward"),
+    ("player.prev", "player.previous"),
+    ("player.vol+", "player.volume_up"),
+    ("player.vol-", "player.volume_down"),
 ];
 
 /// Chords a text field keeps for editing (`edit_key`), whatever is bound.
@@ -472,23 +261,34 @@ const EDITING: [(KeyCode, KeyModifiers); 8] = [
     (KeyCode::End, CTRL),
 ];
 
-/// The known action id (static), from a user's string.
+/// The known action id (static), from a user's string (old ids too).
 pub fn action(s: &str) -> Option<&'static str> {
-    ACTIONS
+    let s = RENAMED.iter().find(|r| r.0 == s).map_or(s, |r| r.1);
+    LABELS
         .iter()
+        .chain(OWN)
         .map(|a| a.0)
+        .chain(NAV)
         .chain(PAGES.iter().map(|p| p.0))
         .find(|a| *a == s)
 }
 
+/// An action's label, lower case (hints use it).
 pub fn label(id: &str) -> String {
     if let Some(p) = PAGES.iter().find(|p| p.0 == id) {
         return format!("go to {}", p.1.label());
     }
-    ACTIONS
-        .iter()
-        .find(|a| a.0 == id)
-        .map_or_else(|| id.to_owned(), |a| a.1.to_owned())
+    if let Some(n) = id.strip_prefix("nav.") {
+        return format!("nav entry {n}");
+    }
+    match LABELS.iter().chain(OWN).find(|a| a.0 == id) {
+        Some((_, l)) => {
+            let mut c = l.chars();
+            c.next()
+                .map_or_else(String::new, |f| f.to_lowercase().chain(c).collect())
+        }
+        None => id.to_owned(),
+    }
 }
 
 /// A key with only the modifiers that matter (Shift lives in a char's case).
@@ -636,9 +436,13 @@ pub struct Keymap {
     leader: Key,
     seqs: BTreeMap<String, Bind>,
     binds: Vec<(Ctx, Key, &'static str)>,
+    /// Keys that start a sequence without the leader ("g n").
+    plain: Vec<char>,
     /// The file and its mtime when read (re-read when it changes).
     path: Option<PathBuf>,
     mtime: Option<SystemTime>,
+    /// The hub's pconfig `spa/keymap`, as last synced.
+    synced: Option<serde_json::Value>,
 }
 
 impl Default for Keymap {
@@ -651,6 +455,12 @@ impl Keymap {
     /// The defaults with `text` (a `keybinds.toml`) merged over them, and
     /// what in it was not understood.
     pub fn parse(text: &str) -> (Keymap, Vec<String>) {
+        Keymap::parse_with(text, None)
+    }
+
+    /// The defaults, then `synced` (the keys the user changed in the web's
+    /// Settings → Keyboard), then `text` (`keybinds.toml`): the file wins.
+    pub fn parse_with(text: &str, synced: Option<&serde_json::Value>) -> (Keymap, Vec<String>) {
         let mut warn = Vec::new();
         let file: toml::Table = toml::from_str(text).unwrap_or_else(|e| {
             warn.push(e.message().to_owned());
@@ -658,7 +468,7 @@ impl Keymap {
         });
         let mut binds: Vec<(Ctx, Key, &'static str)> = DEFAULTS
             .iter()
-            .flat_map(|(c, keys, a)| {
+            .flat_map(|(c, keys, a, _)| {
                 keys.split_whitespace()
                     .map(move |k| (*c, Key::parse(k).expect("valid default key"), *a))
             })
@@ -668,10 +478,20 @@ impl Keymap {
             Some(g) => Some(Bind::Group(g.to_owned())),
             None => action(v).map(Bind::Do),
         };
-        let mut seqs: BTreeMap<String, Bind> = LEADER
+        let mut seqs: BTreeMap<String, Bind> = GROUPS
             .iter()
-            .map(|(k, v)| ((*k).to_owned(), seq_bind(v).expect("valid default")))
+            .map(|(g, l)| ((*g).to_owned(), Bind::Group((*l).to_owned())))
+            .chain(SEQS.iter().map(|(_, k, a)| ((*k).to_owned(), Bind::Do(a))))
+            .chain(
+                LEADER
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), seq_bind(v).expect("valid default"))),
+            )
             .collect();
+        let mut plain: Vec<char> = GROUPS.iter().filter_map(|g| g.0.chars().next()).collect();
+        if let Some(v) = synced {
+            apply_synced(&mut binds, &mut seqs, &mut plain, v);
+        }
         for (section, table) in &file {
             let Some(table) = table.as_table() else {
                 warn.push(format!("{section}: expected a [{section}] section"));
@@ -754,45 +574,87 @@ impl Keymap {
             leader,
             seqs,
             binds,
+            plain,
             path: None,
             mtime: None,
+            synced: None,
         };
         (km, warn)
     }
 
     /// `keybinds.toml` beside `config` (missing: the defaults).
     pub fn load(config: Option<&Path>) -> (Keymap, Vec<String>) {
-        let Some(path) = config.map(|c| c.with_file_name("keybinds.toml")) else {
-            return Keymap::parse("");
+        let mut k = Keymap {
+            path: config.map(|c| c.with_file_name("keybinds.toml")),
+            ..Keymap::default()
         };
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-        let (mut k, w) = match std::fs::read_to_string(&path) {
-            Ok(t) => {
-                let (k, w) = Keymap::parse(&t);
-                let w = w
-                    .into_iter()
-                    .map(|w| format!("{}: {w}", path.display()))
-                    .collect();
+        let w = k.rebuild();
+        (k, w)
+    }
+
+    /// Reads `keybinds.toml` again over the defaults and the synced keys.
+    fn rebuild(&mut self) -> Vec<String> {
+        let synced = self.synced.take();
+        let path = self.path.take();
+        let mtime = path
+            .as_ref()
+            .and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+        let read = path.as_ref().map(std::fs::read_to_string);
+        let (k, w) = match (&path, read) {
+            (Some(p), Some(Ok(t))) => {
+                let (k, w) = Keymap::parse_with(&t, synced.as_ref());
+                let w = w.into_iter().map(|w| format!("{}: {w}", p.display())).collect();
                 (k, w)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Keymap::parse(""),
-            Err(e) => (Keymap::default(), vec![format!("{}: {e}", path.display())]),
+            (Some(p), Some(Err(e))) if e.kind() != std::io::ErrorKind::NotFound => (
+                Keymap::parse_with("", synced.as_ref()).0,
+                vec![format!("{}: {e}", p.display())],
+            ),
+            _ => Keymap::parse_with("", synced.as_ref()),
         };
-        k.path = Some(path);
-        k.mtime = mtime;
-        (k, w)
+        *self = Keymap {
+            path,
+            mtime,
+            synced,
+            ..k
+        };
+        w
     }
 
     /// Re-reads the file when it changed since. `Some(warnings)` when it did.
     pub fn reload_if_changed(&mut self) -> Option<Vec<String>> {
-        let path = self.path.clone()?;
-        let now = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let path = self.path.as_ref()?;
+        let now = std::fs::metadata(path).and_then(|m| m.modified()).ok();
         if now == self.mtime {
             return None;
         }
-        let (k, w) = Keymap::load(Some(&path.with_file_name("config.toml")));
-        *self = k;
-        Some(w)
+        Some(self.rebuild())
+    }
+
+    /// The hub's pconfig `spa/keymap` (synced with the other hub documents):
+    /// rebuilds the map when it changed. `Some(warnings)` when it did.
+    pub fn set_synced(&mut self, v: Option<serde_json::Value>) -> Option<Vec<String>> {
+        if v == self.synced {
+            return None;
+        }
+        self.synced = v;
+        Some(self.rebuild())
+    }
+
+    /// `ev` starts a plain sequence ("g n") here: called when nothing in the
+    /// stack binds it.
+    pub fn starts_seq(&self, ev: &KeyEvent) -> Option<char> {
+        let key = Key::of(ev);
+        match key.0 {
+            KeyCode::Char(c)
+                if key.1.is_empty()
+                    && self.plain.contains(&c)
+                    && matches!(self.seqs.get(c.to_string().as_str()), Some(Bind::Group(_))) =>
+            {
+                Some(c)
+            }
+            _ => None,
+        }
     }
 
     /// The action `key` means in `stack` (most specific context first).
@@ -904,11 +766,14 @@ impl Keymap {
                 }
             }
         }
-        let anywhere = ACTIONS
+        // Bound everywhere or by sequence (not the list's "g g").
+        let anywhere = DEFAULTS
             .iter()
-            .take_while(|a| a.0 != "back")
-            .map(|a| a.0)
-            .chain(PAGES.iter().map(|p| p.0));
+            .filter(|d| d.0 == Ctx::Global && d.2 != "back")
+            .map(|d| d.2)
+            .chain(OWN.iter().map(|a| a.0))
+            .chain(PAGES.iter().map(|p| p.0))
+            .chain(SEQS.iter().filter(|s| s.0 == Ctx::Global).map(|s| s.2));
         for act in anywhere {
             if !out.iter().any(|o| o.0 == act) {
                 let seq = self.seqs.iter().find(|(_, b)| **b == Bind::Do(act));
@@ -919,7 +784,7 @@ impl Keymap {
                 out.push((act, keys));
             }
         }
-        out.retain(|o| !matches!(o.0, "quit" | "palette"));
+        out.retain(|o| !matches!(o.0, "quit" | "palette.toggle"));
         out
     }
 
@@ -947,6 +812,69 @@ impl Keymap {
     }
 }
 
+/// The keys a user changed on the web (pconfig `spa/keymap`,
+/// `{version, enabled, keys: {action: key}}`, only differences): each takes
+/// the place of the action's shared key — terminal alternatives (arrows,
+/// F-keys) stay — and `""` unbinds it. `enabled: false` is the web's answer
+/// to browser and screen-reader clashes, so the terminal keeps its keys.
+fn apply_synced(
+    binds: &mut Vec<(Ctx, Key, &'static str)>,
+    seqs: &mut BTreeMap<String, Bind>,
+    plain: &mut Vec<char>,
+    v: &serde_json::Value,
+) {
+    // pconfig values arrive as JSON text.
+    let v = match v {
+        serde_json::Value::String(t) => serde_json::from_str(t).unwrap_or_default(),
+        v => v.clone(),
+    };
+    let Some(keys) = v["keys"].as_object() else {
+        return;
+    };
+    for (id, k) in keys {
+        let (Some(act), Some(k)) = (action(id), k.as_str()) else {
+            continue; // web-only, or not a key
+        };
+        if act == "nav.tab" {
+            if k.is_empty() {
+                binds.retain(|b| !(b.0 == Ctx::Global && NAV.contains(&b.2)));
+            }
+            continue; // 1-9 can be switched off, not moved
+        }
+        let shared = || DEFAULTS.iter().filter(move |d| d.2 == act && d.3);
+        let ctxs: Vec<Ctx> = shared()
+            .map(|d| d.0)
+            .chain(SEQS.iter().filter(|s| s.2 == act).map(|s| s.0))
+            .collect();
+        for d in shared() {
+            if let Some(first) = d.1.split_whitespace().next().and_then(Key::parse) {
+                binds.retain(|b| !(b.0 == d.0 && b.1 == first && b.2 == act));
+            }
+        }
+        seqs.retain(|_, b| *b != Bind::Do(act));
+        let steps: Vec<&str> = k.split(' ').collect();
+        match steps[..] {
+            [""] => {}
+            [a, b] if a.chars().count() == 1 && b.chars().count() == 1 => {
+                if !seqs.contains_key(a) {
+                    seqs.insert(a.to_owned(), Bind::Group("…".into()));
+                }
+                plain.extend(a.chars());
+                seqs.insert(format!("{a}{b}"), Bind::Do(act));
+            }
+            [one] => {
+                if let Some(key) = Key::parse(&one.replace("mod+", "ctrl+")) {
+                    for c in ctxs {
+                        binds.retain(|b| !(b.0 == c && b.1 == key));
+                        binds.push((c, key, act));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 impl App {
     /// The hint line: each action's first key here, then its label.
     pub(super) fn hint(&self, acts: &[&str]) -> String {
@@ -968,7 +896,7 @@ impl App {
 
     /// Keys while the which-key popup is open. Returns false to quit.
     pub(super) fn leader_key(&mut self, key: KeyEvent) -> Result<bool> {
-        let Some(Popup::Leader(mut seq)) = self.popup.take() else {
+        let Some(Popup::Leader(mut seq, plain)) = self.popup.take() else {
             return Ok(true);
         };
         if self.keymap.is_leader(&key) {
@@ -978,23 +906,28 @@ impl App {
             KeyCode::Esc => {}
             KeyCode::Backspace if !seq.is_empty() => {
                 seq.pop();
-                self.popup = Some(Popup::Leader(seq));
+                if !(plain && seq.is_empty()) {
+                    self.popup = Some(Popup::Leader(seq, plain));
+                }
             }
             KeyCode::Char(c) => {
                 seq.push(c);
                 match self.keymap.get(&seq).cloned() {
-                    Some(Bind::Do(act)) => return self.global_act(act),
+                    // The view first: "g g" is the list's top.
+                    Some(Bind::Do(act)) => return self.dispatch(act),
                     _ if !self.keymap.next(&seq).is_empty() => {
-                        self.popup = Some(Popup::Leader(seq));
+                        self.popup = Some(Popup::Leader(seq, plain));
                     }
                     _ => {
-                        let l = self.keymap.leader_label();
-                        let shown: Vec<String> = seq.chars().map(String::from).collect();
-                        self.notice = Some(format!("{l} {}: not bound", shown.join(" ")));
+                        let mut shown: Vec<String> = seq.chars().map(String::from).collect();
+                        if !plain {
+                            shown.insert(0, self.keymap.leader_label());
+                        }
+                        self.notice = Some(format!("{}: not bound", shown.join(" ")));
                     }
                 }
             }
-            _ => self.popup = Some(Popup::Leader(seq)),
+            _ => self.popup = Some(Popup::Leader(seq, plain)),
         }
         Ok(true)
     }
@@ -1046,6 +979,14 @@ impl App {
             return Ok(true);
         }
         if let Some(cmd) = act.strip_prefix("player.") {
+            // The daemon's command names (`player.rs`).
+            let cmd = match cmd {
+                "forward" => "fwd",
+                "previous" => "prev",
+                "volume_up" => "vol+",
+                "volume_down" => "vol-",
+                c => c,
+            };
             self.jf_call("jf_ctl", serde_json::json!({ "cmd": cmd }));
             return Ok(true);
         }
@@ -1074,14 +1015,15 @@ impl App {
                 }
             }
             "quit" => return Ok(false),
-            "help" => {
+            "keys.sheet" => {
                 let ctxs = self.contexts();
                 self.popup = Some(Popup::Help { ctxs, scroll: 0 });
             }
-            "palette" => self.open_palette(),
+            "palette.toggle" => self.open_palette(),
             "sync" => self.sync_now(),
             "reload" => self.reload()?,
-            "compose" => self.new_post()?,
+            "post.new" => self.new_post()?,
+            "page.search" => self.notice = Some("Nothing to search on this page.".into()),
             "theme.next" => {
                 let names = builtin_names();
                 let i = names
@@ -1174,7 +1116,7 @@ impl App {
                     Mode::Chat { .. } => vec![Items, List, Page],
                     Mode::ChatRoom { .. } => vec![Chat],
                     Mode::Connections { input: Some(_), .. } => vec![Line],
-                    Mode::Connections { .. } => vec![Connections, Tabs, List, Page],
+                    Mode::Connections { .. } => vec![Connections, Items, Tabs, List, Page],
                     Mode::Files { .. } => vec![Files, List, Page],
                     Mode::Widgets(_) => vec![Page],
                     Mode::Calendar(_) => vec![Calendar, Items, List, Page],
@@ -1200,6 +1142,10 @@ impl App {
                 },
             }
         };
+        // The player keys work on every page while something is loaded.
+        if self.player["active"] == true && !s.contains(&Player) && !s[0].is_text() {
+            s.push(Player);
+        }
         s.push(Global);
         s
     }
@@ -1352,7 +1298,7 @@ impl App {
 
 /// The which-key popup: docked at the bottom, the keys that may follow in columns.
 pub fn draw(f: &mut Frame, app: &App, body: Rect) {
-    let Some(Popup::Leader(seq)) = &app.popup else {
+    let Some(Popup::Leader(seq, plain)) = &app.popup else {
         return;
     };
     let t = &app.theme;
@@ -1373,9 +1319,11 @@ pub fn draw(f: &mut Frame, app: &App, body: Rect) {
         width: body.width,
         height: h,
     };
-    let mut title = app.keymap.leader_label();
+    let mut title = if *plain { String::new() } else { app.keymap.leader_label() };
     for c in seq.chars() {
-        title.push(' ');
+        if !title.is_empty() {
+            title.push(' ');
+        }
         title.push(c);
     }
     let group = app.keymap.group_label(seq);
@@ -1495,8 +1443,16 @@ mod tests {
             }
         }
         // Every default action is known; every group leads somewhere.
-        for (_, _, a) in DEFAULTS {
+        for (_, _, a, _) in DEFAULTS {
             assert!(action(a).is_some(), "{a}");
+        }
+        for (_, _, a) in SEQS {
+            assert!(action(a).is_some(), "{a}");
+        }
+        // A plain sequence key is bound nowhere, or "g n" couldn't start.
+        for (g, _) in GROUPS {
+            let key = Key::parse(g).unwrap();
+            assert!(!k.binds.iter().any(|b| b.1 == key), "{g} is bound");
         }
         for (g, b) in &k.seqs {
             if matches!(b, Bind::Group(_)) {
@@ -1520,23 +1476,22 @@ mod tests {
         ];
         let key = |c| ev(KeyCode::Char(c), KeyModifiers::NONE);
         assert_eq!(k.resolve(&feed, &key('l')), Some("post.like"));
-        assert_eq!(k.resolve(&feed, &key('j')), Some("list.down"));
-        assert_eq!(k.resolve(&feed, &key('?')), Some("help"));
+        assert_eq!(k.resolve(&feed, &key('j')), Some("list.next"));
+        assert_eq!(k.resolve(&feed, &key('?')), Some("keys.sheet"));
         assert_eq!(
             k.resolve(&feed, &ev(KeyCode::Char('K'), SHIFT)),
-            Some("scroll.up")
+            Some("reader.up")
         );
         assert_eq!(
             k.resolve(&feed, &ev(KeyCode::Char('k'), CTRL)),
-            Some("palette")
+            Some("palette.toggle")
         );
-        assert_eq!(
-            k.resolve(&feed, &ev(KeyCode::Char('1'), ALT)),
-            Some("nav.1")
-        );
-        // Calendar's l is "next month", not a like.
+        assert_eq!(k.resolve(&feed, &key('1')), Some("nav.1"));
+        assert_eq!(k.resolve(&feed, &key('o')), Some("post.menu"));
+        // Calendar's ] and l are "next period", not a like.
         let cal = [Ctx::Calendar, Ctx::Items, Ctx::List, Ctx::Page, Ctx::Global];
-        assert_eq!(k.resolve(&cal, &key('l')), Some("cal.next"));
+        assert_eq!(k.resolve(&cal, &key('l')), Some("calendar.next"));
+        assert_eq!(k.resolve(&cal, &key(']')), Some("calendar.next"));
         // Typing: letters are text, chords still work, editing chords stay.
         let line = [Ctx::Line, Ctx::Global];
         assert_eq!(k.resolve(&line, &key('q')), None);
@@ -1561,7 +1516,12 @@ mod tests {
         assert_eq!(k.resolve(&chat, &ev(KeyCode::Enter, SHIFT)), None);
         // Hints name the key that really runs it here.
         assert_eq!(k.key_for(&feed, "post.like").as_deref(), Some("l"));
-        assert_eq!(k.key_for(&feed, "open").as_deref(), Some("Enter"));
+        assert_eq!(k.key_for(&feed, "list.open").as_deref(), Some("Enter"));
+        // "g g" and "g n": plain sequences.
+        assert_eq!(k.starts_seq(&key('g')), Some('g'));
+        assert_eq!(k.starts_seq(&key('x')), None);
+        assert_eq!(k.get("gg"), Some(&Bind::Do("list.top")));
+        assert_eq!(k.get("ut"), Some(&Bind::Do("theme.next")));
         assert_eq!(k.key_for(&cal, "post.like"), None);
     }
 
@@ -1603,6 +1563,9 @@ mod tests {
             "f" = "post.like"
             "l" = "none"
 
+            [list]
+            "n" = "list.down"
+
             [global]
             "alt+m" = "go.messenger"
 
@@ -1626,15 +1589,43 @@ mod tests {
             None,
             "an action on the prefix drops what's under it"
         );
-        assert_eq!(k.next("x"), vec![('y', "sync".into(), false)]);
+        assert_eq!(k.next("x"), vec![('y', "sync now".into(), false)]);
         let post = [Ctx::Post, Ctx::List, Ctx::Global];
         let key = |c| ev(KeyCode::Char(c), KeyModifiers::NONE);
         assert_eq!(k.resolve(&post, &key('f')), Some("post.like"));
+        // A pre-shared-map id still works.
+        assert_eq!(k.resolve(&post, &key('n')), Some("list.next"));
         assert_eq!(k.resolve(&post, &key('l')), None);
         assert_eq!(
             k.resolve(&post, &ev(KeyCode::Char('m'), ALT)),
             Some("go.messenger")
         );
+    }
+
+    #[test]
+    fn synced_keys_sit_between_defaults_and_file() {
+        let synced = serde_json::json!(
+            r#"{"version":1,"enabled":false,"keys":{"post.like":"f","go.hq":"g q","list.next":"","nav.tab":"","help.toggle":"x"}}"#
+        );
+        let (k, warn) = Keymap::parse_with("", Some(&synced));
+        assert!(warn.is_empty(), "{warn:?}");
+        let feed = [Ctx::Feed, Ctx::Post, Ctx::Reader, Ctx::List, Ctx::Global];
+        let key = |c| ev(KeyCode::Char(c), KeyModifiers::NONE);
+        assert_eq!(k.resolve(&feed, &key('f')), Some("post.like"));
+        assert_eq!(k.resolve(&feed, &key('l')), None);
+        assert_eq!(k.get("gq"), Some(&Bind::Do("go.hq")));
+        assert_eq!(k.get("gh"), None);
+        // Off: j goes, the terminal's ↓ stays; 1-9 off; enabled:false ignored.
+        assert_eq!(k.resolve(&feed, &key('j')), None);
+        assert_eq!(
+            k.resolve(&feed, &ev(KeyCode::Down, KeyModifiers::NONE)),
+            Some("list.next")
+        );
+        assert_eq!(k.resolve(&feed, &key('1')), None);
+        assert_eq!(k.resolve(&feed, &key('r')), Some("post.reply"));
+        // keybinds.toml wins.
+        let (k, _) = Keymap::parse_with("[post]\n\"f\" = \"post.reply\"\n", Some(&synced));
+        assert_eq!(k.resolve(&feed, &key('f')), Some("post.reply"));
     }
 
     #[test]

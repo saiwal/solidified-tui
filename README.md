@@ -64,17 +64,19 @@ Run `solidified-tui --help` or `<command> --help` for every option.
 
 ## Keys
 
-Every key runs a named action (`post.like`, `list.down`, `go.messenger`). What
-a key does depends on what has the focus: the focused window or widget first,
-then the page, then shared contexts (lists, posts, …), then the keys that work
-everywhere. `?` (or `F1`) shows every key that works where you are; the hint
-line and `Ctrl+K` show them too. `solidified-tui keys` prints the whole map.
+The keys are the web's: the shared map in the SPA (`keymap.json`), generated
+into the terminal by `scripts/gen-keys.py`. Keys you change in the web's
+Settings → Keyboard apply here too after a sync. Every key runs a named action
+(`post.like`, `list.next`, `go.messenger`). What a key does depends on what has
+the focus: the focused window or widget first, then the page, then shared
+contexts (lists, posts, …), then the keys that work everywhere. `?` (or `F1`)
+shows every key that works where you are; the hint line and `Ctrl+K` show them
+too. `solidified-tui keys` prints the whole map.
 
 Everywhere, even while typing:
 
 | Key | Action |
 |---|---|
-| `Alt+1` … `Alt+9` | The nav's entries, in order |
 | `Alt+←` / `Alt+→` | Previous / next page |
 | `Tab` / `Shift+Tab`, `Alt+j` / `Alt+k` | Next / previous panel |
 | `Alt+h` / `Alt+l` | Panel to the left / right (nav, page, widgets) |
@@ -82,27 +84,39 @@ Everywhere, even while typing:
 | `F1` | Keys here · `F5` sync · `Ctrl+↑` restore a minimised window |
 | `Ctrl+Q` | Quit |
 
-On any page (not while typing): `j`/`k`/`g`/`G`/PgUp/PgDn move, `Enter` opens,
-`Esc` or `q` goes back (never quits), `s` syncs, `c` writes a new post, `?` lists the keys.
-Posts: `r` reply, `l` like, `d` dislike, `b` repeat, `.` actions, `L` links,
-`1`-`9` open a link, `v` reveal, `J`/`K` scroll. Items (notes, events, pages):
-`n` new, `e` edit, `d` delete. Header switchers: `←`/`→`.
-
-In a text field, letters are text: only chords (Ctrl, Alt, F-keys) and the
-field's own keys (`Enter`, `Esc`, the composer's `Ctrl+S`) act. `Ctrl+W`,
-`Ctrl+U`, `Ctrl+K` and Ctrl+arrows always edit.
-
-The leader (`Space`) opens a which-key popup for everything else:
+On any page (not while typing), as on the web:
 
 | Keys | Action |
 |---|---|
-| `␣ g` + key | Go to a page: `n` network, `m` messenger, `M` Matrix, `i` notifications, `c` chat, `C` calendar, `w` channel, `p` connections, `d` directory, `s` public stream, `f` files, `o` outbox, `h` HQ, `t` notepad, `a` articles, `k` cards, `b` webpages, `W` wiki, `P` photos, `j` Jellyfin |
-| `␣ j` + key | Jellyfin player: `p` pause/resume, `n`/`N` next/previous, `l`/`h` seek, `+`/`-` volume, `s` stop, `f` favourite |
-| `␣ u` + key | UI: `t` theme, `v` cards/list, `s` sort, `e` edit the page's widget layout, `a` next account |
+| `j` / `k` (`↓` / `↑`), `g g` / `G` (Home / End), PgUp / PgDn, `Enter` | Move, open |
+| `1` … `9` | The nav's entries, in order |
+| `c` · `n` · `s` (or `/`) · `?` | New post · the page's new item · search · keys |
+| `g` + key | Go to a page: `n` network, `m` messenger, `M` Matrix, `i` notifications, `c` chat, `C` calendar, `w` channel, `p` connections, `d` directory, `s` public stream, `f` files, `o` outbox, `h` HQ, `t` notepad, `a` articles, `k` cards, `b` webpages, `W` wiki, `P` photos, `B` bookmarks, `A` channels, `I` site info, `O` moderation, `u` profile, `H` help, `r` address book, `j` Jellyfin |
+| `u` + key | View: `t` theme, `v` cards/list, `s` sort, `e` edit the page's widget layout, `a` next account |
+| `[` / `]` (`←` / `→`) | Previous / next tab; in the calendar, previous / next period (`t` today, `T` new task) |
+| `Esc` or `q` | Back (never quits) |
+
+Posts: `r` reply, `l` like, `d` dislike, `b` repeat, `o` actions, `v` reveal,
+`L` links (then `1`-`9`), `J`/`K` scroll. Items (notes, events, connections, …):
+`e` edit, `d` delete, `o` actions. While something plays, on every page:
+`p` play/pause, `,`/`.` seek, `<`/`>` previous/next, `m` mute, `=`/`-` volume,
+`x` stop, `F` favourite. `*` stars a post (also in its `.` menu), queued like a like.
+
+In a text field, letters are text: only chords (Ctrl, Alt, F-keys) and the
+field's own keys (`Enter`, `Esc`, the composer's `Ctrl+Enter` or `Ctrl+S`) act.
+`Ctrl+W`, `Ctrl+U`, `Ctrl+K` and Ctrl+arrows always edit.
+
+The leader (`Space`) opens a which-key popup with every `g`/`u` sequence
+above (`␣ g n` = `g n`) and the terminal's own long tail:
+
+| Keys | Action |
+|---|---|
+| `␣ j` + key | Player: `p` pause/resume, `n`/`N` next/previous, `l`/`h` seek, `+`/`-` volume, `m` mute, `s` stop, `f` favourite |
 | `␣ c` / `s` / `r` / `k` / `w` / `?` / `q` | New post / sync / reload / palette / restore a window / keys / quit |
 
 Rebind in `keybinds.toml` next to `config.toml` (re-read when it changes; a
-mistake falls back to the default and says so). One section per context, as
+mistake falls back to the default and says so). It wins over the keys synced
+from the web; ids from before the shared map (`list.down`, `help`) still work. One section per context, as
 `?` and `solidified-tui keys` name them; `solidified-tui keys --check` checks the file:
 
 ```toml

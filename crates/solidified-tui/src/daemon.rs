@@ -654,6 +654,7 @@ async fn deliver(
                 OutboxKind::React => "like",
                 OutboxKind::Dislike => "dislike",
                 OutboxKind::Repeat => "repeat",
+                OutboxKind::Star => "star",
                 OutboxKind::NotifySeen | OutboxKind::NotifyAllSeen => "read marker",
                 OutboxKind::Connect => "connection request",
                 OutboxKind::Approve => "connection approval",
@@ -988,7 +989,7 @@ async fn handle(
             "jf_ctl" => match req["cmd"].as_str() {
                 Some(
                     c @ ("toggle" | "next" | "prev" | "stop" | "fwd" | "back" | "fav" | "vol+"
-                    | "vol-"),
+                    | "vol-" | "mute"),
                 ) => {
                     let _ = player.tx.send(PCmd::Ctl(c.to_owned()));
                     reply(true, Value::Null)

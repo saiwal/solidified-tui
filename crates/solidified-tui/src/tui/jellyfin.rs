@@ -261,15 +261,15 @@ impl App {
                     Some((_, _, s)) => j.sel = s,
                     None => leave = true,
                 },
-                "tab.next" | "tab.prev" => {
-                    let step = if a == "tab.prev" { TABS.len() - 1 } else { 1 };
+                "page.tab_next" | "page.tab_prev" => {
+                    let step = if a == "page.tab_prev" { TABS.len() - 1 } else { 1 };
                     j.tab = (j.tab + step) % TABS.len();
                     j.stack.clear();
                     j.sel = 0;
                 }
-                "search" => j.input = Some(editor::Editor::single_line("")),
-                "jf.lyrics" => j.lyrics = !j.lyrics,
-                "open" => {
+                "page.search" => j.input = Some(editor::Editor::single_line("")),
+                "jellyfin.lyrics" => j.lyrics = !j.lyrics,
+                "list.open" => {
                     if let Some(i) = sel {
                         match container(&i) {
                             Some(k) => j.push(format!("{k}:{}", i.id), i.name.clone()),
@@ -286,7 +286,7 @@ impl App {
                         }
                     }
                 }
-                "jf.mix" => {
+                "jellyfin.mix" => {
                     if let Some(i) = sel {
                         j.push(format!("mix:{}", i.id), format!("Mix from {}", i.name));
                     }
@@ -297,14 +297,14 @@ impl App {
                     let _ = self.store.forget_doc(&doc_account(), &format!("jf:{d}"));
                     self.asked.remove(&format!("jf:{d}"));
                 }
-                "jf.share" => {
+                "jellyfin.share" => {
                     // What plays, else the selected entry (an album, a film…).
                     match playing(self).or(sel) {
                         Some(i) => self.share(&share_text(&i))?,
                         None => self.notice = Some("Nothing to share.".into()),
                     }
                 }
-                "jf.audience" if self.acct().is_some() => {
+                "jellyfin.audience" if self.acct().is_some() => {
                     let cur = self.np_audience().unwrap_or_else(|| "off".into());
                     let i = AUDIENCES.iter().position(|a| *a == cur).unwrap_or(0);
                     let audience = AUDIENCES[(i + 1) % AUDIENCES.len()].to_owned();

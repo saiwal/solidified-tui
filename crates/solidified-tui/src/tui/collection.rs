@@ -397,10 +397,10 @@ impl App {
                 self.mode = Mode::Feed;
                 return Ok(true);
             }
-            "scroll.down" => scroll = scroll.saturating_add(10),
-            "scroll.up" => scroll = scroll.saturating_sub(10),
-            "item.new" => self.compose_page(coll, None)?,
-            "open" | "item.edit" => match &cur {
+            "reader.down" => scroll = scroll.saturating_add(10),
+            "reader.up" => scroll = scroll.saturating_sub(10),
+            "page.primary" => self.compose_page(coll, None)?,
+            "list.open" | "item.edit" => match &cur {
                 Some(p) if p.editable() => self.compose_page(coll, Some(p))?,
                 Some(p) if p.uuid().is_empty() => {
                     self.notice = Some("Not sent yet: edit it once it's on the hub.".into())
@@ -424,7 +424,7 @@ impl App {
             }
             // With its comments, in the post window (reply and like there).
             // A webpage is a page of the channel's site: the web shows it.
-            "coll.open" if coll == Coll::Webpages => match &cur {
+            "collection.open" if coll == Coll::Webpages => match &cur {
                 Some(p) if !p.s("view_url").is_empty() => {
                     let url = p.s("view_url").to_owned();
                     self.notice = Some(match super::open_url(&url) {
@@ -435,7 +435,7 @@ impl App {
                 Some(_) => self.notice = Some("Not sent yet.".into()),
                 None => {}
             },
-            "coll.open" => match &cur {
+            "collection.open" => match &cur {
                 Some(p) if !p.uuid().is_empty() => self.open_thread(as_item(p))?,
                 Some(_) => self.notice = Some("Not sent yet.".into()),
                 None => {}

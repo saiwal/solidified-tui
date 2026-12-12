@@ -289,7 +289,7 @@ mod tests {
     #[test]
     fn every_builtin_loads_in_every_mode() {
         let names = builtin_names();
-        assert_eq!(names.len(), 29, "terminal + 27 SPA schemes + stardate");
+        assert_eq!(names.len(), 31, "terminal + 29 SPA schemes + stardate");
         assert_eq!(names[0], "terminal");
         assert!(names.iter().any(|n| n == "stardate") && names.iter().any(|n| n == "nord"));
         for n in &names {

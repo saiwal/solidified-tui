@@ -283,12 +283,12 @@ impl App {
                 Some(w) => v.sel = wikis(self).iter().position(|x| x.url == w).unwrap_or(0),
                 None => return Ok(Some(Leave)),
             },
-            "scroll.down" => v.scroll = v.scroll.saturating_add(10),
-            "scroll.up" => v.scroll = v.scroll.saturating_sub(10),
-            "item.new" => {
+            "reader.down" => v.scroll = v.scroll.saturating_add(10),
+            "reader.up" => v.scroll = v.scroll.saturating_sub(10),
+            "page.primary" => {
                 v.input = Some(editor::Editor::single_line(""));
             }
-            "open" | "item.edit" if v.wiki.is_none() => match cur {
+            "list.open" | "item.edit" if v.wiki.is_none() => match cur {
                 Some(w) if w.note.is_empty() => {
                     v.wiki = Some(w.url);
                     v.sel = 0;
@@ -298,7 +298,7 @@ impl App {
                 }
                 None => {}
             },
-            "open" | "item.edit" => {
+            "list.open" | "item.edit" => {
                 if let (Some(w), Some(p)) = (v.wiki.clone(), cur) {
                     match page_text(self, &w, &p.url) {
                         _ if p.note == "deleting" => {}

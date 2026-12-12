@@ -92,7 +92,7 @@ pub fn title(app: &App, s: &Sheet) -> Option<String> {
 
 /// The keys shown in the hint line.
 pub fn hints(s: &Sheet) -> Vec<&'static str> {
-    let mut v = vec!["list.down", "open"];
+    let mut v = vec!["list.next", "list.open"];
     let (new, del) = match (s.key, s.sub.as_deref()) {
         ("profile", None) | ("guest-access", _) | ("privacy-groups", None) => (true, true),
         ("privacy-groups", Some(x)) if !x.ends_with('+') => (true, true),
@@ -103,7 +103,7 @@ pub fn hints(s: &Sheet) -> Vec<&'static str> {
         _ => (false, false),
     };
     if new {
-        v.push("item.new");
+        v.push("page.primary");
     }
     if del {
         v.push("item.delete");

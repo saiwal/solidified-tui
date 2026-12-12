@@ -96,12 +96,12 @@ impl Mx {
     pub fn hint_actions(&self) -> Vec<&'static str> {
         if self.pick.is_some() {
             vec![
-                "list.up", "mx.reply", "mx.edit", "mx.react", "mx.view", "mx.type", "back",
+                "list.prev", "messenger.reply", "messenger.edit", "messenger.react", "messenger.view", "messenger.input", "back",
             ]
         } else if self.room.is_some() {
             vec!["chat.send", "back", "chat.older", "chat.retry", "chat.drop"]
         } else {
-            vec!["list.down", "open", "tab.prev", "back"]
+            vec!["list.next", "list.open", "page.tab_prev", "back"]
         }
     }
 }
@@ -265,8 +265,8 @@ impl App {
             let rooms = doc(self, "mx:rooms").unwrap_or_default();
             let last = rooms.len().saturating_sub(1);
             match a {
-                "back" | "tab.prev" => return Ok(Some(Step::Leave)),
-                "open" => {
+                "back" | "page.tab_prev" => return Ok(Some(Step::Leave)),
+                "list.open" => {
                     if let Some(r) = rooms.get(m.sel.min(last)) {
                         if r["invite"] == true {
                             self.notice =
@@ -307,23 +307,23 @@ impl App {
                     m.pick = None;
                     return Ok(Some(Step::Watch(None)));
                 }
-                "mx.type" | "open" => m.pick = None,
-                "list.down" => {
+                "messenger.input" | "list.open" => m.pick = None,
+                "list.next" => {
                     m.pick = id_of(entries.get(i + 1)).or(Some(id));
                 }
-                "list.up" | "list.page_up" if i == 0 => {
+                "list.prev" | "list.page_up" if i == 0 => {
                     // History: ask for more; the selection stays on this message.
                     m.limit = m.limit() + PAGE;
                     m.pick = Some(id);
                     self.notice = Some("Loading older messages…".into());
                     return Ok(Some(Step::Watch(Some(room))));
                 }
-                "list.up" => m.pick = id_of(entries.get(i - 1)),
+                "list.prev" => m.pick = id_of(entries.get(i - 1)),
                 "list.page_up" => m.pick = id_of(entries.get(i.saturating_sub(10))),
                 "list.page_down" => m.pick = id_of(entries.get((i + 10).min(entries.len() - 1))),
                 "list.top" => m.pick = id_of(entries.first()),
                 "list.bottom" => m.pick = id_of(entries.last()),
-                "mx.reply" => {
+                "messenger.reply" => {
                     let label = format!(
                         "{}: {}",
                         e["name"].as_str().unwrap_or(""),
@@ -332,7 +332,7 @@ impl App {
                     m.compose = Some((Rel::Reply, id, label));
                     m.pick = None;
                 }
-                "mx.edit" => {
+                "messenger.edit" => {
                     let me = self.mx["user"].as_str().unwrap_or("");
                     if e["sender"] == me && matches!(e["kind"].as_str(), Some("text" | "emote")) {
                         let text = e["text"].as_str().unwrap_or("");
@@ -343,11 +343,11 @@ impl App {
                         self.notice = Some("Only your own text messages can be edited.".into());
                     }
                 }
-                "mx.react" => {
+                "messenger.react" => {
                     m.pick = Some(id);
                     m.reacting = true;
                 }
-                "mx.view" => {
+                "messenger.view" => {
                     if e["media"].is_null() {
                         self.notice = Some("Not an image.".into());
                     } else if self.picker.is_none() {

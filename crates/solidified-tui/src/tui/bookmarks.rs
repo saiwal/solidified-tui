@@ -260,7 +260,7 @@ impl App {
                     self.mode = Mode::Feed;
                     return Ok(true);
                 }
-                "open" => {
+                "list.open" => {
                     if let Some(Row::Item { v, .. }) = &cur {
                         let url = match s(v, "visit_url") {
                             "" => s(v, "url"),
@@ -272,7 +272,7 @@ impl App {
                         });
                     }
                 }
-                "item.new" => {
+                "page.primary" => {
                     // Into the selected own folder; else the hub's default one.
                     let menu = match &cur {
                         Some(Row::Folder {

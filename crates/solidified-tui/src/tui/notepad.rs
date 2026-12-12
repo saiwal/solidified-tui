@@ -148,8 +148,8 @@ impl App {
                 self.mode = Mode::Feed;
                 return Ok(true);
             }
-            "item.new" => self.compose_note(None)?,
-            "open" | "item.edit" => match &cur {
+            "page.primary" => self.compose_note(None)?,
+            "list.open" | "item.edit" => match &cur {
                 Some(n) if !n.uuid().is_empty() && n.note != "deleting" => {
                     self.compose_note(Some(n))?
                 }

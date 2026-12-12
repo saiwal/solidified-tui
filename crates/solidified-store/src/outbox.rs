@@ -43,6 +43,11 @@ pub enum Action {
         verb: Verb,
         on: bool,
     },
+    /// Star (`true`) or unstar a post: local to this channel, never federated.
+    Star {
+        target: String,
+        on: bool,
+    },
     /// Mark one hub notification (and its siblings about the same post) seen.
     NotifySeen {
         notify_id: i64,
@@ -280,6 +285,32 @@ pub(crate) fn set_reaction(
     Ok(())
 }
 
+/// Adds or drops `starred` in a cached item's flags (the column and the JSON).
+pub(crate) fn set_starred(
+    tx: &Connection,
+    acct: &Account,
+    target: &str,
+    on: bool,
+) -> Result<(), Error> {
+    // Drop "starred" from the array, then add it back when `on` (?4).
+    tx.execute(
+        "UPDATE items SET flags = (SELECT json_group_array(value) FROM (
+             SELECT value FROM json_each(items.flags) WHERE value != 'starred'
+             UNION ALL SELECT 'starred' WHERE ?4))
+         WHERE hub = ?1 AND channel = ?2 AND uuid = ?3 AND json_valid(flags)",
+        params![acct.hub, acct.channel, target, on],
+    )?;
+    tx.execute(
+        "UPDATE items SET raw_json = json_set(raw_json, '$.flags', json((SELECT json_group_array(value) FROM (
+             SELECT value FROM json_each(items.raw_json, '$.flags') WHERE value != 'starred'
+             UNION ALL SELECT 'starred' WHERE ?4))))
+         WHERE hub = ?1 AND channel = ?2 AND uuid = ?3
+           AND json_valid(raw_json) AND json_type(raw_json, '$.flags') = 'array'",
+        params![acct.hub, acct.channel, target, on],
+    )?;
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutboxKind {
     Post,
@@ -287,6 +318,7 @@ pub enum OutboxKind {
     React,
     Dislike,
     Repeat,
+    Star,
     NotifySeen,
     NotifyAllSeen,
     Connect,
@@ -336,6 +368,7 @@ impl OutboxKind {
             OutboxKind::React => "react",
             OutboxKind::Dislike => "dislike",
             OutboxKind::Repeat => "repeat",
+            OutboxKind::Star => "star",
             OutboxKind::NotifySeen => "notify_seen",
             OutboxKind::NotifyAllSeen => "notify_all_seen",
             OutboxKind::Connect => "connect",
@@ -381,6 +414,7 @@ impl OutboxKind {
             "comment" => OutboxKind::Comment,
             "dislike" => OutboxKind::Dislike,
             "repeat" => OutboxKind::Repeat,
+            "star" => OutboxKind::Star,
             "notify_seen" => OutboxKind::NotifySeen,
             "notify_all_seen" => OutboxKind::NotifyAllSeen,
             "connect" => OutboxKind::Connect,
@@ -729,6 +763,40 @@ impl Store {
                         acct,
                         &new_key(),
                         verb.kind(),
+                        target,
+                        "",
+                        "",
+                        Some(*on),
+                        None,
+                        "",
+                    )?,
+                }
+            }
+            Action::Star { target, on } => {
+                set_starred(&tx, acct, target, *on)?;
+                let queued: Option<i64> = tx
+                    .query_row(
+                        "SELECT id FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = 'star'
+                           AND target = ?3 AND state IN ('pending', 'retry_wait', 'failed')
+                         ORDER BY id DESC LIMIT 1",
+                        params![acct.hub, acct.channel, target],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                match queued {
+                    Some(id) => {
+                        tx.execute(
+                            "UPDATE outbox SET desired = ?2, state = 'pending', attempts = 0,
+                                next_attempt_at = 0, last_error = '' WHERE id = ?1",
+                            params![id, on],
+                        )?;
+                        id
+                    }
+                    None => insert(
+                        &tx,
+                        acct,
+                        &new_key(),
+                        OutboxKind::Star,
                         target,
                         "",
                         "",
@@ -1712,6 +1780,11 @@ fn discard_one(tx: &Transaction, acct: &Account, id: i64) -> Result<bool, Error>
                 set_reaction(tx, acct, &row.target, verb, !want)?;
             }
         }
+        OutboxKind::Star => {
+            if let Some(want) = row.desired {
+                set_starred(tx, acct, &row.target, !want)?;
+            }
+        }
         // The next poll / refresh restores the hub's state.
         OutboxKind::NotifySeen
         | OutboxKind::NotifyAllSeen
@@ -2136,6 +2209,48 @@ mod tests {
         s.finish_react(&a, id, true, 5).unwrap();
         let p = s.item(&a, "p1").unwrap().unwrap();
         assert_eq!((p.viewer_liked, p.like_count), (true, 5));
+    }
+
+    #[test]
+    fn a_star_sets_the_flag_survives_a_pull_and_undoes_on_discard() {
+        let mut s = Store::open_in_memory().unwrap();
+        let a = acct();
+        s.add_account(&a, "Alice").unwrap();
+        let mut p1 = item("p1", "2026-01-01 00:00:00", 0);
+        p1.flags = r#"["unseen"]"#.into();
+        p1.raw_json = r#"{"flags":["unseen"]}"#.into();
+        s.upsert_stream(&a, "network", &[p1.clone()]).unwrap();
+        let flags = |s: &Store| -> (String, String) {
+            s.conn
+                .query_row(
+                    "SELECT flags, json_extract(raw_json, '$.flags') FROM items WHERE uuid = 'p1'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap()
+        };
+        let star = |on| Action::Star {
+            target: "p1".into(),
+            on,
+        };
+        let on = || {
+            (
+                r#"["unseen","starred"]"#.to_owned(),
+                r#"["unseen","starred"]"#.to_owned(),
+            )
+        };
+        let off = || (r#"["unseen"]"#.to_owned(), r#"["unseen"]"#.to_owned());
+
+        let id = s.enqueue(&a, &star(true)).unwrap();
+        assert_eq!(flags(&s), on());
+        assert_eq!(s.enqueue(&a, &star(true)).unwrap(), id, "coalesces");
+        assert_eq!(flags(&s), on(), "no second copy");
+
+        s.upsert_stream(&a, "network", &[p1]).unwrap();
+        assert_eq!(flags(&s), on(), "a pull before the flush keeps it");
+
+        assert!(s.discard(&a, id).unwrap());
+        assert_eq!(flags(&s), off(), "discard undoes it");
     }
 
     #[test]

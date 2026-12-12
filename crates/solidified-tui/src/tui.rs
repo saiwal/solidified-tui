@@ -27,6 +27,7 @@ mod recipients;
 mod settings;
 mod sheet;
 mod widgets;
+mod keys_gen;
 mod widgets_gen;
 mod wiki;
 mod windows;
@@ -487,12 +488,21 @@ impl App {
             .store
             .doc(&a, "nav")?
             .and_then(|(v, _)| serde_json::from_str::<Value>(&v).ok());
-        let overrides = self
+        let prefs = self
             .store
             .doc(&a, "spa_prefs")?
-            .and_then(|(v, _)| serde_json::from_str::<Value>(&v).ok())
+            .and_then(|(v, _)| serde_json::from_str::<Value>(&v).ok());
+        let overrides = prefs
+            .as_ref()
             .map(|p| nav::frontend_overrides(&p["disabled_frontend_modules"]))
             .unwrap_or_default();
+        // The keys this user changed on the web, under keybinds.toml.
+        let synced = prefs.map(|p| p["keymap"].clone()).filter(|k| !k.is_null());
+        if let Some(w) = self.keymap.set_synced(synced)
+            && !w.is_empty()
+        {
+            self.notice = Some(w.join("; "));
+        }
         // Default-off frontend module, like Jellyfin (web `modules/matrix/index.ts`).
         self.matrix_on = overrides.iter().any(|o| o == "matrix");
         self.nav = nav::build(doc.as_ref(), &a.hub, &overrides);
@@ -1616,8 +1626,8 @@ fn list_keys(list: &mut ListState, code: KeyCode) {
 fn list_act(list: &mut ListState, a: &str) -> bool {
     let cur = list.selected().unwrap_or(0);
     match a {
-        "list.down" => list.select_next(),
-        "list.up" => list.select_previous(),
+        "list.next" => list.select_next(),
+        "list.prev" => list.select_previous(),
         "list.top" => list.select_first(),
         "list.bottom" => list.select_last(),
         "list.page_down" => list.select(Some(cur.saturating_add(10))),
@@ -1630,8 +1640,8 @@ fn list_act(list: &mut ListState, a: &str) -> bool {
 /// List movement on an index into `0..=last`; false: not a movement.
 fn sel_act(sel: &mut usize, last: usize, a: &str) -> bool {
     *sel = match a {
-        "list.down" => (*sel + 1).min(last),
-        "list.up" => sel.saturating_sub(1),
+        "list.next" => (*sel + 1).min(last),
+        "list.prev" => sel.saturating_sub(1),
         "list.top" => 0,
         "list.bottom" => last,
         "list.page_down" => (*sel + 10).min(last),
@@ -1654,7 +1664,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
         return Ok(false);
     }
     match &app.popup {
-        Some(Popup::Leader(_)) => return app.leader_key(key),
+        Some(Popup::Leader(..)) => return app.leader_key(key),
         Some(Popup::Help { .. }) => {
             app.help_key(key);
             return Ok(true);
@@ -1669,7 +1679,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
     let typing = stack[0].is_text();
     // The leader, from any page or window; a plain one not while typing.
     if app.keymap.is_leader(&key) && (app.keymap.leader_chord() || !typing) {
-        app.popup = Some(Popup::Leader(String::new()));
+        app.popup = Some(Popup::Leader(String::new(), false));
         return Ok(true);
     }
     // Matrix's image viewer and reaction picker take any key.
@@ -1685,7 +1695,13 @@ fn on_key(app: &mut App, key: KeyEvent) -> Result<bool> {
             app.type_key(key)?;
             Ok(true)
         }
-        None => Ok(true),
+        // "g n", "u t": the shared map's sequences, without the leader.
+        None => {
+            if let Some(c) = app.keymap.starts_seq(&key) {
+                app.popup = Some(Popup::Leader(c.to_string(), true));
+            }
+            Ok(true)
+        }
     }
 }
 
@@ -1733,7 +1749,7 @@ impl App {
         let last = self.nav_entries().len().saturating_sub(1);
         match a {
             "back" => self.focus = Focus::Main,
-            "open" => {
+            "list.open" => {
                 if let Some(t) = self
                     .nav_entries()
                     .get(self.nav_sel)
@@ -1761,7 +1777,7 @@ impl App {
         match a {
             "back" if matches!(self.mode, Mode::Widgets(_)) => self.focus = Focus::Nav,
             "back" => self.focus = Focus::Main,
-            "open" => {
+            "list.open" => {
                 if let Some(act) = act {
                     self.act(act)?;
                 }
@@ -1787,11 +1803,11 @@ impl App {
                     None => self.notice = Some("Not saved on the hub yet.".into()),
                 }
             }
-            "notif.all_read" if kind == Kind::Notifications => {
+            "notifications.read_all" if kind == Kind::Notifications => {
                 self.enqueue(Action::NotifyAllSeen)?;
                 self.notice = Some("All marked read.".into());
             }
-            "item.new" if kind == Kind::Tasks => self.open_task_form(),
+            "page.primary" if kind == Kind::Tasks => self.open_task_form(),
             "widget.settings" => self.open_settings(&placed.key),
             "widget.reset" if kind == Kind::Pomodoro => {
                 self.pomodoro.remove(&placed.key);
@@ -1808,7 +1824,7 @@ impl App {
                 let sel = list.selected().and_then(|i| rows.get(i)).cloned();
                 match a {
                     "back" => self.mode = Mode::Feed,
-                    "open" | "outbox.retry" => {
+                    "list.open" | "outbox.retry" => {
                         if let Some(r) = sel.filter(|r| r.state == OutboxState::Failed) {
                             self.store.retry(r.id)?;
                             self.reload()?;
@@ -1835,16 +1851,16 @@ impl App {
                 let sel = list.selected().and_then(|i| rows.get(i)).cloned();
                 match a {
                     "back" => self.mode = Mode::Feed,
-                    "notif.all_read" => {
+                    "notifications.read_all" => {
                         self.enqueue(Action::NotifyAllSeen)?;
                         self.notice = Some("All marked read.".into());
                     }
-                    "open" => {
+                    "list.open" => {
                         if let Some(n) = sel {
                             self.open_notification(n)?;
                         }
                     }
-                    "notif.web" => {
+                    "notifications.web" => {
                         if let Some(n) = sel.filter(|n| !n.link.is_empty()) {
                             self.notice = Some(match open_url(&n.link) {
                                 Ok(()) => format!("Opened {}", n.link),
@@ -1860,7 +1876,7 @@ impl App {
                     self.mode = Mode::Feed;
                     self.chat_watch(false, None);
                 }
-                "item.new" | "item.edit" | "item.delete" => {
+                "page.primary" | "item.edit" | "item.delete" => {
                     let sel = list.selected().and_then(|i| rooms.get(i)).cloned();
                     if let Some(p) = self
                         .acct()
@@ -1869,7 +1885,7 @@ impl App {
                         self.sheet_run(p)?;
                     }
                 }
-                "open" => {
+                "list.open" => {
                     if let Some(r) = list.selected().and_then(|i| rooms.get(i)).cloned() {
                         self.open_room(r)?;
                     }
@@ -1930,17 +1946,17 @@ impl App {
                 match a {
                     // To the directory's section list.
                     "back" => return Ok(false),
-                    "tab.next" | "tab.prev" => {
-                        let next = filter.step(if a == "tab.next" { 1 } else { -1 });
+                    "page.tab_next" | "page.tab_prev" => {
+                        let next = filter.step(if a == "page.tab_next" { 1 } else { -1 });
                         self.open_connections(next, None)?;
                     }
-                    "conn.connect" => *input = Some(editor::Editor::single_line("")),
-                    "conn.menu" => {
+                    "page.primary" => *input = Some(editor::Editor::single_line("")),
+                    "item.menu" => {
                         if let Some(c) = &sel {
                             self.popup = Some(connections::menu_for(c));
                         }
                     }
-                    "conn.approve" => match sel {
+                    "connections.approve" => match sel {
                         Some(c) if c.pending => {
                             let f = *filter;
                             self.enqueue(Action::Approve { id: c.id })?;
@@ -1952,7 +1968,7 @@ impl App {
                         }
                         None => {}
                     },
-                    "open" => {
+                    "list.open" => {
                         if let Some(c) = sel {
                             self.author_filter = Some((c.address.clone(), c.name.clone()));
                             self.mode = Mode::Feed;
@@ -1968,8 +1984,8 @@ impl App {
             }
             Mode::Files { scroll } => match a {
                 "back" => self.mode = Mode::Feed,
-                "list.down" => *scroll = scroll.saturating_add(1),
-                "list.up" => *scroll = scroll.saturating_sub(1),
+                "list.next" => *scroll = scroll.saturating_add(1),
+                "list.prev" => *scroll = scroll.saturating_sub(1),
                 "list.page_down" => *scroll = scroll.saturating_add(10),
                 "list.page_up" => *scroll = scroll.saturating_sub(10),
                 "files.confirm" => {
@@ -2039,7 +2055,7 @@ impl App {
                 self.author_filter = None;
                 self.reload()?;
             }
-            "search" => {
+            "page.search" => {
                 self.search_input = Some(editor::Editor::single_line(
                     self.search.as_deref().unwrap_or(""),
                 ));
@@ -2058,18 +2074,18 @@ impl App {
                 }
             }
             // Messenger's header switcher: Direct messages → Matrix.
-            "tab.next" if self.stream == "direct" && self.matrix_on && self.search.is_none() => {
+            "page.tab_next" if self.stream == "direct" && self.matrix_on && self.search.is_none() => {
                 self.open_matrix()
             }
             // Scroll the post; draw() clamps to its length.
-            "scroll.down" => self.scroll = self.scroll.saturating_add(3),
-            "scroll.up" => self.scroll = self.scroll.saturating_sub(3),
+            "reader.down" => self.scroll = self.scroll.saturating_add(3),
+            "reader.up" => self.scroll = self.scroll.saturating_sub(3),
             "post.menu" => {
                 if let Some(it) = self.selected() {
                     self.popup = Some(windows::post_menu(it, false, self.dislike));
                 }
             }
-            "open" => {
+            "list.open" => {
                 if let Some(it) = self.selected().cloned() {
                     self.open_thread(it)?;
                 }

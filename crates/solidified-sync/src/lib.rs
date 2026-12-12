@@ -379,7 +379,7 @@ pub const HUB_DOCS_EVERY: i64 = 30 * 60;
 /// Caches the hub documents the TUI's layout needs, in `hub_docs`: the parts
 /// of `/spa/nav` the nav column uses (`"nav"`), the shared widget layout
 /// (`"widget_layout"`, `""` when never customised), the post/composer window
-/// modes (`"spa_prefs"`), the saved searches (`"saved_searches"`) and the
+/// modes and the user's own keys (`"spa_prefs"`), the saved searches (`"saved_searches"`) and the
 /// names of the channel's enabled features (`"features"`, e.g. `dislike`).
 pub async fn pull_nav<A: AuthProvider>(
     client: &Client<A>,
@@ -417,6 +417,8 @@ pub async fn pull_nav<A: AuthProvider>(
         // Frontend-only modules switched away from their default (Settings →
         // Integrations; `spa-core/src/store/disabled-frontend-modules.ts`).
         "disabled_frontend_modules": spa["disabled_frontend_modules"],
+        // Keys changed in the web's Settings → Keyboard (`Handlers/Keymap.php`).
+        "keymap": spa["keymap"],
     });
     store.put_doc(acct, "spa_prefs", &modes.to_string())?;
     let saved = client.saved_searches().await?;

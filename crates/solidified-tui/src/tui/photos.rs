@@ -126,7 +126,7 @@ impl App {
                     }
                     None => leave = true,
                 },
-                "open" if p.album.is_none() => {
+                "list.open" if p.album.is_none() => {
                     if let Some((v, _)) = cur {
                         p.album = Some((s(&v, "folder").to_owned(), s(&v, "album").to_owned()));
                         p.sel = 0;

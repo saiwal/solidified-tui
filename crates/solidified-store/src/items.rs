@@ -149,7 +149,7 @@ impl Store {
     /// Inserts or updates server items and adds them to `stream`, in one transaction.
     /// Returns how many were new or changed, which drives the pull stop rule
     /// (SYNC-DESIGN A1). A reaction still queued in the outbox keeps its local
-    /// like (dislike, repeat) state, so a pull doesn't undo what the user just did.
+    /// like (dislike, repeat, star) state, so a pull doesn't undo what the user just did.
     pub fn upsert_stream(
         &mut self,
         acct: &Account,
@@ -179,18 +179,22 @@ impl Store {
                 };
             }
             changed += usize::from(upsert(&tx, acct, &it)?);
-            for verb in crate::Verb::ALL {
-                let pending: Option<bool> = tx
-                    .query_row(
-                        "SELECT desired FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = ?4
+            let pending = |kind: &str| -> rusqlite::Result<Option<bool>> {
+                tx.query_row(
+                    "SELECT desired FROM outbox WHERE hub = ?1 AND channel = ?2 AND kind = ?4
                            AND target = ?3 AND state != 'sent' ORDER BY id DESC LIMIT 1",
-                        params![acct.hub, acct.channel, it.uuid, verb.as_str()],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(on) = pending {
+                    params![acct.hub, acct.channel, it.uuid, kind],
+                    |r| r.get(0),
+                )
+                .optional()
+            };
+            for verb in crate::Verb::ALL {
+                if let Some(on) = pending(verb.as_str())? {
                     crate::outbox::set_reaction(&tx, acct, &it.uuid, verb, on)?;
                 }
+            }
+            if let Some(on) = pending("star")? {
+                crate::outbox::set_starred(&tx, acct, &it.uuid, on)?;
             }
             add_to_stream(&tx, acct, stream, &it.uuid)?;
         }

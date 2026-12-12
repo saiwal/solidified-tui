@@ -264,9 +264,9 @@ impl App {
                 self.mode = Mode::Feed;
                 return Ok(true);
             }
-            "cal.prev" => cal.shift(-1),
-            "cal.next" => cal.shift(1),
-            "cal.today" => {
+            "calendar.previous" => cal.shift(-1),
+            "calendar.next" => cal.shift(1),
+            "calendar.today" => {
                 cal = Cal::today();
                 let today = Local::now().date_naive();
                 cal.sel = events(self, &cal)
@@ -274,12 +274,12 @@ impl App {
                     .position(|e| e.start().is_some_and(|s| s.date() >= today))
                     .unwrap_or(0);
             }
-            "open" => {
+            "list.open" => {
                 if let Some(e) = &sel {
                     self.popup = Some(event_menu(self, e));
                 }
             }
-            "item.new" => {
+            "page.primary" => {
                 let today = Local::now().date_naive();
                 let day = sel
                     .as_ref()
@@ -303,7 +303,7 @@ impl App {
                     self.popup = Some(delete_confirm(e.id(), &title));
                 }
             }
-            "cal.task" => self.open_task_form(),
+            "calendar.task" => self.open_task_form(),
             _ if super::sel_act(&mut cal.sel, evs.len().saturating_sub(1), a) => {}
             _ => return Ok(false),
         }

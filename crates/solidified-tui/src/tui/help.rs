@@ -71,8 +71,8 @@ impl App {
             return Ok(false);
         };
         match a {
-            "scroll.down" => h.scroll = h.scroll.saturating_add(10),
-            "scroll.up" => h.scroll = h.scroll.saturating_sub(10),
+            "reader.down" => h.scroll = h.scroll.saturating_add(10),
+            "reader.up" => h.scroll = h.scroll.saturating_sub(10),
             _ if super::sel_act(&mut h.sel, last, a) => h.scroll = 0,
             _ => return Ok(false),
         }

@@ -244,7 +244,7 @@ impl App {
         let secs = self.sections();
         match a {
             "back" => self.focus = Focus::Nav,
-            "open" => {
+            "list.open" => {
                 if let Some(s) = secs.get(self.sec_sel).copied() {
                     self.section_open(s)?;
                 }
@@ -270,7 +270,7 @@ impl App {
         let last = rows.len().saturating_sub(1);
         let cur = rows.get(s.sel.min(last));
         match a {
-            "open" => {
+            "list.open" => {
                 if let Some(act) = cur.map(|r| r.act.clone()) {
                     self.sheet_run(act)?;
                 }
@@ -279,7 +279,7 @@ impl App {
                 Some(act) => self.sheet_run(act)?,
                 None => return Ok(false),
             },
-            "item.new" => match super::pages::new_act(self, &s) {
+            "page.primary" => match super::pages::new_act(self, &s) {
                 Some(act) => self.sheet_run(act)?,
                 None => return Ok(false),
             },

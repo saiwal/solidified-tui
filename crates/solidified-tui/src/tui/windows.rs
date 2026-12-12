@@ -168,7 +168,8 @@ pub enum Popup {
     /// A new post's audience.
     Audience(Box<super::postopts::Audience>),
     /// After the leader: the keys typed so far (`tui/keymap.rs`).
-    Leader(String),
+    /// Keys typed so far; true when it began with a plain key ("g"), not the leader.
+    Leader(String, bool),
     /// `?`: the keys of the contexts it was opened in.
     Help {
         ctxs: Vec<super::keymap::Ctx>,
@@ -186,6 +187,7 @@ pub enum MenuAct {
     Reply(String, String),
     Like(String, bool),
     React(String, Verb, bool),
+    Star(String, bool),
     Links,
     Reveal,
     Author(String, String),
@@ -267,6 +269,14 @@ pub fn post_menu(it: &ItemRow, in_window: bool, dislike: bool) -> Popup {
                 MenuAct::React(it.uuid.clone(), Verb::Repeat, !x.viewer_repeated),
             ));
         }
+    }
+    if posted {
+        let starred = it.flags.contains("\"starred\"");
+        items.push((
+            '*',
+            if starred { "Unstar" } else { "Star" }.to_owned(),
+            MenuAct::Star(it.uuid.clone(), !starred),
+        ));
     }
     items.push(('L', "Links in this post".to_owned(), MenuAct::Links));
     items.push(('v', "Show/hide spoilers".to_owned(), MenuAct::Reveal));
@@ -583,12 +593,12 @@ impl App {
                 let picked = entries.get(*sel).map(|e| e.0.clone());
                 match a {
                     "back" => self.close_win(i),
-                    "list.down" => *sel = (*sel + 1).min(last),
-                    "list.up" => *sel = sel.saturating_sub(1),
+                    "list.next" => *sel = (*sel + 1).min(last),
+                    "list.prev" => *sel = sel.saturating_sub(1),
                     "list.top" => *sel = 0,
                     "list.bottom" => *sel = last,
-                    "list.page_down" | "scroll.down" => *scroll = scroll.saturating_add(3),
-                    "list.page_up" | "scroll.up" => *scroll = scroll.saturating_sub(3),
+                    "list.page_down" | "reader.down" => *scroll = scroll.saturating_add(3),
+                    "list.page_up" | "reader.up" => *scroll = scroll.saturating_sub(3),
                     "post.menu" => {
                         if let Some(it) = picked {
                             self.popup = Some(post_menu(&it, true, self.dislike));
@@ -615,8 +625,15 @@ impl App {
                 self.scroll = 0;
             }
             "post.links" => self.show_links(),
-            _ if a.starts_with("post.link") => {
-                self.open_link(a["post.link".len()..].parse().unwrap_or(0))
+            "post.star" => {
+                if it.uuid.starts_with("local:") {
+                    self.notice = Some("Not posted yet; star it once it's on the hub.".into());
+                } else {
+                    self.enqueue(Action::Star {
+                        target: it.uuid.clone(),
+                        on: !it.flags.contains("\"starred\""),
+                    })?;
+                }
             }
             "post.reply" => {
                 if it.uuid.starts_with("local:") {
@@ -862,13 +879,13 @@ impl App {
         // Sending, leaving or moving on stores the field being typed first.
         if matches!(
             a,
-            "compose.send" | "back" | "compose.title" | "compose.options" | "compose.audience"
+            "composer.send" | "back" | "composer.title" | "composer.options" | "composer.audience"
         ) && !self.commit_field(i)?
             && a != "back"
         {
             return Ok(true);
         }
-        if a == "compose.title" {
+        if a == "composer.title" {
             // Tab: title → fields → body → title.
             let (_, fields) = self.compose_fields(i);
             let (titled_, open, title_focus, field) = match &self.windows[i].kind {
@@ -907,7 +924,7 @@ impl App {
             }
             return Ok(true);
         }
-        if a == "compose.options" {
+        if a == "composer.options" {
             if let WinKind::Compose {
                 target,
                 fields_open,
@@ -933,7 +950,7 @@ impl App {
             return Ok(false);
         };
         match a {
-            "compose.send" => {
+            "composer.send" => {
                 if body.is_blank() {
                     self.notice = Some("Nothing to send.".into());
                     return Ok(true);
@@ -1152,8 +1169,8 @@ impl App {
                 }
                 self.close_win(i);
             }
-            "compose.preview" => *preview = !*preview,
-            "compose.audience" if super::postopts::Kind::of(target).has_audience() => {
+            "composer.preview" => *preview = !*preview,
+            "composer.audience" if super::postopts::Kind::of(target).has_audience() => {
                 let (slot, o) = (slot_of(target), opts.clone());
                 self.open_audience(&slot, &o);
             }
@@ -1226,7 +1243,7 @@ impl App {
             | Popup::Palette(_)
             | Popup::Recipients(_)
             | Popup::Audience(_)
-            | Popup::Leader(_)
+            | Popup::Leader(..)
             | Popup::Help { .. } => {
                 unreachable!("handled above")
             }
@@ -1378,6 +1395,7 @@ impl App {
             MenuAct::React(target, verb, on) => {
                 self.enqueue(Action::Reaction { target, verb, on })?
             }
+            MenuAct::Star(target, on) => self.enqueue(Action::Star { target, on })?,
             MenuAct::Links => self.show_links(),
             MenuAct::Reveal => self.reveal = !self.reveal,
             MenuAct::Author(addr, name) => {
@@ -1471,13 +1489,13 @@ mod tests {
         it.uuid = "u1".into();
         assert_eq!(
             keys(&post_menu(&it, true, true)),
-            "rldbLvaw",
+            "rldb*Lvaw",
             "no 'open' inside the post"
         );
         it.flags = r#"["private"]"#.into();
         assert_eq!(
             keys(&post_menu(&it, true, false)),
-            "rlLvaw",
+            "rl*Lvaw",
             "no repeat of a private post, no dislike while the feature is off"
         );
     }

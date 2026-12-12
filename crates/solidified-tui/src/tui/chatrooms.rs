@@ -63,7 +63,7 @@ fn save(create: bool, path: String, label: &str, partial: bool) -> Save {
 /// What `n` (new), `e` (edit) or `d` (delete) does on the room list.
 pub fn room_act(nick: &str, action: &str, sel: Option<&ChatRoomRow>) -> Option<Act> {
     Some(match (action, sel) {
-        ("item.new", _) => Act::Form(Box::new(FormSpec {
+        ("page.primary", _) => Act::Form(Box::new(FormSpec {
             title: "New chat room".into(),
             fields: NEW_ROOM,
             // The hub's default expiry (`createRoom`: 120).

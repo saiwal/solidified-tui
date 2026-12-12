@@ -220,6 +220,12 @@ async fn send<A: AuthProvider>(
                 store.finish_reaction(acct, row.id, verb, want, n)?;
             }
         }
+        OutboxKind::Star => {
+            client
+                .set_star(&row.target, row.desired.unwrap_or(true), key)
+                .await?;
+            store.finish_simple(row.id)?;
+        }
         OutboxKind::NotifySeen => {
             let id: i64 = row
                 .target

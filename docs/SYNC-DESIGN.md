@@ -41,7 +41,7 @@ Columns (as implemented, `solidified-store` migration 2): `id, idempotency_key, 
 | `comment` | `POST /spa/item/:mid/comment` | no | `unknown` + lookup |
 | `chat_send` | `POST …/send` | no | `unknown` + lookup by body in the next `messages` fetch |
 | `react` (like), `dislike`, `repeat` | toggle endpoint | no (toggle) | store `desired` state, not "toggle"; send only if the server state differs (A3). Dislike/repeat state lives in the item's `raw_json` (`viewer_disliked`/`viewer_repeated`, `dislike_count`/`announce_count`), patched with `json_set`; no columns |
-| `star` | `…/star {starred}` | yes | explicit state |
+| `star` | `…/star {starred}` | yes | explicit state; the `starred` flag in `items.flags` and `raw_json.flags` (`set_starred`), re-applied over a pull while queued, undone on discard |
 | `seen`, `mark_read`, `notify_seen` | set-to-value | yes | — |
 | `delete`, `edit` | `…/delete`, `…/edit` | effectively yes | — |
 

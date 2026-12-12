@@ -150,7 +150,7 @@ impl App {
                 self.mode = Mode::Feed;
                 return Ok(true);
             }
-            "open" => match &cur {
+            "list.open" => match &cur {
                 Some(Row::Channel(c)) if c["is_current"] == true => {
                     self.notice = Some("You're on this channel.".into());
                 }
@@ -194,7 +194,7 @@ impl App {
                     self.enqueue(Action::ManageDefault { channel_id: id })?;
                 }
             }
-            "item.new" => {
+            "page.primary" => {
                 let path = doc(self)
                     .map(|d| s(&d, "create_url").to_owned())
                     .filter(|p| p.starts_with('/'))

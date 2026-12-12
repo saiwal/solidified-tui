@@ -263,7 +263,7 @@ fn draw_composer_line(f: &mut Frame, app: &App, area: Rect, focused: bool) {
         ..area
     });
     let key = app
-        .hint_pairs(&["compose"])
+        .hint_pairs(&["post.new"])
         .into_iter()
         .next()
         .map(|(k, _)| k)
@@ -681,7 +681,7 @@ fn feed_base_label(app: &App) -> String {
 pub(super) fn key_hint(app: &App) -> String {
     match &app.popup {
         Some(Popup::Links { .. }) => return " Enter or 1-9 open in browser  Esc back".into(),
-        Some(Popup::Leader(_)) => return " press a key  Backspace up  Esc close".into(),
+        Some(Popup::Leader(..)) => return " press a key  Backspace up  Esc close".into(),
         Some(Popup::Help { .. }) => return " j/k scroll  any other key closes".into(),
         Some(Popup::Palette(_)) => {
             return " type to filter (apps, actions, posts)  ↑/↓ move  Enter go  Esc close".into();
@@ -719,7 +719,7 @@ pub(super) fn key_hint(app: &App) -> String {
     let (acts, typing) = hint_actions(app);
     let mut k = app.hint(&acts);
     if !typing {
-        let tail = app.hint(&["help"]);
+        let tail = app.hint(&["keys.sheet"]);
         k = format!("{k}  {tail}  {} more", app.keymap.leader_label());
     }
     if app.windows.iter().any(|w| w.mode == WinMode::Min) {
@@ -771,7 +771,7 @@ fn styled_hint(app: &App, room: Option<usize>) -> Option<Vec<Span<'static>>> {
         ]
     };
     let mut tail = Vec::new();
-    for (k, l) in app.hint_pairs(&["help"]) {
+    for (k, l) in app.hint_pairs(&["keys.sheet"]) {
         tail.extend(pair(k, l));
     }
     tail.extend(pair(app.keymap.leader_label(), "more".into()));
@@ -808,7 +808,7 @@ fn hint_actions(app: &App) -> (Vec<&'static str>, bool) {
                 v.extend([
                     "post.repeat",
                     "post.menu",
-                    "scroll.down",
+                    "reader.down",
                     "post.links",
                     "win.mode",
                     "win.minimise",
@@ -817,31 +817,31 @@ fn hint_actions(app: &App) -> (Vec<&'static str>, bool) {
                 (v, false)
             }
             WinKind::Compose { target, .. } => {
-                let mut v = vec!["compose.send", "back"];
+                let mut v = vec!["composer.send", "back"];
                 if super::windows::titled(target) {
-                    v.push("compose.title");
+                    v.push("composer.title");
                 }
                 let kind = super::postopts::Kind::of(target);
                 if kind.has_audience() {
-                    v.push("compose.audience");
+                    v.push("composer.audience");
                 }
                 if kind.has_options() {
-                    v.push("compose.options");
+                    v.push("composer.options");
                 }
-                v.extend(["compose.preview", "win.mode", "win.minimise"]);
+                v.extend(["composer.preview", "win.mode", "win.minimise"]);
                 (v, true)
             }
         };
     }
     let v: Vec<&'static str> = match app.focus {
-        Focus::Nav | Focus::Sections => vec!["list.down", "open", "back", "focus.next"],
+        Focus::Nav | Focus::Sections => vec!["list.next", "list.open", "back", "focus.next"],
         Focus::Widget(id) => {
             let kind = app.page().find(id).map_or(Kind::WebOnly, Placed::kind);
-            let mut v = vec!["list.down", "open"];
+            let mut v = vec!["list.next", "list.open"];
             v.extend(match kind {
-                Kind::Notifications => &["notif.all_read"][..],
+                Kind::Notifications => &["notifications.read_all"][..],
                 Kind::Pomodoro => &["widget.reset"],
-                Kind::Tasks => &["item.new"],
+                Kind::Tasks => &["page.primary"],
                 Kind::SavedSearches => &["item.delete"],
                 _ => &[],
             });
@@ -864,111 +864,111 @@ fn main_actions(app: &App) -> Vec<&'static str> {
             if app.search.is_some() {
                 v.extend(["back", "feed.save_search"]);
             }
-            v.extend(["open", "compose", "post.reply", "post.like"]);
+            v.extend(["list.open", "post.new", "post.reply", "post.like"]);
             if app.dislike {
                 v.push("post.dislike");
             }
             v.extend([
                 "post.repeat",
                 "post.menu",
-                "search",
-                "scroll.down",
+                "page.search",
+                "reader.down",
                 "post.links",
             ]);
             if app.stream == "direct" && app.matrix_on {
-                v.push("tab.next");
+                v.push("page.tab_next");
             }
             v
         }
         Mode::Outbox { .. } => vec!["outbox.retry", "outbox.discard", "back"],
-        Mode::Notifications { .. } => vec!["open", "notif.web", "notif.all_read", "back"],
-        Mode::Files { .. } => vec!["files.confirm", "list.down", "back"],
+        Mode::Notifications { .. } => vec!["list.open", "notifications.web", "notifications.read_all", "back"],
+        Mode::Files { .. } => vec!["files.confirm", "list.next", "back"],
         Mode::Widgets(_) => vec!["focus.next"],
         Mode::Sheet(s) => super::pages::hints(s),
         Mode::Calendar(_) => vec![
-            "list.down",
-            "open",
-            "item.new",
+            "list.next",
+            "list.open",
+            "page.primary",
             "item.edit",
             "item.delete",
-            "cal.next",
-            "cal.prev",
-            "cal.today",
-            "cal.task",
+            "calendar.next",
+            "calendar.previous",
+            "calendar.today",
+            "calendar.task",
             "back",
         ],
-        Mode::Notepad { .. } => vec!["list.down", "item.new", "item.edit", "item.delete", "back"],
+        Mode::Notepad { .. } => vec!["list.next", "page.primary", "item.edit", "item.delete", "back"],
         Mode::Wiki(v) if v.input.is_some() => vec!["line.submit", "back"],
         Mode::Directory(d) if d.input.is_some() => vec!["line.submit", "back"],
         Mode::Photos(p) if p.input.is_some() => vec!["line.submit", "back"],
         Mode::Bookmarks(b) if b.input.is_some() => vec!["line.submit", "back"],
         Mode::Bookmarks(_) => vec![
-            "list.down",
-            "open",
-            "item.new",
+            "list.next",
+            "list.open",
+            "page.primary",
             "item.edit",
             "item.delete",
             "back",
         ],
-        Mode::Manage(_) => vec!["list.down", "open", "manage.default", "item.new", "back"],
-        Mode::Moderate(_) => vec!["list.down", "mod.approve", "item.delete", "open", "back"],
-        Mode::Help(_) => vec!["list.down", "scroll.down", "back"],
+        Mode::Manage(_) => vec!["list.next", "list.open", "manage.default", "page.primary", "back"],
+        Mode::Moderate(_) => vec!["list.next", "moderate.approve", "item.delete", "list.open", "back"],
+        Mode::Help(_) => vec!["list.next", "reader.down", "back"],
         Mode::Jellyfin(j) if j.typing() => vec!["line.submit", "back"],
         Mode::Matrix(m) => m.hint_actions(),
         Mode::Jellyfin(_) => vec![
-            "open",
-            "tab.next",
-            "search",
-            "jf.mix",
+            "list.open",
+            "page.tab_next",
+            "page.search",
+            "jellyfin.mix",
             "player.toggle",
             "player.next",
-            "player.fwd",
-            "player.vol+",
+            "player.forward",
+            "player.volume_up",
             "player.stop",
             "player.fav",
-            "jf.lyrics",
-            "jf.share",
-            "jf.audience",
+            "jellyfin.lyrics",
+            "jellyfin.share",
+            "jellyfin.audience",
             "back",
         ],
-        Mode::Photos(p) if p.album.is_none() => vec!["list.down", "open", "back"],
+        Mode::Photos(p) if p.album.is_none() => vec!["list.next", "list.open", "back"],
         Mode::Photos(_) => vec![
-            "list.down",
+            "list.next",
             "photo.title",
             "photo.desc",
             "item.delete",
             "back",
         ],
-        Mode::Directory(_) => vec!["list.down", "open", "search", "back"],
-        Mode::Wiki(v) if v.wiki.is_none() => vec!["list.down", "open", "item.new", "back"],
+        Mode::Directory(_) => vec!["list.next", "list.open", "page.search", "back"],
+        Mode::Wiki(v) if v.wiki.is_none() => vec!["list.next", "list.open", "page.primary", "back"],
         Mode::Wiki(_) => vec![
-            "list.down",
-            "scroll.down",
+            "list.next",
+            "reader.down",
             "item.edit",
-            "item.new",
+            "page.primary",
             "item.delete",
             "back",
         ],
         Mode::Collection { .. } => vec![
-            "list.down",
-            "scroll.down",
-            "coll.open",
-            "item.new",
+            "list.next",
+            "reader.down",
+            "collection.open",
+            "page.primary",
             "item.edit",
             "item.delete",
             "back",
         ],
-        Mode::Chat { .. } => vec!["open", "item.new", "item.edit", "item.delete", "back"],
+        Mode::Chat { .. } => vec!["list.open", "page.primary", "item.edit", "item.delete", "back"],
         Mode::ChatRoom { .. } => vec!["chat.send", "chat.newline", "chat.older", "back"],
         Mode::Connections { input: Some(_), .. } => vec!["line.submit", "back"],
         Mode::Connections { .. } => {
             vec![
-                "open",
-                "conn.approve",
-                "conn.connect",
-                "conn.menu",
-                "tab.next",
-                "list.down",
+                "list.open",
+                "connections.approve",
+                "page.primary",
+                "item.menu",
+                "page.tab_next",
+                "list.next",
                 "back",
             ]
         }
@@ -2667,6 +2667,8 @@ fn outbox_what(r: &solidified_store::OutboxRow) -> String {
         OutboxKind::Dislike => "dislike".into(),
         OutboxKind::Repeat if r.desired == Some(false) => "undo repeat".into(),
         OutboxKind::Repeat => "repeat".into(),
+        OutboxKind::Star if r.desired == Some(false) => "unstar".into(),
+        OutboxKind::Star => "star".into(),
         OutboxKind::NotifySeen => "mark notification read".into(),
         OutboxKind::NotifyAllSeen => "mark all notifications read".into(),
         OutboxKind::Connect => format!("connect to {}", r.target),
@@ -2972,7 +2974,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, body: Rect) {
     if matches!(app.popup, Some(Popup::Audience(_))) {
         return super::postopts::draw(f, app, body);
     }
-    if matches!(app.popup, Some(Popup::Leader(_))) {
+    if matches!(app.popup, Some(Popup::Leader(..))) {
         return super::keymap::draw(f, app, body);
     }
     if matches!(app.popup, Some(Popup::Help { .. })) {
@@ -3089,7 +3091,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, body: Rect) {
             | Popup::Palette(_)
             | Popup::Recipients(_)
             | Popup::Audience(_)
-            | Popup::Leader(_)
+            | Popup::Leader(..)
             | Popup::Help { .. },
         )
         | None => return,
@@ -3140,7 +3142,7 @@ fn draw_popup(f: &mut Frame, app: &mut App, body: Rect) {
             | Popup::Palette(_)
             | Popup::Recipients(_)
             | Popup::Audience(_)
-            | Popup::Leader(_)
+            | Popup::Leader(..)
             | Popup::Help { .. },
         )
         | None => {}

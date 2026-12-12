@@ -101,12 +101,12 @@ impl App {
             }
         } else {
             match a {
-                "back" | "tab.next" | "tab.prev" if matches!(d.view, View::Search(_)) => {
+                "back" | "page.tab_next" | "page.tab_prev" if matches!(d.view, View::Search(_)) => {
                     d.view = View::All;
                     d.sel = 0;
                 }
-                "search" => d.input = Some(editor::Editor::single_line("")),
-                "open" => match rows.get(d.sel.min(last)) {
+                "page.search" => d.input = Some(editor::Editor::single_line("")),
+                "list.open" => match rows.get(d.sel.min(last)) {
                     Some(e) if e["is_connected"].as_bool() == Some(true) => {
                         self.notice = Some(format!("Already connected to {}.", s(e, "name")));
                     }

@@ -1053,6 +1053,20 @@ impl<A: AuthProvider> Client<A> {
         self.toggle_reaction(uuid, "like", key).await
     }
 
+    /// `POST /spa/item/:uuid/star {"starred": on}` (`Item.php` star): sets the
+    /// state rather than toggling, so a retry is harmless. Channel-local.
+    pub async fn set_star(&self, uuid: &str, on: bool, key: &str) -> Result<(), ApiError> {
+        let path = format!("/spa/item/{}/star", item_id(uuid)?);
+        self.request_with_key(
+            Method::POST,
+            &path,
+            Some(&json!({"starred": on})),
+            Some(key),
+        )
+        .await?;
+        Ok(())
+    }
+
     /// `POST /spa/item/:uuid/{like,dislike,repeat}` (`Item.php` toggleReaction):
     /// a toggle like `toggle_like`; the response carries all fresh counts. A
     /// repeat of a private post is refused ("Cannot repeat a private post").
