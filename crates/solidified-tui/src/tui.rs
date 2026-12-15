@@ -1147,6 +1147,23 @@ impl App {
                 self.focus = Focus::Main;
                 self.new_post()?;
             }
+            Act::NewDm => self.open_recipients(),
+            Act::Run(m, a) => {
+                self.focus = Focus::Main;
+                self.open_module(m)?;
+                self.page_act(a)?;
+            }
+            Act::Import => {
+                self.popup = Some(Popup::Settings(Box::new(settings::Form::new(
+                    settings::Target::Import,
+                    serde_json::json!({}),
+                ))))
+            }
+            Act::Upload => {
+                self.focus = Focus::Main;
+                self.open_module(Module::Files)?;
+                self.notice = Some("Put files in a synced folder: the daemon uploads them.".into());
+            }
             Act::Web(url) => {
                 self.notice = Some(match open_url(&url) {
                     Ok(()) => format!("Opened {url} (no terminal view for it)"),
@@ -1598,6 +1615,28 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>)
                         app.mx = ipc::call(&app.socket, "mx_state").unwrap_or_default();
                     }
                 }
+                Some("imported") => match (v["error"].as_str(), v["uuid"].as_str()) {
+                    (Some(e), _) => app.notice = Some(e.to_owned()),
+                    (None, Some(uuid)) => {
+                        let it = app
+                            .acct()
+                            .filter(|a| {
+                                v["hub"] == a.hub.as_str() && v["channel"] == a.channel.as_str()
+                            })
+                            .cloned()
+                            .and_then(|a| app.store.item(&a, uuid).ok().flatten());
+                        match it {
+                            Some(it) => {
+                                app.focus = Focus::Main;
+                                app.open_thread(it)?;
+                            }
+                            None => {
+                                app.notice = Some("Imported; it's in the other account.".into())
+                            }
+                        }
+                    }
+                    _ => {}
+                },
                 Some("typing") => {
                     if let Mode::ChatRoom { room, typing, .. } = &mut app.mode
                         && v["room"].as_i64() == Some(room.id)

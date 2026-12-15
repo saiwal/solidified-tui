@@ -211,6 +211,8 @@ pub enum Target {
     NetRefine,
     /// A hub object edited through the outbox (`tui/pages.rs`).
     Hub(Box<FormSpec>),
+    /// A post to import by its URL (online only: the daemon's `import_post`).
+    Import,
 }
 
 /// A form over a hub object: its fields, and where saving sends them.
@@ -345,6 +347,12 @@ const EVENT_FIELDS: &[Field] = &[
     },
 ];
 
+const IMPORT_FIELDS: &[Field] = &[Field {
+    key: "url",
+    label: "Post URL (https://…, any Hubzilla or fediverse server)",
+    kind: FieldKind::Text,
+}];
+
 const TASK_FIELDS: &[Field] = &[
     Field {
         key: "summary",
@@ -412,6 +420,7 @@ impl Form {
             Target::Event(_) => EVENT_FIELDS.iter().collect(),
             Target::Task => TASK_FIELDS.iter().collect(),
             Target::NetRefine => REFINE_FIELDS.iter().collect(),
+            Target::Import => IMPORT_FIELDS.iter().collect(),
         }
     }
 
@@ -425,6 +434,7 @@ impl Form {
             Target::Event(Some(_)) => "Edit event".into(),
             Target::Task => "New task".into(),
             Target::NetRefine => "Refine the stream".into(),
+            Target::Import => "Import post".into(),
             Target::Hub(s) => s.title.clone(),
         }
     }
@@ -733,6 +743,27 @@ impl App {
                             Ok(true)
                         }
                     },
+                    Target::Import => {
+                        let url = form.config["url"].as_str().unwrap_or("").trim();
+                        if !url.starts_with("https://") {
+                            self.notice = Some("Paste the post's https:// link.".into());
+                            return Ok(true);
+                        }
+                        let Some(a) = self.acct().cloned() else {
+                            return Ok(false);
+                        };
+                        self.notice = Some(
+                            match crate::ipc::call_with(
+                                &self.socket,
+                                "import_post",
+                                json!({"hub": a.hub, "channel": a.channel, "url": url}),
+                            ) {
+                                Ok(_) => "Importing… it opens when it's here.".into(),
+                                Err(_) => "Importing needs the daemon (and the hub online).".into(),
+                            },
+                        );
+                        Ok(false)
+                    }
                     Target::Task => {
                         let summary = form.config["summary"].as_str().unwrap_or("").trim();
                         if summary.is_empty() {

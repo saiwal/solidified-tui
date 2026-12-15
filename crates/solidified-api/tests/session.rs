@@ -4,7 +4,7 @@ use serde_json::json;
 use solidified_api::{
     ApiError, Client, Cookies, Credentials, Hub, Order, SessionAuth, http_client,
 };
-use wiremock::matchers::{body_partial_json, header, method, path};
+use wiremock::matchers::{body_partial_json, header, method, path, query_param};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 fn creds(password: &str) -> Credentials {
@@ -181,4 +181,44 @@ async fn csrf_token_is_fetched_once_and_renewed_on_rejection() {
     );
     auth.csrf_rejected();
     assert_eq!(token(&auth.headers(true).await.unwrap()), "c2");
+}
+
+#[tokio::test]
+async fn import_url_sends_the_url_as_one_query_value() {
+    let server = MockServer::start().await;
+    let url = "https://mastodon.example/@a/1?x=1&y=2";
+    Mock::given(method("GET"))
+        .and(path("/spa/search"))
+        .and(query_param("url", url))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"uuid": "u-1"}})))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/spa/search"))
+        .respond_with(
+            ResponseTemplate::new(404)
+                .set_body_json(json!({"error": {"status": 404, "message": "Post not found"}})),
+        )
+        .with_priority(10)
+        .mount(&server)
+        .await;
+
+    let hub = Hub::parse(&server.uri()).unwrap();
+    let http = http_client().unwrap();
+    let auth = SessionAuth::new(
+        http.clone(),
+        hub.clone(),
+        Cookies::parse("PHPSESSID=s"),
+        None,
+    );
+    let client = Client::new(http, hub, auth);
+    assert_eq!(client.import_url(url).await.unwrap(), "u-1");
+    assert!(matches!(
+        client.import_url("https://elsewhere.example/p/2").await,
+        Err(ApiError::Rejected { status: 404, .. })
+    ));
+    assert!(matches!(
+        client.import_url("http://plain.example/p").await,
+        Err(ApiError::Invalid(_))
+    ));
 }

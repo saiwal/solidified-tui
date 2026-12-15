@@ -137,6 +137,9 @@ enum Cmd {
     /// Sign another channel of `from`'s hub account in as its own account
     /// (the TUI's channels page).
     AddChannel(Account, String),
+    /// Import a post from another hub by its URL (`GET /spa/search?url=`),
+    /// pull its thread, and tell the TUI (`imported` event).
+    ImportPost(Account, String),
 }
 
 /// Message poll interval while a chat room is open in the TUI.
@@ -335,6 +338,29 @@ async fn serve(
                             json!({"v": 1, "event": "changed", "resource": "accounts",
                                    "error": format!("Couldn't sign {nick} in: {e:#}")})
                         }
+                    };
+                    let _ = events.send(ev.to_string());
+                }
+                Some(Cmd::ImportPost(acct, url)) => {
+                    let ev = match sessions.iter().find(|s| s.acct == acct) {
+                        None => json!({"v": 1, "event": "imported", "error": "That account isn't signed in."}),
+                        Some(s) => match s.client.import_url(&url).await {
+                            Ok(uuid) => {
+                                if let Err(e) = solidified_sync::pull_any_thread(
+                                    &s.client, &mut store, &acct, &uuid, None,
+                                )
+                                .await
+                                {
+                                    warn!(account = %acct.channel, "import: thread: {e}");
+                                }
+                                json!({"v": 1, "event": "imported", "hub": acct.hub,
+                                       "channel": acct.channel, "uuid": uuid})
+                            }
+                            Err(e) => {
+                                warn!(account = %acct.channel, "import: {e}");
+                                json!({"v": 1, "event": "imported", "error": format!("Couldn't import: {e}")})
+                            }
+                        },
                     };
                     let _ = events.send(ev.to_string());
                 }
@@ -1015,6 +1041,26 @@ async fn handle(
                 }
             },
             // {"hub","channel","nick"}: sign the account's channel `nick` in.
+            "import_post" => match (
+                req["hub"].as_str(),
+                req["channel"].as_str(),
+                req["url"].as_str(),
+            ) {
+                (Some(hub), Some(channel), Some(url))
+                    if url.starts_with("https://") && url.len() <= 2048 =>
+                {
+                    let acct = Account {
+                        hub: hub.into(),
+                        channel: channel.into(),
+                    };
+                    let _ = cmds.send(Cmd::ImportPost(acct, url.to_owned()));
+                    reply(true, Value::Null)
+                }
+                _ => reply(
+                    false,
+                    json!("import_post needs hub, channel and an https:// url"),
+                ),
+            },
             "add_channel" => match (
                 req["hub"].as_str(),
                 req["channel"].as_str(),

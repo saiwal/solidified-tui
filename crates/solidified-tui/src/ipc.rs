@@ -7,6 +7,8 @@
 //! `fetch_docs {hub, channel, docs: [names]}` (widget data, see `solidified_sync::widget_doc_path`).
 //! `add_channel {hub, channel, nick}` (sign in another channel of that hub account; answered by a
 //! `changed` event with `resource: "accounts"` and `added` or `error`).
+//! `import_post {hub, channel, url}` (import a post from another hub by its https URL and pull its
+//! thread; answered by an `imported` event with `uuid` (+ `hub`, `channel`) or `error`).
 //! Responses: `{"v":1,"id":N,"ok":true,"data":…}` or `{"v":1,"id":N,"ok":false,"error":"…"}`
 //! Events (after `subscribe_events`): `{"v":1,"event":"changed"|"status",…}`;
 //! `{"v":1,"event":"typing","room":N,"hashes":[xchan…]}` (who types in the open room, live layer only).

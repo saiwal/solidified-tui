@@ -941,8 +941,8 @@ pub const WIDGETS: &[WidgetDef] = &[
         span: 3,
     },
     WidgetDef {
-        id: "hq.import_post",
-        label: "Import post",
+        id: "hq.quick_actions",
+        label: "Quick actions",
         slots: &["contentTop"],
         default_slots: &["contentTop"],
         defaults: &["hq"],

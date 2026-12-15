@@ -110,6 +110,16 @@ is `off` (answers `{stored:false}`), and drops a state older than 1200 s
 (`STALE_SECONDS`), so pushes need a heartbeat. Jellyfin itself is never
 reached through the hub (`src/modules/jellyfin/api.ts` header).
 
+### Importing a post by URL
+
+`GET /spa/search?url=<https URL>` (`packages/spa-core/php/Api/Handlers/Search.php` get): local
+channel only (`Auth::requireLocalGet`), https only (400 otherwise). It fetches the post from its
+hub (zot: the whole conversation; ActivityPub: needs the `pubcrawl` app, parents and up to
+`spa/import_replies_limit` replies), stores it in our channel and answers `{data:{uuid}}`, read
+back from `item` (lines 57, 126); 404 with a reason when nothing was stored. A repeat finds the
+stored row and answers the same uuid. `Client::import_url`; the daemon then pulls the thread
+(`pull_any_thread`, stream `opened`). The web's HQ Quick actions widget does the same.
+
 ### Drafts
 
 `packages/spa-core/php/Api/Handlers/Drafts.php` (verified live on ddev 2026-11-28, fixture `drafts.json`):

@@ -506,6 +506,25 @@ impl<A: AuthProvider> Client<A> {
         field(v, "/data/abook_id")
     }
 
+    /// `GET /spa/search?url=` (`Handlers/Search.php`): fetches a post from
+    /// another hub (zot or ActivityPub) with its thread, stores it on our hub
+    /// and returns its uuid. https only, as the hub requires; read it back
+    /// with `item`/the thread pull. Not idempotent in effect, but a repeat
+    /// finds the stored row and answers the same uuid.
+    pub async fn import_url(&self, url: &str) -> Result<String, ApiError> {
+        if !url.starts_with("https://") {
+            return Err(ApiError::Invalid("A valid https:// URL is required".into()));
+        }
+        let v = self
+            .request(
+                Method::GET,
+                &format!("/spa/search?url={}", query_escape(url)),
+                None,
+            )
+            .await?;
+        field(v, "/data/uuid")
+    }
+
     /// `POST /spa/connections/:id/approve`. Already approved (409 "not pending")
     /// counts as done.
     pub async fn approve_connection(&self, id: i64) -> Result<(), ApiError> {
@@ -1140,6 +1159,19 @@ impl LikeResult {
     pub fn liked(&self) -> bool {
         self.state == "added"
     }
+}
+
+/// Percent-encodes a query value (everything but `A-Za-z0-9-_.~`).
+fn query_escape(v: &str) -> String {
+    v.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 /// A channel nick as one path segment.

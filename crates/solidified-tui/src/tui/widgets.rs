@@ -251,6 +251,10 @@ pub enum Kind {
     Drafts,
     Messages,
     Composer,
+    /// HQ's "new …" launchers (`hq.quick_compose*`).
+    QuickCompose,
+    /// HQ's one-step actions (`hq.quick_actions`).
+    QuickActions,
     // Hub documents fetched by the daemon on demand (`doc`).
     Birthdays,
     Scheduled,
@@ -304,9 +308,9 @@ pub fn kind(id: &str) -> Kind {
         "hq.drafts" | "notepad.drafts" | "articles.drafts" | "cards.drafts" | "webpages.drafts"
         | "wiki.drafts" => Kind::Drafts,
         "hq.messages" => Kind::Messages,
-        "hq.composer" | "hq.composer_header" | "hq.quick_compose" | "hq.quick_compose_right" => {
-            Kind::Composer
-        }
+        "hq.composer" | "hq.composer_header" => Kind::Composer,
+        "hq.quick_compose" | "hq.quick_compose_right" => Kind::QuickCompose,
+        "hq.quick_actions" => Kind::QuickActions,
         "hq.birthdays" => Kind::Birthdays,
         "hq.scheduled" => Kind::Scheduled,
         "hq.channel_activities" => Kind::Activities,
@@ -354,6 +358,45 @@ pub fn kind(id: &str) -> Kind {
     }
 }
 
+/// The web's quick compose / quick actions tiles (`hq/quick-actions.ts`,
+/// `QuickActionsWidget.tsx`), each only while its app is installed (an
+/// unknown app list shows them all).
+fn quick_rows(app: &App, kind: Kind) -> Vec<Row> {
+    use super::nav::Module as M;
+    let has =
+        |slug: &str| app.installed.is_empty() || app.installed.iter().any(|u| u.contains(slug));
+    let all: Vec<(&str, &str, Act)> = if kind == Kind::QuickCompose {
+        vec![
+            ("/rpost", "New post", Act::Compose),
+            ("", "New message", Act::NewDm),
+            (
+                "/articles",
+                "New article",
+                Act::Run(M::Articles, "page.primary"),
+            ),
+            ("/cards", "New card", Act::Run(M::Cards, "page.primary")),
+            ("/notepad", "New note", Act::Run(M::Notepad, "page.primary")),
+            ("/cal", "New event", Act::Run(M::Calendar, "page.primary")),
+        ]
+    } else {
+        vec![
+            ("", "Import post", Act::Import),
+            ("", "Connect", Act::Run(M::Connections, "page.primary")),
+            ("/cloud", "Upload file", Act::Upload),
+            (
+                "/bookmarks",
+                "Bookmark link",
+                Act::Run(M::Bookmarks, "page.primary"),
+            ),
+            ("/chat", "New chatroom", Act::Run(M::Chat, "page.primary")),
+        ]
+    };
+    all.into_iter()
+        .filter(|(slug, ..)| slug.is_empty() || has(slug))
+        .map(|(_, label, act)| row(label, "", act))
+        .collect()
+}
+
 /// The draft scope kind a module's drafts widget lists (`None`: all, HQ's).
 fn drafts_kind(id: &str) -> Option<&'static str> {
     Some(match id.split('.').next()? {
@@ -382,6 +425,14 @@ pub enum Act {
     Draft(String),
     Thread(ItemRow),
     Compose,
+    /// A new DM: its recipients first.
+    NewDm,
+    /// Opens a page and runs one of its actions (its "new …").
+    Run(super::nav::Module, &'static str),
+    /// Import a post from another hub by its URL (a form, then the daemon).
+    Import,
+    /// Uploading is the synced folders' job: the Files page says where.
+    Upload,
     /// Open on the web (no terminal view for it).
     Web(String),
     /// Nothing to open.
@@ -816,6 +867,7 @@ fn rows_of(app: &App, p: &Placed) -> Vec<Row> {
             })
             .collect(),
         Kind::Composer => vec![row("✎ Write a post…", "c, or Enter here", Act::Compose)],
+        Kind::QuickCompose | Kind::QuickActions => quick_rows(app, p.kind()),
         Kind::Content | Kind::WebOnly => Vec::new(),
         Kind::Pomodoro => {
             let c = &p.config;
