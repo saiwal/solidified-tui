@@ -19,7 +19,7 @@ The prior prototype `~hz-tui/docs/api-gaps.md` captured live fixtures from the d
 | Auth will use Hubzilla OAuth2 | Core OAuth2 bearer tokens are only honored by core's `/api/*` module, **not** `/spa/*`. `/spa/*` is session-cookie + CSRF only | §3 below |
 | Web SPA uses `@bbob/*` | Hand-written renderer `src/lib/bbcode.ts` (1442 lines); no `@bbob` dependency | `spa/packages/spa-core/src/lib/bbcode.ts`, `renderBody.ts` |
 | Response envelope via `Response.php` | Holds for most handlers; `Item` and `Itemsrc` bypass it (73 `json_return_and_die` calls) | §2 below |
-| Websocket may exist | None. Unseen counts come from core's `/sse_bs` polled as JSON; browser push is Web Push | §8 below |
+| Websocket may exist | Optional: the hub's live layer, where an admin runs it (2026-12-15). Otherwise none; unseen counts come from core's `/sse_bs` polled as JSON; browser push is Web Push | §8 below |
 
 ---
 
@@ -81,7 +81,7 @@ Route table: `Handlers/Item.php:39-63`.
 | POST | `/spa/push-subscription` | Web Push subscription (browser endpoint + keys) | `Handlers/PushSubscription.php`, `spa/src/hooks/webpush.php` |
 
 ### Chat
-Routes: `Handlers/Chat.php:5-15`. Key ones: `GET /spa/chat/:nick` (rooms), `GET /spa/chat/:nick/:room` (detail + presence), `POST …/messages` `{since?, limit≤100}` (**POST, no CSRF**, `Chat.php:480`), `POST …/send`, `POST …/join|leave`. Message body is BBCode (`Chat.php:623-634`). Federated rooms: `Handlers/ChatFed.php`.
+Routes: `Handlers/Chat.php:5-15`. Key ones: `GET /spa/chat/:nick` (rooms), `GET /spa/chat/:nick/:room` (detail + presence), `POST …/messages` `{after_id?, since?, limit≤100}` (`after_id` exact, hubs since 2026-12-15; it wins over `since`, which older hubs still need) (**POST, no CSRF**, `Chat.php:480`), `POST …/send`, `POST …/join|leave`. Message body is BBCode (`Chat.php:623-634`). Federated rooms: `Handlers/ChatFed.php`.
 Verified on ddev (fixtures `chat-*.json`): the room list is 403 "Chatrooms app not installed" until the channel installs the app (`Chat.php:81`); a room has `{id, name, expire (min), in_room, is_owner}`; `messages` returns `{messages[{id, body, created (UTC), author_name, author_hash, …}], presence[], viewer_hash, room_name, …}`; `send` returns only `{success, created}` (no id), so a lost send is resolved by looking for our `viewer_hash` + same text after `lookup_since`. `send` also re-enters presence (`Chat.php:652`); `messages` does not.
 
 ### Connections, profile, channels
@@ -186,7 +186,7 @@ The SPA renders client-side with its own `src/lib/bbcode.ts`, then `marked` for 
 - `order=commented` sorts threads by last activity (`StreamOrdering.php`); fetching the first N pages ordered by `commented` is the closest thing to "what changed".
 - Edits: `edited` timestamp per item (`FormatsItems.php:428`).
 - **No tombstones.** Deleted items vanish from results (`item_normal()` filters them); only deleted *parents* of surviving comments appear as stubs with `flags:["deleted"]` (`FormatsItems.php:159-216`).
-- Chat: `messages` takes `since` (ISO datetime, strict `created >`), ≤100 rows (`Chat.php:484-497`). Second-precision timestamps mean messages sharing a second with the cursor can be missed; dedupe by `id` and re-request from `since - 1s`.
+- Chat: `messages` takes `since` (ISO datetime, strict `created >`), ≤100 rows (`Chat.php:484-497`). Second-precision timestamps mean messages sharing a second with the cursor can be missed; dedupe by `id` and re-request from `since - 1s`. Since 2026-12-15 it also takes `after_id` (`chat_id >`, exact); the client sends both (`pull_chat`), so an older hub falls back to `since`.
 - Notifications: fixed 50-row window, no paging or cursor (`Notifications.php:34-56`).
 
 **Assumption:** pull = re-fetch first K pages with `order=commented`, diff by `uuid` + `edited` + `comment_count`; treat an item missing from a window it should be in as "possibly deleted" and verify with `GET /spa/item/:mid` before removing locally.
@@ -217,7 +217,14 @@ None. No endpoint reads an idempotency key or dedupes (grep for `idempot`/`dedup
 
 - **`/sse_bs` is not side-effect free** (verified in step 4, `core/Zotlabs/Module/Sse_bs.php:26-126`): every plain GET rebases `$_SESSION['sse_loadtime']` and clears `XConfig(<channel xchan>, 'sse', 'notifications')`, the pending info/notice toasts. That XConfig is keyed by the **channel**, not the session, so any extra poller steals toasts from the user's browser tabs (core's `/sse` push reads the same list).
 
-**Decision (revised in step 4):** the client never calls `/sse_bs`. `Transport` trait with one implementation, `PollingTransport`, over `/spa/notifications` (a plain SELECT, no side effects), detecting changes itself by `(notify_id, seen)`. Feed-bucket unread counts (network/DM/home) are not shown; the feed refreshes through pulls. Websocket: SERVER-GAPS G8.
+**Live layer (2026-12-15, optional per hub).** Spec: hubzilla-spa `src/docs/dev/en/3-data/live-protocol.md`; server: `packages/spa-core/php/Api/{Live.php,Handlers/Live.php}`, sidecar `packages/spa-live/server.ts`.
+- `POST /spa/live/token {topics}` (CSRF; any logged-in observer) → `data: {url, v, token, topics, features}` or `data: null` when off (admin switch, or no sidecar heartbeat in 90 s; `Live::available()`). Hubs from before it answer 404 (no `live` route). The token lives 60 s; topics we may not join are dropped silently (`Handlers/Live.php` `allowed()`).
+- Topics: `user:<channel_hash>` (own channel only; the hash is `GET /spa/pconfig` `data.hash`), `room:<cr_id>` (Chat's own permission and ACL checks).
+- Connect `<url>?token=<token>`; frames `{v, type, id, topic?, from?, data?}`, at least once (dedupe by `id`). Control: `hello`, `subscribed`, `error`. Client → sidecar: `{type:"sub", token}` (a fresh token, same observer), `{type:"unsub", topic}`, `{type:"signal", topic, data}` (≤4 KB, ≤20/s, joined topics only; `from` is set by the sidecar).
+- Events (ids only, fetch through `/spa/*`): `user:` `dm {mid, parent_mid}`, `notify {ntype}`, `chat {room}` (a room we own), `chat_remote {room}`; `room:` `chat {room}`, `presence`, and the client signal `{typing: bool}`.
+- Bun pings an idle socket every 120 s; a dead one shows as a failed read.
+
+**Decision (revised in step 4):** the client never calls `/sse_bs`. `Transport` trait with one implementation, `PollingTransport`, over `/spa/notifications` (a plain SELECT, no side effects), detecting changes itself by `(notify_id, seen)`. Feed-bucket unread counts (network/DM/home) are not shown; the feed refreshes through pulls. Where the hub runs the live layer, its frames only make those polls and pulls happen sooner (ARCHITECTURE §6).
 
 ---
 
@@ -288,7 +295,7 @@ Run: `scripts/dav-spike/spike.sh`, `spike2.sh` (need `HZ_USER`/`HZ_PASS`; write 
 5. Unseen notification count and paging on `/spa/notifications`; UTC timestamps.
 6. Consistent error envelope in `Item`/`Itemsrc` (no HTTP-200 errors).
 7. Client-settable page size on streams.
-8. Websocket handshake/auth for the planned Go service.
+8. ~~Websocket handshake/auth for the planned Go service.~~ Done as the live layer (G8).
 9. DAV: app-password or token auth.
 10. DAV: ETags that change with content, collection ctag, NFC normalization (G10).
 

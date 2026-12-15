@@ -881,7 +881,12 @@ fn main_actions(app: &App) -> Vec<&'static str> {
             v
         }
         Mode::Outbox { .. } => vec!["outbox.retry", "outbox.discard", "back"],
-        Mode::Notifications { .. } => vec!["list.open", "notifications.web", "notifications.read_all", "back"],
+        Mode::Notifications { .. } => vec![
+            "list.open",
+            "notifications.web",
+            "notifications.read_all",
+            "back",
+        ],
         Mode::Files { .. } => vec!["files.confirm", "list.next", "back"],
         Mode::Widgets(_) => vec!["focus.next"],
         Mode::Sheet(s) => super::pages::hints(s),
@@ -897,7 +902,13 @@ fn main_actions(app: &App) -> Vec<&'static str> {
             "calendar.task",
             "back",
         ],
-        Mode::Notepad { .. } => vec!["list.next", "page.primary", "item.edit", "item.delete", "back"],
+        Mode::Notepad { .. } => vec![
+            "list.next",
+            "page.primary",
+            "item.edit",
+            "item.delete",
+            "back",
+        ],
         Mode::Wiki(v) if v.input.is_some() => vec!["line.submit", "back"],
         Mode::Directory(d) if d.input.is_some() => vec!["line.submit", "back"],
         Mode::Photos(p) if p.input.is_some() => vec!["line.submit", "back"],
@@ -910,8 +921,20 @@ fn main_actions(app: &App) -> Vec<&'static str> {
             "item.delete",
             "back",
         ],
-        Mode::Manage(_) => vec!["list.next", "list.open", "manage.default", "page.primary", "back"],
-        Mode::Moderate(_) => vec!["list.next", "moderate.approve", "item.delete", "list.open", "back"],
+        Mode::Manage(_) => vec![
+            "list.next",
+            "list.open",
+            "manage.default",
+            "page.primary",
+            "back",
+        ],
+        Mode::Moderate(_) => vec![
+            "list.next",
+            "moderate.approve",
+            "item.delete",
+            "list.open",
+            "back",
+        ],
         Mode::Help(_) => vec!["list.next", "reader.down", "back"],
         Mode::Jellyfin(j) if j.typing() => vec!["line.submit", "back"],
         Mode::Matrix(m) => m.hint_actions(),
@@ -958,7 +981,13 @@ fn main_actions(app: &App) -> Vec<&'static str> {
             "item.delete",
             "back",
         ],
-        Mode::Chat { .. } => vec!["list.open", "page.primary", "item.edit", "item.delete", "back"],
+        Mode::Chat { .. } => vec![
+            "list.open",
+            "page.primary",
+            "item.edit",
+            "item.delete",
+            "back",
+        ],
         Mode::ChatRoom { .. } => vec!["chat.send", "chat.newline", "chat.older", "back"],
         Mode::Connections { input: Some(_), .. } => vec!["line.submit", "back"],
         Mode::Connections { .. } => {
@@ -2308,6 +2337,7 @@ fn draw_chat_room(f: &mut Frame, app: &mut App, body: Rect) {
         presence,
         me,
         scroll,
+        typing,
         ..
     } = &app.mode
     else {
@@ -2344,7 +2374,23 @@ fn draw_chat_room(f: &mut Frame, app: &mut App, body: Rect) {
         });
     }
     lines.extend(queued.iter().map(|q| queued_line(&t, q, "o")));
-    let (rows, _) = chat_lines(app, inner, &lines);
+    // Names from the room's messages; someone who hasn't written yet is "someone".
+    let typers: Vec<String> = typing
+        .iter()
+        .map(|h| {
+            msgs.iter()
+                .rev()
+                .find(|m| &m.author_hash == h)
+                .map_or_else(|| "someone".to_owned(), |m| m.author_name.clone())
+        })
+        .collect();
+    let (mut rows, _) = chat_lines(app, inner, &lines);
+    if !typers.is_empty() {
+        rows.push(Line::from(Span::styled(
+            format!("  {} typing…", typers.join(", ")),
+            t.muted.add_modifier(Modifier::ITALIC),
+        )));
+    }
     if let Mode::ChatRoom { input, .. } = &mut app.mode {
         draw_chat_pane(
             f,

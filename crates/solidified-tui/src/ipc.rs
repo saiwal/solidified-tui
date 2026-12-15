@@ -3,11 +3,13 @@
 //!
 //! Requests:  `{"v":1,"id":N,"op":"ping"|"status"|"sync_now"|"flush"|"subscribe_events"}`;
 //! also `fetch_thread {uuid}`, `confirm_deletes`, `chat_watch {hub, channel, room?}` (`{}` closes chat),
+//! `chat_typing {typing}` (signal the open room; live layer only),
 //! `fetch_docs {hub, channel, docs: [names]}` (widget data, see `solidified_sync::widget_doc_path`).
 //! `add_channel {hub, channel, nick}` (sign in another channel of that hub account; answered by a
 //! `changed` event with `resource: "accounts"` and `added` or `error`).
 //! Responses: `{"v":1,"id":N,"ok":true,"data":…}` or `{"v":1,"id":N,"ok":false,"error":"…"}`
-//! Events (after `subscribe_events`): `{"v":1,"event":"changed"|"status",…}`
+//! Events (after `subscribe_events`): `{"v":1,"event":"changed"|"status",…}`;
+//! `{"v":1,"event":"typing","room":N,"hashes":[xchan…]}` (who types in the open room, live layer only).
 //!
 //! ponytail: Unix only. Windows needs the same protocol over a named pipe
 //! (`tokio::net::windows::named_pipe`); until then the TUI there reports "daemon not running".

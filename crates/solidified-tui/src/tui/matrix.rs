@@ -96,7 +96,13 @@ impl Mx {
     pub fn hint_actions(&self) -> Vec<&'static str> {
         if self.pick.is_some() {
             vec![
-                "list.prev", "messenger.reply", "messenger.edit", "messenger.react", "messenger.view", "messenger.input", "back",
+                "list.prev",
+                "messenger.reply",
+                "messenger.edit",
+                "messenger.react",
+                "messenger.view",
+                "messenger.input",
+                "back",
             ]
         } else if self.room.is_some() {
             vec!["chat.send", "back", "chat.older", "chat.retry", "chat.drop"]

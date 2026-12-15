@@ -153,10 +153,7 @@ pub const SEQS: &[(Ctx, &str, &str)] = &[
 ];
 
 /// The first keys of `SEQS`, with their group's name.
-pub const GROUPS: &[(&str, &str)] = &[
-    ("g", "Go to"),
-    ("u", "View"),
-];
+pub const GROUPS: &[(&str, &str)] = &[("g", "Go to"), ("u", "View")];
 
 /// Every shared action the terminal binds, with its English label.
 pub const LABELS: &[(&str, &str)] = &[

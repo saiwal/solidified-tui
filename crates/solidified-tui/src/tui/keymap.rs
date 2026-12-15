@@ -603,7 +603,10 @@ impl Keymap {
         let (k, w) = match (&path, read) {
             (Some(p), Some(Ok(t))) => {
                 let (k, w) = Keymap::parse_with(&t, synced.as_ref());
-                let w = w.into_iter().map(|w| format!("{}: {w}", p.display())).collect();
+                let w = w
+                    .into_iter()
+                    .map(|w| format!("{}: {w}", p.display()))
+                    .collect();
                 (k, w)
             }
             (Some(p), Some(Err(e))) if e.kind() != std::io::ErrorKind::NotFound => (
@@ -1319,7 +1322,11 @@ pub fn draw(f: &mut Frame, app: &App, body: Rect) {
         width: body.width,
         height: h,
     };
-    let mut title = if *plain { String::new() } else { app.keymap.leader_label() };
+    let mut title = if *plain {
+        String::new()
+    } else {
+        app.keymap.leader_label()
+    };
     for c in seq.chars() {
         if !title.is_empty() {
             title.push(' ');

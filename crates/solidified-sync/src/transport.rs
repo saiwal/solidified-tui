@@ -1,8 +1,11 @@
 //! How the daemon learns the hub has something new (ARCHITECTURE §6, SYNC-DESIGN A4).
 //!
-//! Only polling exists: the hub has no websocket (API-ASSUMPTIONS §8), and the
-//! planned Go service has no protocol yet (SERVER-GAPS G8). A websocket transport
-//! implements the same trait and the daemon prefers it when the hub offers one.
+//! Polling, woken early by the hub's optional live layer (`live.rs`): a
+//! `notify` frame kicks the poll, and while the socket is up the poll is only
+//! a slow safety net (`POLL_LIVE`). Without it nothing changes.
+//!
+//! ponytail: one transport plus a kick rather than a second `Transport`: the
+//! socket carries ids only, so the list comes from the same GET either way.
 
 use std::future::Future;
 use std::sync::Arc;
@@ -11,6 +14,7 @@ use std::time::Duration;
 
 use solidified_api::{ApiError, AuthProvider, Client, Notification};
 use solidified_store::{Account, NotificationRow, Store};
+use tokio::sync::Notify;
 use tokio::time::{Instant, sleep_until};
 
 /// A source of notification changes.
@@ -23,6 +27,8 @@ pub trait Transport: Send {
 /// Poll interval while a TUI is open / otherwise, and the error backoff ceiling.
 pub const POLL_WATCHED: Duration = Duration::from_secs(30);
 pub const POLL_IDLE: Duration = Duration::from_secs(120);
+/// Safety poll while the live socket is up (it says when to poll sooner).
+pub const POLL_LIVE: Duration = Duration::from_secs(600);
 const BACKOFF_MAX: Duration = Duration::from_secs(300);
 
 /// Polls `GET /spa/notifications`, which has no side effects. Deliberately not
@@ -38,6 +44,8 @@ pub struct PollingTransport<A> {
     backoff: Duration,
     /// (watched, idle) poll intervals.
     every: (Duration, Duration),
+    /// The live socket's state and its "poll now" kick.
+    live: Option<(Arc<AtomicBool>, Arc<Notify>)>,
 }
 
 impl<A> PollingTransport<A> {
@@ -49,7 +57,14 @@ impl<A> PollingTransport<A> {
             next_at: Instant::now(),
             backoff: Duration::ZERO,
             every: (POLL_WATCHED, POLL_IDLE),
+            live: None,
         }
+    }
+
+    /// Polls at once on `kick`, and only every `POLL_LIVE` while `open`.
+    pub fn with_live(mut self, open: Arc<AtomicBool>, kick: Arc<Notify>) -> Self {
+        self.live = Some((open, kick));
+        self
     }
 
     /// For tests: custom poll intervals.
@@ -63,11 +78,23 @@ impl<A> PollingTransport<A> {
 impl<A: AuthProvider + 'static> Transport for PollingTransport<A> {
     async fn next(&mut self) -> Result<Vec<Notification>, ApiError> {
         loop {
-            sleep_until(self.next_at).await;
+            match &self.live {
+                Some((_, kick)) => tokio::select! {
+                    _ = sleep_until(self.next_at) => {}
+                    _ = kick.notified() => {}
+                },
+                None => sleep_until(self.next_at).await,
+            }
             match self.client.notifications().await {
                 Ok(list) => {
                     self.backoff = Duration::ZERO;
-                    let every = if self.watched.load(Ordering::Relaxed) {
+                    let live = self
+                        .live
+                        .as_ref()
+                        .is_some_and(|l| l.0.load(Ordering::Relaxed));
+                    let every = if live {
+                        POLL_LIVE
+                    } else if self.watched.load(Ordering::Relaxed) {
                         self.every.0
                     } else {
                         self.every.1

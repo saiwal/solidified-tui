@@ -22,6 +22,8 @@ thiserror = "2.0.21"
 tokio = { version = "1.53.1", features = ["rt", "macros"] }
 rusqlite = { version = "0.41.1", features = ["bundled"] }
 wiremock = "0.6.5"
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "rustls-tls-native-roots"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

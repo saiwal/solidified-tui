@@ -12,6 +12,7 @@ mod editor;
 mod help;
 mod jellyfin;
 mod keymap;
+mod keys_gen;
 mod manage;
 mod matrix;
 mod moderate;
@@ -27,7 +28,6 @@ mod recipients;
 mod settings;
 mod sheet;
 mod widgets;
-mod keys_gen;
 mod widgets_gen;
 mod wiki;
 mod windows;
@@ -174,6 +174,10 @@ enum Mode {
         input: editor::Editor,
         /// Rows scrolled up from the bottom.
         scroll: usize,
+        /// Who is typing (xchan hashes, from the daemon's live socket).
+        typing: Vec<String>,
+        /// When we last told the room we type (throttles `chat_typing`).
+        typed: Option<Instant>,
     },
     Connections {
         rows: Vec<ConnectionRow>,
@@ -841,6 +845,8 @@ impl App {
             me: String::new(),
             input: editor::Editor::new(""),
             scroll: 0,
+            typing: Vec::new(),
+            typed: None,
         };
         self.reload()?;
         self.chat_watch(true, Some(id));
@@ -1592,6 +1598,20 @@ fn event_loop(terminal: &mut DefaultTerminal, app: &mut App, rx: &Receiver<Msg>)
                         app.mx = ipc::call(&app.socket, "mx_state").unwrap_or_default();
                     }
                 }
+                Some("typing") => {
+                    if let Mode::ChatRoom { room, typing, .. } = &mut app.mode
+                        && v["room"].as_i64() == Some(room.id)
+                    {
+                        *typing = v["hashes"]
+                            .as_array()
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|h| h.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
+                }
                 Some("player") => {
                     app.player = v["data"].clone();
                     app.jf_want();
@@ -1741,6 +1761,19 @@ impl App {
         };
         if let Some(ed) = ed {
             edit_key(ed, key);
+        }
+        // Live layer: tell the room we type, at most every 3 s (the web's pace).
+        if let Mode::ChatRoom { input, typed, .. } = &mut self.mode
+            && !input.is_blank()
+            && typed.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+            && matches!(self.daemon, Daemon::Running { .. })
+        {
+            *typed = Some(Instant::now());
+            let _ = ipc::call_with(
+                &self.socket,
+                "chat_typing",
+                serde_json::json!({"typing": true}),
+            );
         }
         Ok(())
     }
@@ -1896,6 +1929,7 @@ impl App {
                 room,
                 input,
                 scroll,
+                typed,
                 ..
             } => match a {
                 "back" => self.open_chat()?,
@@ -1910,6 +1944,10 @@ impl App {
                         };
                         *input = editor::Editor::new("");
                         *scroll = 0;
+                        if typed.take().is_some() {
+                            let args = serde_json::json!({"typing": false});
+                            let _ = ipc::call_with(&self.socket, "chat_typing", args);
+                        }
                         self.enqueue(action)?;
                     }
                 }
@@ -2074,7 +2112,9 @@ impl App {
                 }
             }
             // Messenger's header switcher: Direct messages → Matrix.
-            "page.tab_next" if self.stream == "direct" && self.matrix_on && self.search.is_none() => {
+            "page.tab_next"
+                if self.stream == "direct" && self.matrix_on && self.search.is_none() =>
+            {
                 self.open_matrix()
             }
             // Scroll the post; draw() clamps to its length.

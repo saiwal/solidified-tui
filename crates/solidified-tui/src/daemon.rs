@@ -13,9 +13,11 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use solidified_api::{ApiError, Client, Cookies, Notification, SessionAuth};
 use solidified_store::{Account, OutboxKind, Store, notify_key, outbox_failed_key};
+use solidified_sync::live::{LiveCmd, LiveEvent};
 use solidified_sync::{
     PollingTransport, SyncError, Transport, flush_outbox, store_notifications, sync_account,
 };
+use tokio::sync::Notify;
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 
@@ -59,11 +61,25 @@ pub struct Session {
     saved: Cookies,
     /// The account's notification transport task (daemon only).
     transport: Option<tokio::task::JoinHandle<()>>,
+    /// The account's live socket task and its commands (daemon only).
+    live: Option<(UnboundedSender<LiveCmd>, tokio::task::JoinHandle<()>)>,
+}
+
+impl Session {
+    /// Tells the account's live socket something (no-op without one).
+    fn live(&self, cmd: LiveCmd) {
+        if let Some((tx, _)) = &self.live {
+            let _ = tx.send(cmd);
+        }
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(t) = &self.transport {
+            t.abort();
+        }
+        if let Some((_, t)) = &self.live {
             t.abort();
         }
     }
@@ -89,6 +105,7 @@ impl Session {
             client: Arc::new(Client::new(http.clone(), hub, auth)),
             saved,
             transport: None,
+            live: None,
         }))
     }
 
@@ -115,6 +132,8 @@ enum Cmd {
     /// The TUI's chat view: refresh the account's rooms and poll `room` (if
     /// any) while it stays open. `None`: chat closed.
     ChatWatch(Option<(Account, Option<i64>)>),
+    /// We are typing in the open room (false: stopped).
+    ChatTyping(bool),
     /// Sign another channel of `from`'s hub account in as its own account
     /// (the TUI's channels page).
     AddChannel(Account, String),
@@ -122,6 +141,8 @@ enum Cmd {
 
 /// Message poll interval while a chat room is open in the TUI.
 const CHAT_POLL: Duration = Duration::from_secs(5);
+/// The open room's safety poll while the live socket watches it.
+const CHAT_POLL_LIVE: Duration = Duration::from_secs(60);
 
 pub fn run(data_dir: &Path) -> Result<()> {
     // Validate the config before anything else, so a typo fails before "running".
@@ -247,6 +268,9 @@ async fn serve(
     let mut sigterm = signal(SignalKind::terminate())?;
     let http = solidified_api::http_client()?;
     let (ntx, mut nrx) = mpsc::unbounded_channel::<NotifyMsg>();
+    let (ltx, mut lrx) = mpsc::unbounded_channel::<(Account, LiveEvent)>();
+    // The live socket watches the open room: its events say when to fetch.
+    let mut chat_live = false;
     let watched = Arc::new(AtomicBool::new(false));
     let mut desktop_broken = false;
     let mut confirm_deletes = false;
@@ -279,6 +303,7 @@ async fn serve(
             && let Some((acct, Some(room))) = chat.take()
             && let Some(s) = sessions.iter().find(|s| s.acct == acct)
         {
+            s.live(LiveCmd::Room(None));
             let _ = s.client.chat_presence(&acct.channel, room, false).await;
         }
         if matches!(chat, Some((_, Some(_)))) || chat_refresh {
@@ -329,12 +354,72 @@ async fn serve(
                     chat_refresh = w.is_some() && !joined;
                     chat = w;
                     next_chat = Instant::now();
+                    if !joined {
+                        chat_live = false;
+                        for s in &sessions {
+                            let room = chat.as_ref().filter(|(a, _)| *a == s.acct).and_then(|c| c.1);
+                            s.live(LiveCmd::Room(room));
+                        }
+                    }
                     if chat.is_none() {
                         continue;
                     }
                 }
+                Some(Cmd::ChatTyping(on)) => {
+                    if let Some((acct, Some(_))) = &chat
+                        && let Some(s) = sessions.iter().find(|s| &s.acct == acct)
+                    {
+                        s.live(LiveCmd::Typing(on));
+                    }
+                    continue;
+                }
                 Some(Cmd::Flush) | None => {}
             },
+            Some((acct, ev)) = lrx.recv() => {
+                let here = |c: &Option<(Account, Option<i64>)>| {
+                    matches!(c, Some((a, Some(_))) if *a == acct)
+                };
+                match ev {
+                    LiveEvent::Open(open) => {
+                        info!(account = %acct.channel, open, "live");
+                        if !open && here(&chat) {
+                            chat_live = false;
+                        }
+                    }
+                    LiveEvent::Joined(r) => {
+                        info!(account = %acct.channel, room = ?r, "live room");
+                        if here(&chat) {
+                            chat_live = r.is_some() && chat.as_ref().is_some_and(|c| c.1 == r);
+                            // What came in while it wasn't watching.
+                            next_chat = Instant::now();
+                        }
+                    }
+                    LiveEvent::Changed { topic, kind, .. } => match kind.as_str() {
+                        "chat" | "presence" if topic.starts_with("room:") && here(&chat) => {
+                            next_chat = Instant::now();
+                        }
+                        // A DM copy stored for us, sent or received: the DM stream now.
+                        "dm" => {
+                            if let Some(s) = sessions.iter().find(|s| s.acct == acct) {
+                                match solidified_sync::pull_direct(&s.client, &mut store, &acct).await {
+                                    Ok(p) if p.changed > 0 => {
+                                        let _ = events.send(json!({"v": 1, "event": "changed", "resource": "network"}).to_string());
+                                    }
+                                    Ok(_) => {}
+                                    Err(e) => warn!(account = %acct.channel, "live dm: {e}"),
+                                }
+                            }
+                        }
+                        // `notify` kicked the transport already; `chat_remote`
+                        // is a bookmarked room on another hub (not shown here).
+                        _ => {}
+                    },
+                    LiveEvent::Typing { room, hashes } => {
+                        let _ = events.send(json!({"v": 1, "event": "typing", "room": room, "hashes": hashes}).to_string());
+                    }
+                }
+                continue;
+            }
             Some((acct, res)) = nrx.recv() => {
                 match res {
                     Ok(list) => {
@@ -356,7 +441,7 @@ async fn serve(
             && let Some((acct, room)) = chat.clone()
             && (room.is_some() || chat_refresh)
         {
-            next_chat = Instant::now() + CHAT_POLL;
+            next_chat = Instant::now() + if chat_live { CHAT_POLL_LIVE } else { CHAT_POLL };
             if let Some(s) = sessions.iter().find(|s| s.acct == acct) {
                 let mut new = 0;
                 if chat_refresh {
@@ -469,7 +554,7 @@ async fn serve(
 
         let pulling = Instant::now() >= next_pull;
         if pulling || sessions.is_empty() {
-            sessions = load_sessions(&store, sessions, &http, &ntx, &watched).await?;
+            sessions = load_sessions(&store, sessions, &http, &ntx, &ltx, &watched).await?;
             clients_tx.send_replace(
                 sessions
                     .iter()
@@ -722,6 +807,7 @@ async fn load_sessions(
     mut have: Vec<Session>,
     http: &solidified_api::HttpClient,
     ntx: &UnboundedSender<NotifyMsg>,
+    ltx: &UnboundedSender<(Account, LiveEvent)>,
     watched: &Arc<AtomicBool>,
 ) -> Result<Vec<Session>> {
     let accounts = store.accounts()?;
@@ -734,8 +820,26 @@ async fn load_sessions(
         let loaded = tokio::task::spawn_blocking(move || Session::load(&acct, &http)).await??;
         if let Some(mut s) = loaded {
             info!(account = %s.acct.channel, hub = %s.acct.hub, "account loaded");
-            // ws: prefer a websocket transport here once a hub offers one (SERVER-GAPS G8).
-            let mut t = PollingTransport::new(s.client.clone(), watched.clone());
+            // The hub's live layer, if it runs one: a `notify` frame polls at
+            // once, and the poll slows down while the socket is up.
+            let (open, kick) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
+            let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (tx, acct, k) = (ltx.clone(), s.acct.clone(), kick.clone());
+            let on_event = move |e: LiveEvent| {
+                if matches!(&e, LiveEvent::Changed { kind, .. } if kind == "notify") {
+                    k.notify_one();
+                }
+                let _ = tx.send((acct.clone(), e));
+            };
+            let task = tokio::spawn(solidified_sync::live::run(
+                s.client.clone(),
+                cmd_rx,
+                on_event,
+                open.clone(),
+            ));
+            s.live = Some((cmd_tx, task));
+            let mut t =
+                PollingTransport::new(s.client.clone(), watched.clone()).with_live(open, kick);
             let (tx, acct) = (ntx.clone(), s.acct.clone());
             s.transport = Some(tokio::spawn(async move {
                 loop {
@@ -891,6 +995,11 @@ async fn handle(
                 _ => reply(false, json!("fetch_thread needs a uuid")),
             },
             // {"hub","channel","room"?}: chat view open (room: inside one); {}: closed.
+            // {"typing": bool}: we are typing in the open room (live layer only).
+            "chat_typing" => {
+                let _ = cmds.send(Cmd::ChatTyping(req["typing"].as_bool().unwrap_or(false)));
+                reply(true, Value::Null)
+            }
             "chat_watch" => match (req["hub"].as_str(), req["channel"].as_str()) {
                 (Some(hub), Some(channel)) => {
                     let acct = Account {

@@ -1,12 +1,15 @@
 //! Content pull/push engine and notification sources (SYNC-DESIGN Part A).
 
 mod flush;
+pub mod live;
 mod transport;
 
 pub use flush::{FlushReport, UNKNOWN_DELAY, flush_outbox};
 
 use solidified_store::{DRAFT_TYPES, DraftRow};
-pub use transport::{POLL_IDLE, POLL_WATCHED, PollingTransport, Transport, store_notifications};
+pub use transport::{
+    POLL_IDLE, POLL_LIVE, POLL_WATCHED, PollingTransport, Transport, store_notifications,
+};
 
 use solidified_api::{ApiError, AuthProvider, Client, Item, Order};
 use solidified_store::{
@@ -355,8 +358,9 @@ pub async fn pull_chat<A: AuthProvider>(
     room: i64,
 ) -> Result<usize, SyncError> {
     let since = store.chat_since(acct, room)?;
+    let after = store.chat_last_id(acct, room)?;
     let page = client
-        .chat_messages(&acct.channel, room, since.as_deref())
+        .chat_messages(&acct.channel, room, since.as_deref(), after)
         .await?;
     let rows: Vec<ChatMessageRow> = page
         .messages

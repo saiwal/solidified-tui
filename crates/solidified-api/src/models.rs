@@ -208,6 +208,22 @@ pub struct ChatPresence {
     pub status: String,
 }
 
+/// `POST /spa/live/token` → `data` (`Handlers/Live.php`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct LiveToken {
+    /// The sidecar's websocket URL (`wss://<hub>/live` by default).
+    pub url: String,
+    /// Protocol version; frames carry the same `v`.
+    pub v: u32,
+    pub token: String,
+    /// The topics the token grants: those asked for that we may join.
+    #[serde(default)]
+    pub topics: Vec<String>,
+    /// Which live features the admin enabled (`chat`, `dm`, `notify`, `collab`).
+    #[serde(default)]
+    pub features: Vec<String>,
+}
+
 /// `POST /spa/chat/:nick/:room/messages`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ChatPage {

@@ -8,7 +8,8 @@ use serde_json::{Value, json};
 use crate::auth::{AuthProvider, Hub};
 use crate::error::{ApiError, classify};
 use crate::models::{
-    ChatPage, ChatRoom, Connection, Item, Notification, Page, PageMeta, ServerDraft, Viewer,
+    ChatPage, ChatRoom, Connection, Item, LiveToken, Notification, Page, PageMeta, ServerDraft,
+    Viewer,
 };
 
 /// The HTTP client every process should share: rustls, bounded timeouts.
@@ -152,6 +153,32 @@ impl<A: AuthProvider> Client<A> {
     pub async fn spa_prefs(&self) -> Result<Value, ApiError> {
         let v = self.request(Method::GET, "/spa/pconfig", None).await?;
         field(v, "/data/spa")
+    }
+
+    /// `GET /spa/pconfig` → `data.hash`: our channel's xchan hash, the same on
+    /// every clone (`Handlers/Pconfig.php`). Names the live `user:` topic.
+    pub async fn channel_hash(&self) -> Result<String, ApiError> {
+        let v = self.request(Method::GET, "/spa/pconfig", None).await?;
+        field(v, "/data/hash")
+    }
+
+    /// `POST /spa/live/token {topics}` (`Handlers/Live.php`): a 60-second token
+    /// for the topics we may join (others are dropped). `None` when the hub has
+    /// no live layer: `data: null` (switched off, or no sidecar), or a 404 from a
+    /// hub that predates it. Spec: hubzilla-spa `3-data/live-protocol.md`.
+    pub async fn live_token(&self, topics: &[String]) -> Result<Option<LiveToken>, ApiError> {
+        match self
+            .request(
+                Method::POST,
+                "/spa/live/token",
+                Some(&json!({ "topics": topics })),
+            )
+            .await
+        {
+            Ok(v) => field(v, "/data"),
+            Err(ApiError::Rejected { status: 404, .. }) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// `GET <path>` → its `data` as-is, for read-only documents the caller
@@ -504,18 +531,24 @@ impl<A: AuthProvider> Client<A> {
         field(v, "/data/rooms")
     }
 
-    /// `POST /spa/chat/:nick/:room/messages {since?, limit}`: the newest
-    /// messages, or those strictly after `since` (1-second resolution: callers
-    /// pass a second earlier and dedupe by id). A read, no CSRF needed.
+    /// `POST /spa/chat/:nick/:room/messages {after_id?, since?, limit}`: the
+    /// newest messages, or those after `after_id` (exact; hubs since 2026-12-15)
+    /// or, on older hubs, strictly after `since` (1-second resolution: callers
+    /// pass a second earlier and dedupe by id). The hub prefers `after_id`.
+    /// A read, no CSRF needed.
     pub async fn chat_messages(
         &self,
         nick: &str,
         room: i64,
         since: Option<&str>,
+        after_id: Option<i64>,
     ) -> Result<ChatPage, ApiError> {
         let mut body = json!({ "limit": 100 });
         if let Some(s) = since {
             body["since"] = json!(s);
+        }
+        if let Some(id) = after_id {
+            body["after_id"] = json!(id);
         }
         let path = format!("/spa/chat/{}/{room}/messages", nick_seg(nick)?);
         let v = self.request(Method::POST, &path, Some(&body)).await?;

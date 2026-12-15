@@ -131,6 +131,15 @@ impl Store {
 
     /// The `since` for the next poll: a second before the newest cached
     /// message (the hub filters strictly after, at 1-second resolution).
+    /// The newest cached message id in a room (the hub's `after_id`).
+    pub fn chat_last_id(&self, acct: &Account, room: i64) -> Result<Option<i64>, Error> {
+        self.conn.query_row(
+            "SELECT max(id) FROM chat_messages WHERE hub = ?1 AND channel = ?2 AND room = ?3",
+            params![acct.hub, acct.channel, room],
+            |r| r.get(0),
+        )
+    }
+
     pub fn chat_since(&self, acct: &Account, room: i64) -> Result<Option<String>, Error> {
         self.conn.query_row(
             "SELECT datetime(max(created), '-1 second') FROM chat_messages
@@ -169,6 +178,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.chat_since(&a, 7).unwrap(), None);
+        assert_eq!(s.chat_last_id(&a, 7).unwrap(), None);
         let first = [m(2, "2026-01-01 10:00:05"), m(1, "2026-01-01 10:00:00")];
         assert_eq!(s.add_chat_messages(&a, 7, &first, "Amy", "me").unwrap(), 2);
         // A poll from a second earlier repeats id 2: ignored.

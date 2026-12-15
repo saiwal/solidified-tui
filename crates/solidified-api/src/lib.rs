@@ -12,8 +12,8 @@ pub use client::{
 };
 pub use error::ApiError;
 pub use models::{
-    ChatMessage, ChatPage, ChatPresence, ChatRoom, Connection, Item, Notification, Page, PageMeta,
-    Person, ServerDraft, Viewer,
+    ChatMessage, ChatPage, ChatPresence, ChatRoom, Connection, Item, LiveToken, Notification, Page,
+    PageMeta, Person, ServerDraft, Viewer,
 };
 
 /// The HTTP client type `http_client()` returns, so callers needn't depend on reqwest.

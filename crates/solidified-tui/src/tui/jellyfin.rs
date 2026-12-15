@@ -262,7 +262,11 @@ impl App {
                     None => leave = true,
                 },
                 "page.tab_next" | "page.tab_prev" => {
-                    let step = if a == "page.tab_prev" { TABS.len() - 1 } else { 1 };
+                    let step = if a == "page.tab_prev" {
+                        TABS.len() - 1
+                    } else {
+                        1
+                    };
                     j.tab = (j.tab + step) % TABS.len();
                     j.stack.clear();
                     j.sel = 0;

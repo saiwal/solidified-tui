@@ -44,7 +44,7 @@ Priority: **P1** blocks a target design goal; **P2** costs correctness or effici
 **Proposal:**
 1. `?changed_since=<UTC ISO8601>` on stream endpoints: return threads where `item.changed > X` for any item in the thread (core already maintains `item.changed`), ordered by `changed ASC`, and return `meta.cursor` = max `changed` seen. An ascending order makes the cursor safe; the offset paging used today is not.
 2. Tombstones: with `changed_since`, include items with `item_deleted = 1` as `{uuid, mid, flags:["deleted"]}` instead of filtering them out.
-3. Chat `messages`: accept `after_id` (`chat_id` is monotonic) in place of second-precision `since` (`Chat.php:484-497`).
+3. ~~Chat `messages`: accept `after_id` (`chat_id` is monotonic) in place of second-precision `since` (`Chat.php:484-497`).~~ **Done 2026-12-15**: `{after_id}` on `POST /spa/chat/:nick/:room/messages` (live-layer Phase 2); `since` still works.
 
 **Client meanwhile:** re-fetch the first K pages with `order=commented`, diff by `uuid` + `edited` + `comment_count`; confirm suspected deletions with `GET /spa/item/:mid`. Chat: `since = last − 1 s`, dedupe on `id`. Log the cost in `doctor`.
 
@@ -92,14 +92,18 @@ Two more found in step 4: rows carry **no type** (`ntype` isn't returned), so a 
 
 ---
 
-## G8. Realtime transport — P2
+## G8. Realtime transport — P2 — **done 2026-12-15** (optional per hub)
 
 **Today:** no websocket; the SPA polls `/sse_bs`; browser push uses Web Push (`spa/src/hooks/webpush.php`).
 
-**Proposal for the planned Go service (`saiwal/hubzilla-docker`):**
+**Planned (2026-12-14):** a Bun sidecar instead of the Go service — `hubzilla-spa/src/docs/dev/en/6-roadmap/todo.md`, "Live layer". It keeps this proposal's frame shape and POST-minted token, at `POST /spa/live/token` and path `/live` (not `/realtime/ticket`, `/rt`); events carry ids only and the client fetches through `/spa/*`. Phase 3 there is the TUI's `WebsocketTransport`.
+
+**Original proposal for the planned Go service (`saiwal/hubzilla-docker`):**
 - Auth: the client gets a short-lived ticket from `POST /spa/realtime/ticket` (authenticated as in G1), then connects to `wss://<hub>/rt?ticket=…`. This avoids putting long-lived tokens in URLs or relying on cookies across services.
 - Messages: `{"v":1,"type":"notify"|"item_changed"|"chat"|"counts","id":…,"data":{…}}`, at-least-once delivery, the client dedupes by `id`. On reconnect the client resyncs via G3 deltas rather than relying on replay.
 - PHP side publishes events from the existing hooks (`spa/src/hooks/notifyrace.php`, `chatids.php`, the web push hook) to the Go service.
+
+**Built (2026-12-15):** the live layer, hubzilla-spa `src/docs/dev/en/3-data/live-protocol.md`. Only where an admin runs the sidecar; the client uses it when `POST /spa/live/token` answers non-null, and polls as before otherwise (null, or 404 on an older hub). Client side: `solidified-sync/src/live.rs` (ARCHITECTURE §6). Not taken from the proposal: replay/resync on reconnect (the client re-polls instead) and `item_changed` (streams still come from pulls; `dm` is the only stream event).
 
 **Client meanwhile:** polling transport behind the `Transport` trait.
 

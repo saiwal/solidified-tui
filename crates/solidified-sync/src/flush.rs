@@ -262,7 +262,7 @@ async fn send<A: AuthProvider>(
             let landed = match row.state {
                 OutboxState::Unknown => {
                     let page = client
-                        .chat_messages(&acct.channel, room, Some(&row.lookup_since))
+                        .chat_messages(&acct.channel, room, Some(&row.lookup_since), None)
                         .await?;
                     page.messages.iter().any(|m| {
                         m.author_hash == page.viewer_hash
