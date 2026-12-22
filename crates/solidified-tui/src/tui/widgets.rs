@@ -176,15 +176,46 @@ pub fn entry_id(e: &Value) -> Option<&str> {
     e.as_str().or_else(|| e["id"].as_str())
 }
 
+/// The web's retired `channel.feed_<layout>` widgets, now `channel.feed` with
+/// that one layout: the entry as the web's `parseEntry` rewrites it
+/// (`RETIRED_WIDGETS` in spa-core's `store/widget-layout.ts`).
+fn retired(e: &Value) -> Option<Value> {
+    let view = match entry_id(e)?.strip_prefix("channel.feed_")? {
+        "chronological" => "feed",
+        v @ ("masonry" | "list" | "timeline" | "newspaper" | "scrapbook") => v,
+        _ => return None,
+    };
+    let mut config = e["config"].as_object().cloned().unwrap_or_default();
+    config.insert("views".into(), serde_json::json!([view]));
+    let mut o = serde_json::json!({"id": "channel.feed", "key": "channel.feed", "config": config});
+    if !e["span"].is_null() {
+        o["span"] = e["span"].clone();
+    }
+    Some(o)
+}
+
 /// A slot's raw entries as saved (kept verbatim, so editing in the terminal
 /// never drops the web's instance config or widgets the terminal doesn't
-/// know), or the registry defaults; and whether they are saved ones.
+/// know; only `retired` ids are rewritten), or the registry defaults; and whether they are saved ones.
 pub fn entries(layout: Option<&Value>, module: &str, slot: &str) -> (Vec<Value>, bool) {
     let saved = layout
         .and_then(|l| l.pointer(&format!("/modules/{module}/{slot}")))
         .and_then(Value::as_array);
     match saved {
-        Some(v) => (v.clone(), true),
+        Some(v) => {
+            let mut out: Vec<Value> = Vec::with_capacity(v.len());
+            for e in v {
+                match retired(e) {
+                    // The web keeps the first of two variants in a slot.
+                    Some(new) if out.iter().any(|o| entry_id(o) == entry_id(&new)) => {}
+                    Some(new) => out.push(new),
+                    None if entry_id(e) == Some("channel.feed")
+                        && out.iter().any(|o| entry_id(o) == entry_id(e)) => {}
+                    None => out.push(e.clone()),
+                }
+            }
+            (out, true)
+        }
         None => (
             WIDGETS
                 .iter()
@@ -340,7 +371,7 @@ pub fn kind(id: &str) -> Kind {
         "articles.categories" | "cards.categories" => Kind::Categories,
         "articles.archive" => Kind::Archive,
         // The wall in any of the web's layouts: the page's own feed here.
-        id if id.starts_with("channel.feed") => Kind::Content,
+        "channel.feed" => Kind::Content,
         "blocks.links" => Kind::Links,
         "blocks.html" => Kind::Html,
         "blocks.quote" => Kind::Quote,
@@ -1077,6 +1108,17 @@ fn local_rows(kind: Kind, c: &Value, now: chrono::DateTime<chrono::Utc>) -> Vec<
     }
 }
 
+/// The hub's UTC `YYYY-MM-DD HH:MM:SS` as local `YYYY-MM-DD HH:MM`, the form
+/// the composer's "Publish at" takes; anything else is shown as is.
+fn local_time(ts: &str) -> String {
+    chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S").map_or(ts.to_owned(), |t| {
+        t.and_utc()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M")
+            .to_string()
+    })
+}
+
 /// The time in a named zone (system tz database), or local time.
 fn zoned(now: chrono::DateTime<chrono::Utc>, tz: &str) -> Option<chrono::NaiveDateTime> {
     if tz.is_empty() {
@@ -1280,7 +1322,7 @@ fn doc_rows(kind: Kind, d: &Value, hub: &str, today: i64) -> Vec<Row> {
                 };
                 row(
                     label,
-                    format!("{dm}{}", str_of(p, "created")),
+                    format!("{dm}{}", local_time(&str_of(p, "created"))),
                     Act::Web(format!("{hub}/hq")),
                 )
             })
@@ -1906,6 +1948,25 @@ mod tests {
     }
 
     #[test]
+    fn retired_feed_widgets_become_the_channel_feed() {
+        let l = json!({"version": 1, "modules": {"channel": {"contentTop": [
+            {"id": "channel.feed_newspaper", "key": "channel.feed_newspaper",
+             "config": {"categories": ["a"]}, "span": 6},
+            "channel.feed_chronological",
+            "channel.feed"
+        ]}}});
+        assert_eq!(
+            entries(Some(&l), "channel", "contentTop").0,
+            [json!({"id": "channel.feed", "key": "channel.feed",
+                "config": {"categories": ["a"], "views": ["newspaper"]}, "span": 6})]
+        );
+        assert_eq!(
+            ids(slot(Some(&l), "channel", "contentTop")),
+            ["channel.feed"]
+        );
+    }
+
+    #[test]
     fn hub_document_widgets() {
         // 2026-11-25 is a Wednesday.
         let today = 20_782;
@@ -1954,7 +2015,7 @@ mod tests {
             (r[0].label.as_str(), r[1].label.as_str()),
             ("2026", "  2026-11")
         );
-        assert_eq!(kind("channel.feed_newspaper"), Kind::Content);
+        assert_eq!(kind("channel.feed"), Kind::Content);
     }
 
     #[test]

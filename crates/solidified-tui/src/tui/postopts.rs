@@ -265,11 +265,21 @@ fn s<'a>(v: &'a Value, k: &str) -> &'a str {
 }
 
 /// Form date text (`YYYY-MM-DD HH:MM`, a `T` allowed) as the web's value,
-/// `YYYY-MM-DDTHH:MM` (local time; the hub reads it in the channel's zone).
+/// `YYYY-MM-DDTHH:MM`, this computer's local time: the form drafts keep.
 fn web_time(t: &str) -> Result<String, String> {
     chrono::NaiveDateTime::parse_from_str(&t.replace('T', " "), "%Y-%m-%d %H:%M")
         .map(|d| d.format("%Y-%m-%dT%H:%M").to_string())
         .map_err(|_| format!("{t:?} isn't YYYY-MM-DD HH:MM"))
+}
+
+/// Form date text as the UTC instant to send (the web's `pickedToUtc`): the
+/// hub would read a bare time in the channel's zone, which may not be ours.
+fn utc_time(t: &str) -> Result<String, String> {
+    chrono::NaiveDateTime::parse_from_str(&web_time(t)?, "%Y-%m-%dT%H:%M")
+        .ok()
+        .and_then(|d| d.and_local_timezone(chrono::Local).earliest())
+        .map(|d| d.to_utc().format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        .ok_or_else(|| format!("{t:?} is skipped by a clock change here"))
 }
 
 /// The `POST /spa/item` fields for these options (the web's submit in
@@ -315,10 +325,10 @@ pub fn request(opts: &Value, default: &str) -> Result<Value, String> {
         }
     }
     if !s(opts, "expiry").is_empty() {
-        r.insert("expire".into(), web_time(s(opts, "expiry"))?.into());
+        r.insert("expire".into(), utc_time(s(opts, "expiry"))?.into());
     }
     if !s(opts, "publishAt").is_empty() {
-        r.insert("created".into(), web_time(s(opts, "publishAt"))?.into());
+        r.insert("created".into(), utc_time(s(opts, "publishAt"))?.into());
         r.insert("delayed".into(), 1.into());
     }
     if opts["noComment"] == true {
@@ -391,7 +401,7 @@ pub fn dm_extras(opts: &Value) -> Result<Option<Value>, String> {
         return Ok(None);
     }
     Ok(Some(
-        json!({"created": web_time(s(opts, "publishAt"))?, "delayed": 1}),
+        json!({"created": utc_time(s(opts, "publishAt"))?, "delayed": 1}),
     ))
 }
 
@@ -542,10 +552,10 @@ pub fn coll_create(c: Coll, create: &str, opts: &Value, default: &str) -> Result
     }
     if c == Coll::Articles {
         if !s(opts, "expiry").is_empty() {
-            o.insert("expire".into(), web_time(s(opts, "expiry"))?.into());
+            o.insert("expire".into(), utc_time(s(opts, "expiry"))?.into());
         }
         if !s(opts, "publishAt").is_empty() {
-            o.insert("created".into(), web_time(s(opts, "publishAt"))?.into());
+            o.insert("created".into(), utc_time(s(opts, "publishAt"))?.into());
         }
         if opts["noComment"] == true {
             o.insert("nocomment".into(), 1.into());
@@ -1213,9 +1223,23 @@ mod tests {
         assert!(bcc(&json!({}), &known).unwrap().is_empty());
         assert_eq!(
             dm_extras(&json!({"publishAt": "2027-01-02 09:30"})).unwrap(),
-            Some(json!({"created": "2027-01-02T09:30", "delayed": 1}))
+            Some(json!({"created": utc_time("2027-01-02 09:30").unwrap(), "delayed": 1}))
         );
         assert_eq!(dm_extras(&json!({})).unwrap(), None);
+    }
+
+    /// Holds in any zone; run with `TZ=` set to try another.
+    #[test]
+    fn sent_times_are_the_local_instant_in_utc() {
+        let sent = utc_time("2027-01-02 09:30").unwrap();
+        assert!(sent.ends_with('Z'), "{sent}");
+        let at: chrono::DateTime<chrono::Utc> = sent.parse().unwrap();
+        let here = at.with_timezone(&chrono::Local);
+        assert_eq!(
+            here.format("%Y-%m-%d %H:%M").to_string(),
+            "2027-01-02 09:30"
+        );
+        assert!(utc_time("tomorrow").is_err());
     }
 
     #[test]
@@ -1242,10 +1266,10 @@ mod tests {
             "poll": {"answers": ["y", " ", "n"], "expireValue": "3", "expireUnit": "Hours", "multiple": true}});
         let r = request(&full, "connections").unwrap();
         assert_eq!(r["summary"], "s");
-        assert_eq!(r["expire"], "2030-01-02T03:04");
+        assert_eq!(r["expire"], utc_time("2030-01-02T03:04").unwrap());
         assert_eq!(
             (r["created"].clone(), r["delayed"].clone()),
-            (json!("2030-01-01T00:00"), json!(1))
+            (json!(utc_time("2030-01-01T00:00").unwrap()), json!(1))
         );
         assert_eq!(r["nocomment"], 1);
         assert!(r.get("local_only").is_none());
@@ -1282,7 +1306,7 @@ mod tests {
         );
         assert_eq!(
             (r["created"].clone(), r["nocomment"].clone()),
-            (json!("2030-01-01T09:00"), json!(1))
+            (json!(utc_time("2030-01-01T09:00").unwrap()), json!(1))
         );
         assert_eq!(r["lang"], "en");
         let r: Value = serde_json::from_str(
