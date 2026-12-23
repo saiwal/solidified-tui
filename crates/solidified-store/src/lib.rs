@@ -270,6 +270,13 @@ impl Store {
         Ok(Self { conn })
     }
 
+    /// SQLite's `integrity_check`: the problems found, none when intact.
+    pub fn integrity(&self) -> Result<Vec<String>, Error> {
+        let mut st = self.conn.prepare("PRAGMA integrity_check")?;
+        let rows: Vec<String> = st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+        Ok(rows.into_iter().filter(|r| r != "ok").collect())
+    }
+
     pub fn add_account(&self, acct: &Account, display_name: &str) -> Result<(), Error> {
         self.conn.execute(
             "INSERT INTO accounts (hub, channel, display_name) VALUES (?1, ?2, ?3)
@@ -378,6 +385,22 @@ pub(crate) mod tests {
             .unwrap();
         assert!(Store::open(&path).is_err());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn integrity_reports_damage() {
+        let s = Store::open_in_memory().unwrap();
+        assert!(s.integrity().unwrap().is_empty());
+        // A row its own table forbids, as after a damaged write.
+        s.conn
+            .execute_batch(
+                "CREATE TABLE t (a CHECK (a > 5));
+                 PRAGMA ignore_check_constraints = ON;
+                 INSERT INTO t VALUES (1);
+                 PRAGMA ignore_check_constraints = OFF;",
+            )
+            .unwrap();
+        assert!(!s.integrity().unwrap().is_empty());
     }
 
     #[test]

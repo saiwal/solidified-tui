@@ -130,6 +130,24 @@ fn merge_rooms(old: Option<&str>, mut new: Vec<Value>) -> Vec<Value> {
     new
 }
 
+/// When the loop has something to do by itself. `None`: only a command or the
+/// worker's output matters. A time that stays in the past would spin the loop,
+/// so signed out (nothing may start a worker) and a running worker (it syncs by
+/// itself) must not wait for `next_poll`.
+fn wake_at(
+    signed_in: bool,
+    running: bool,
+    queued: Option<Instant>,
+    next_poll: Instant,
+    retry_at: Instant,
+) -> Option<Instant> {
+    match (signed_in, running) {
+        (false, _) => None,
+        (true, true) => queued,
+        (true, false) => Some(queued.map_or(next_poll, |q| q.min(next_poll)).max(retry_at)),
+    }
+}
+
 pub async fn run(
     data_dir: PathBuf,
     mut rx: mpsc::UnboundedReceiver<MCmd>,
@@ -220,16 +238,11 @@ pub async fn run(
                 }
             }
         }
-        let wake = store
-            .next_due(&acct)
-            .ok()
-            .flatten()
-            .map(|t| {
-                Instant::now()
-                    + Duration::from_secs(t.saturating_sub(crate::daemon::unix_now()).max(0) as u64)
-            })
-            .map_or(next_poll, |t| t.min(next_poll))
-            .max(retry_at);
+        let queued = store.next_due(&acct).ok().flatten().map(|t| {
+            Instant::now()
+                + Duration::from_secs(t.saturating_sub(crate::daemon::unix_now()).max(0) as u64)
+        });
+        let wake = wake_at(on, worker.is_some(), queued, next_poll, retry_at);
 
         tokio::select! {
             cmd = rx.recv() => match cmd {
@@ -337,7 +350,7 @@ pub async fn run(
                     retry_at = Instant::now() + BACKOFF;
                 }
             },
-            _ = tokio::time::sleep_until(wake.into()), if worker.is_none() || store.next_due(&acct).ok().flatten().is_some() => {}
+            _ = async { tokio::time::sleep_until(wake.unwrap_or_else(Instant::now).into()).await }, if wake.is_some() => {}
         }
     }
 }
@@ -359,6 +372,22 @@ async fn alert(cfg: &NotifyConfig, broken: &mut bool, a: Alert) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_waits_for_a_time_that_stays_in_the_past() {
+        let now = Instant::now();
+        let (past, soon, later) = (now, now + BACKOFF, now + POLL);
+        // Signed out: `next_poll` never moves, so it must not be waited for.
+        assert_eq!(wake_at(false, false, None, past, past), None);
+        assert_eq!(wake_at(false, false, Some(past), past, past), None);
+        // Running: only a queued message's retry, not the overdue poll.
+        assert_eq!(wake_at(true, true, None, past, past), None);
+        assert_eq!(wake_at(true, true, Some(soon), past, past), Some(soon));
+        // Not running: the next poll or message, but never before `retry_at`.
+        assert_eq!(wake_at(true, false, None, later, past), Some(later));
+        assert_eq!(wake_at(true, false, Some(soon), later, past), Some(soon));
+        assert_eq!(wake_at(true, false, Some(past), later, soon), Some(soon));
+    }
 
     #[test]
     fn rooms_keep_their_last_activity_and_sort_recent_first() {

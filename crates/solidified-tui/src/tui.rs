@@ -1412,6 +1412,11 @@ pub fn keys(check: bool) -> Result<()> {
     Ok(())
 }
 
+/// What's wrong with `keybinds.toml` (nothing: fine or absent).
+pub fn key_problems() -> Vec<String> {
+    keymap::Keymap::load(crate::config::path().as_deref()).1
+}
+
 pub(crate) fn open_url(url: &str) -> Result<()> {
     let lower = url.to_ascii_lowercase();
     if !["http://", "https://", "mailto:"]

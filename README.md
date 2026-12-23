@@ -58,7 +58,11 @@ you can read cached content and queue writes, and a banner shows that you are of
 | `post [text\|-]` | Queue a post (BBCode; `-` or no text reads stdin) |
 | `status` | Daemon state and queued or failed actions |
 | `files status` / `files sync [--confirm-deletes]` | WebDAV folder sync |
+| `doctor` | Check config, database, daemon, keyring, hub, WebDAV, notifications and image support; exit 1 on a problem |
 | `themes` | List colour themes |
+| `keys [--check]` | Print the key bindings, or check `keybinds.toml` |
+| `jf login` / `logout` | Jellyfin player (needs `mpv`) |
+| `mx login` / `recover` / `verify` / `logout` | Matrix tab in Messenger |
 
 Run `solidified-tui --help` or `<command> --help` for every option.
 
@@ -179,7 +183,10 @@ GitHub release. `dist plan` shows what a tag would build. Then update the AUR pa
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --check
+cargo deny check      # licences, advisories, no OpenSSL (deny.toml)
 ```
+
+CI (`.github/workflows/ci.yml`) runs all of these on every push to `main` and every pull request.
 
 The workspace is split into crates for the API client, store, sync, WebDAV, render and the TUI
 binary. Design docs are in [`docs/`](docs/): `ARCHITECTURE.md`, `API-ASSUMPTIONS.md` (verified

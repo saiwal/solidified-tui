@@ -5,7 +5,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+publish = false
 repository.workspace = true
+
+# dist skips `publish = false` packages unless told otherwise.
+[package.metadata.dist]
+dist = true
 
 [dependencies]
 solidified-api.workspace = true
@@ -34,7 +39,7 @@ rpassword = "7.5.5"
 # Pure-Rust Secret Service (zbus) on Linux, so no libdbus/OpenSSL; native stores elsewhere.
 # Messenger's Matrix tab (E2EE). Runs only in the on-demand `matrix-worker` process
 # (ARCHITECTURE "Matrix"); its sqlite store needs the workspace's rusqlite version.
-matrix-sdk = { version = "0.20.0", default-features = false, features = ["e2e-encryption", "automatic-room-key-forwarding", "sqlite", "rustls-aws-lc-rs"] }
+matrix-sdk = { version = "0.20.1", default-features = false, features = ["e2e-encryption", "automatic-room-key-forwarding", "sqlite", "rustls-aws-lc-rs"] }
 keyring = { version = "3.6.3", features = ["apple-native", "windows-native", "async-secret-service", "crypto-rust", "tokio"] }
 
 [lints]

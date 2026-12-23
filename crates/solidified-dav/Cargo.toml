@@ -4,6 +4,8 @@ description = "Minimal WebDAV client and three-way file sync."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+publish = false
 
 [dependencies]
 solidified-api.workspace = true

@@ -78,6 +78,30 @@ pub fn show(alert: &Alert) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+/// Who would show alerts here, without showing one. Blocking.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub fn probe() -> Result<String, String> {
+    let conn = zbus::blocking::Connection::session().map_err(|e| e.to_string())?;
+    let reply = conn
+        .call_method(
+            Some("org.freedesktop.Notifications"),
+            "/org/freedesktop/Notifications",
+            Some("org.freedesktop.Notifications"),
+            "GetServerInformation",
+            &(),
+        )
+        .map_err(|e| e.to_string())?;
+    let (name, _vendor, version, _spec): (String, String, String, String) =
+        reply.body().deserialize().map_err(|e| e.to_string())?;
+    Ok(format!("{name} {version}"))
+}
+
+/// Who would show alerts here; these systems offer no check.
+#[cfg(any(target_os = "macos", windows))]
+pub fn probe() -> Result<String, String> {
+    Ok("the system's own (not tested)".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

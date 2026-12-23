@@ -3,6 +3,7 @@
 
 mod config;
 mod daemon;
+mod doctor;
 mod files;
 mod ipc;
 mod matrix;
@@ -73,6 +74,9 @@ enum Cmd {
     },
     /// Show daemon state and queued or failed actions
     Status,
+    /// Check the setup: config, database, daemon, keyring, hub, WebDAV,
+    /// notifications, images; exit 1 on a problem
+    Doctor,
     /// Synced folders: status, or `files sync [--confirm-deletes]`
     Files {
         #[command(subcommand)]
@@ -220,6 +224,7 @@ fn main() -> Result<()> {
             action: Some(DaemonCmd::Uninstall),
         } => service::uninstall(),
         Cmd::Status => status(),
+        Cmd::Doctor => doctor::run(),
         Cmd::Keys { check } => tui::keys(check),
         Cmd::Files { action: None } => {
             let cfg = config::load(config::path().as_deref())?;

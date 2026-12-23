@@ -94,6 +94,11 @@ fn file() -> Result<PathBuf> {
     })
 }
 
+/// The service file, if `daemon install` wrote one.
+pub fn installed() -> Option<PathBuf> {
+    file().ok().filter(|p| p.exists())
+}
+
 pub fn install(data_dir: &Path) -> Result<()> {
     if cfg!(windows) {
         bail!("not supported on Windows yet; run `solidified-tui daemon` instead");
